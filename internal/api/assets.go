@@ -855,6 +855,22 @@ func w5LockThumb(key string) func() {
 	return mu.Unlock
 }
 
+// w5DecodeSlots bounds full-image decodes to one at a time. Two concurrent
+// 12MP decodes already exceed the service's 128MiB cgroup, and a cold grid
+// fires ten at once; queueing is what keeps the process alive and the cache
+// filling instead of swapping.
+var w5DecodeSlots = make(chan struct{}, 1)
+
+// w5AcquireDecode waits for the decode slot or the client going away.
+func w5AcquireDecode(ctx context.Context) (func(), bool) {
+	select {
+	case w5DecodeSlots <- struct{}{}:
+		return func() { <-w5DecodeSlots }, true
+	case <-ctx.Done():
+		return nil, false
+	}
+}
+
 func (h *Handler) handleAssetThumbnail(w http.ResponseWriter, r *http.Request) {
 	auth := h.requireAuth(w, r)
 	if auth == nil {
@@ -917,6 +933,11 @@ func (h *Handler) w5ServeThumbnail(w http.ResponseWriter, r *http.Request, asset
 		writeError(w, http.StatusNotFound, "original not available")
 		return
 	}
+	release, ok := w5AcquireDecode(r.Context())
+	if !ok {
+		return
+	}
+	defer release()
 	stream, _, _, err := h.dav.OpenStream(r.Context(), asset.OriginalPath)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "original not available")
@@ -928,6 +949,12 @@ func (h *Handler) w5ServeThumbnail(w http.ResponseWriter, r *http.Request, asset
 	}
 	file, thumbhash, width, height, err := h.thumbs.GenerateFromReader(stream, asset.ID, size, orientation)
 	_ = stream.Close()
+	if errors.Is(err, media.ErrImageTooLarge) {
+		// The phone can decode the original itself; spending 100MP of pixel
+		// memory here would only swap the box to death.
+		h.w5ServeStream(w, r, asset.OriginalPath, asset.OriginalMimeType)
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not render thumbnail")
 		return
@@ -1024,16 +1051,23 @@ func (h *Handler) w5ServeStream(w http.ResponseWriter, r *http.Request, relPath,
 			mode = config.StreamModeProxy
 		}
 	}
+	var signErr error
 	if mode != config.StreamModeProxy {
 		if base := h.streamBaseForRequest(r); base != "" {
 			if signed, err := h.dav.SignStreamURLWithBase(base, relPath, time.Now()); err == nil {
 				w.Header().Set("Cache-Control", "no-store")
 				http.Redirect(w, r, signed, http.StatusFound)
 				return
+			} else {
+				signErr = err
 			}
 		}
 		if mode == config.StreamModeRedirect {
-			writeError(w, http.StatusServiceUnavailable, "no stream base URL applies to this request")
+			if signErr != nil {
+				writeError(w, http.StatusServiceUnavailable, signErr.Error())
+			} else {
+				writeError(w, http.StatusServiceUnavailable, "no stream base URL applies to this request")
+			}
 			return
 		}
 	}

@@ -30,6 +30,11 @@ var ErrSigningDisabled = errors.New("storage: stream signing disabled (no secret
 // authentication failure.
 var ErrNotFound = errors.New("storage: not found")
 
+// ErrUnsignablePath reports that a path cannot be carried by the signed-url
+// contract: the router verifier refuses any path containing "..", including a
+// trailing ellipsis in a filename. Callers fall back to the streaming proxy.
+var ErrUnsignablePath = errors.New("storage: path cannot be signed")
+
 // Retry bounds for idempotent reads (PROPFIND and GET). Three attempts with a
 // short exponential backoff absorb a transient server hiccup without turning a
 // scan into a retry storm.
@@ -258,6 +263,12 @@ func (c *Client) SignStreamURLWithBase(baseURL, relPath string, now time.Time) (
 	clean, err := cleanRelPath(relPath)
 	if err != nil {
 		return "", err
+	}
+	// The verifier refuses a literal ".." anywhere in the path (traversal
+	// defence), so signing one would only produce a guaranteed 403. Report it
+	// as unsignable and let auto mode proxy the bytes.
+	if strings.Contains(clean, "..") || strings.ContainsRune(clean, 0) {
+		return "", fmt.Errorf("%w: %q", ErrUnsignablePath, clean)
 	}
 	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if base == "" {

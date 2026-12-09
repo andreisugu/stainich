@@ -2,6 +2,9 @@ package media
 
 import (
 	"bufio"
+	"bytes"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -19,9 +22,29 @@ import (
 
 const (
 	thumbSizeThumbnail = 250
-	thumbSizePreview   = 1080
+	thumbSizePreview   = 1440
 	thumbJPEGQuality   = 82
+
+	// thumbHeadBytes is enough for the JPEG APP1 segment and the SOF header, so
+	// orientation, dimensions and an embedded EXIF thumbnail are all available
+	// before any pixel buffer is allocated.
+	thumbHeadBytes = 128 << 10
+
+	// thumbMinEXIF is the smallest embedded thumbnail worth rendering: below
+	// this an upscale looks worse than decoding the original.
+	thumbMinEXIF = 64
 )
+
+// DecodePixelBudget bounds a single full decode. The service runs in a 128MiB
+// cgroup; a 24MP JPEG needs roughly 40-90MiB while decoding, which fits, while
+// larger originals are delivered by redirect instead of decoded in place.
+// It is a variable so tests can exercise the boundary without a large fixture.
+var DecodePixelBudget = 24_000_000
+
+// ErrImageTooLarge reports that rendering the requested variant would require
+// decoding more pixels than DecodePixelBudget allows. Callers fall back to the
+// original stream rather than risking the memory cap.
+var ErrImageTooLarge = errors.New("media: image exceeds the decode pixel budget")
 
 // ThumbCache stores generated JPEG thumbnails under a sharded directory so a
 // single folder never holds tens of thousands of files.
@@ -58,39 +81,175 @@ func (c *ThumbCache) Exists(assetID, size string) (string, bool) {
 // EXIF orientation, resizes it to the requested variant and writes a JPEG
 // atomically. It returns the file path, the base64 ThumbHash of the rendered
 // variant and the (orientation-corrected) original dimensions.
+//
+// A grid thumbnail is taken from the camera's embedded EXIF preview when one is
+// present, so a 250px tile does not pay for a full-resolution decode. Anything
+// that would still need more than DecodePixelBudget pixels fails with
+// ErrImageTooLarge before allocating a pixel buffer.
 func (c *ThumbCache) GenerateFromReader(r io.Reader, assetID, size, orientation string) (path string, thumbhashB64 string, origW, origH int, err error) {
 	if r == nil {
 		return "", "", 0, 0, fmt.Errorf("media: nil reader")
 	}
-	br := bufio.NewReaderSize(r, 64<<10)
-	head, _ := br.Peek(64 << 10)
-	if strings.TrimSpace(orientation) == "" && len(head) >= 4 && head[0] == 0xFF && head[1] == 0xD8 {
+	br := bufio.NewReaderSize(r, thumbHeadBytes)
+	head, _ := br.Peek(thumbHeadBytes)
+	isJPEG := len(head) >= 4 && head[0] == 0xFF && head[1] == 0xD8
+	if strings.TrimSpace(orientation) == "" && isJPEG {
 		var meta Meta
 		parseJPEG(head, &meta)
 		orientation = meta.Orientation
 	}
+	declaredW, declaredH := 0, 0
+	if cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(head)); cfgErr == nil {
+		declaredW, declaredH = cfg.Width, cfg.Height
+	}
 
+	if sanitizeSize(size) == "thumbnail" && isJPEG {
+		if thumb := EXIFJPEGThumbnail(head); len(thumb) > 0 {
+			if img, decErr := jpeg.Decode(bytes.NewReader(thumb)); decErr == nil {
+				b := img.Bounds()
+				if b.Dx() >= thumbMinEXIF && b.Dy() >= thumbMinEXIF {
+					return c.render(img, declaredW, declaredH, assetID, size, orientation)
+				}
+			}
+		}
+	}
+
+	if declaredW > 0 && declaredH > 0 && int64(declaredW)*int64(declaredH) > int64(DecodePixelBudget) {
+		return "", "", 0, 0, fmt.Errorf("%w: %dx%d", ErrImageTooLarge, declaredW, declaredH)
+	}
 	img, _, err := image.Decode(br)
 	if err != nil {
 		return "", "", 0, 0, fmt.Errorf("media: decode image: %w", err)
 	}
-	oriented := newOrientedImage(img, parseOrientation(orientation))
+	return c.render(img, 0, 0, assetID, size, orientation)
+}
+
+// render applies orientation, scales to the variant bound and writes the JPEG.
+// declaredW/H are the main image's header dimensions when the source is an
+// embedded preview; they keep the stored asset dimensions correct.
+func (c *ThumbCache) render(img image.Image, declaredW, declaredH int, assetID, size, orientation string) (path string, thumbhashB64 string, origW, origH int, err error) {
+	orientationValue := parseOrientation(orientation)
+	oriented := newOrientedImage(img, orientationValue)
 	b := oriented.Bounds()
-	origW, origH = b.Dx(), b.Dy()
-	if origW <= 0 || origH <= 0 {
+	if b.Dx() <= 0 || b.Dy() <= 0 {
 		return "", "", 0, 0, fmt.Errorf("media: image has empty bounds")
 	}
+	origW, origH = b.Dx(), b.Dy()
+	if declaredW > 0 && declaredH > 0 {
+		origW, origH = declaredW, declaredH
+		if orientationValue >= 5 {
+			origW, origH = declaredH, declaredW
+		}
+	}
 
-	tw, th := fitWithin(origW, origH, thumbTarget(size))
+	tw, th := fitWithin(b.Dx(), b.Dy(), thumbTarget(size))
 	dst := image.NewRGBA(image.Rect(0, 0, tw, th))
 	stddraw.Draw(dst, dst.Bounds(), image.NewUniform(color.White), image.Point{}, stddraw.Src)
-	xdraw.BiLinear.Scale(dst, dst.Bounds(), oriented, oriented.Bounds(), xdraw.Over, nil)
+	// ApproxBiLinear scales directly from the decoded image with no temporary
+	// full-size buffer; BiLinear allocates ~O(source pixels) and was the bulk
+	// of both the latency and the memory peak on the 1 vCPU host.
+	xdraw.ApproxBiLinear.Scale(dst, dst.Bounds(), oriented, oriented.Bounds(), xdraw.Over, nil)
 
 	path = c.PathFor(assetID, size)
 	if err = c.writeJPEG(path, dst); err != nil {
 		return "", "", 0, 0, err
 	}
 	return path, EncodeThumbHashBase64(dst), origW, origH, nil
+}
+
+// EXIFJPEGThumbnail returns the JPEG preview embedded in the EXIF APP1 segment
+// of a JPEG, or nil when the file has none. The returned slice is a copy.
+func EXIFJPEGThumbnail(head []byte) []byte {
+	if len(head) < 4 || head[0] != 0xFF || head[1] != 0xD8 {
+		return nil
+	}
+	i := 2
+	for i+4 <= len(head) {
+		if head[i] != 0xFF {
+			i++
+			continue
+		}
+		marker := head[i+1]
+		if marker == 0xFF {
+			i++
+			continue
+		}
+		if marker == 0xD8 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
+			i += 2
+			continue
+		}
+		if marker == 0xD9 || marker == 0xDA {
+			return nil
+		}
+		segLen := int(binary.BigEndian.Uint16(head[i+2 : i+4]))
+		if segLen < 2 {
+			return nil
+		}
+		end := i + 2 + segLen
+		if end > len(head) {
+			end = len(head)
+		}
+		if marker == 0xE1 && segLen >= 8 && string(head[i+4:i+10]) == "Exif\x00\x00" {
+			if thumb := exifJPEGThumbnail(head[i+10 : end]); len(thumb) > 0 {
+				return thumb
+			}
+		}
+		i = end
+	}
+	return nil
+}
+
+// exifJPEGThumbnail walks IFD1 and returns the bytes named by
+// JPEGInterchangeFormat/Length (0x0201/0x0202).
+func exifJPEGThumbnail(data []byte) []byte {
+	if len(data) < 8 {
+		return nil
+	}
+	t := &tiff{b: data}
+	switch string(data[:2]) {
+	case "II":
+		t.bo = binary.LittleEndian
+	case "MM":
+		t.bo = binary.BigEndian
+	default:
+		return nil
+	}
+	if magic, ok := t.u16(2); !ok || magic != 42 {
+		return nil
+	}
+	ifd0, ok := t.u32(4)
+	if !ok {
+		return nil
+	}
+	n, ok := t.u16(int(ifd0))
+	if !ok {
+		return nil
+	}
+	next, ok := t.u32(int(ifd0) + 2 + int(n)*12)
+	if !ok || next == 0 {
+		return nil
+	}
+	var offset, length int
+	t.walkIFD(int(next), func(e tiffEntry) {
+		switch e.tag {
+		case 0x0201:
+			if v, ok := t.intVal(e); ok {
+				offset = int(v)
+			}
+		case 0x0202:
+			if v, ok := t.intVal(e); ok {
+				length = int(v)
+			}
+		}
+	})
+	if offset <= 0 || length <= 4 || offset+length > len(t.b) {
+		return nil
+	}
+	thumb := t.b[offset : offset+length]
+	if thumb[0] != 0xFF || thumb[1] != 0xD8 {
+		return nil
+	}
+	return append([]byte(nil), thumb...)
 }
 
 // GenerateVideoPlaceholder renders a dark cinema card with a white play glyph.

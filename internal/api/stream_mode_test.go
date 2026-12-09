@@ -35,6 +35,11 @@ type streamFixture struct {
 
 func newStreamFixture(t *testing.T, cfg *config.Config) *streamFixture {
 	t.Helper()
+	return newStreamFixtureAt(t, cfg, "gallery/photo.jpg")
+}
+
+func newStreamFixtureAt(t *testing.T, cfg *config.Config, relPath string) *streamFixture {
+	t.Helper()
 	dir := t.TempDir()
 	st, err := store.Open(filepath.Join(dir, "piclite.db"))
 	if err != nil {
@@ -62,8 +67,8 @@ func newStreamFixture(t *testing.T, cfg *config.Config) *streamFixture {
 
 	photo := streamTestJPEG(t)
 	mock.mu.Lock()
-	mock.files["/gallery/photo.jpg"] = photo
-	mock.types["/gallery/photo.jpg"] = "image/jpeg"
+	mock.files["/"+relPath] = photo
+	mock.types["/"+relPath] = "image/jpeg"
 	mock.mu.Unlock()
 
 	now := time.Now().UTC()
@@ -72,8 +77,8 @@ func newStreamFixture(t *testing.T, cfg *config.Config) *streamFixture {
 		DeviceAssetID:    "stream-photo.jpg",
 		DeviceID:         "device-1",
 		Type:             "IMAGE",
-		OriginalPath:     "gallery/photo.jpg",
-		OriginalFileName: "photo.jpg",
+		OriginalPath:     relPath,
+		OriginalFileName: filepath.Base(relPath),
 		OriginalMimeType: "image/jpeg",
 		Checksum:         "stream-checksum",
 		FileCreatedAt:    now,
@@ -336,5 +341,20 @@ func TestSignPathDrivesRedirectURLAndMessage(t *testing.T) {
 	proxied, body := f.get(t, "/api/assets/"+f.assetID+"/original?proxy=1")
 	if proxied.StatusCode != http.StatusOK || !bytes.Equal(body, f.photo) {
 		t.Fatalf("proxy fallback = %d (%d bytes), want 200 with the original", proxied.StatusCode, len(body))
+	}
+}
+
+// TestAutoModeProxiesPathTheVerifierRejects: a filename containing ".." (a
+// trailing ellipsis is common in downloaded clips) cannot be signed because the
+// router verifier refuses it. Auto mode must proxy those bytes instead of
+// redirecting to a guaranteed 403.
+func TestAutoModeProxiesPathTheVerifierRejects(t *testing.T) {
+	f := newStreamFixtureAt(t, streamConfig("auto"), "gallery/clip... [1].jpg")
+	resp, body := f.get(t, "/api/assets/"+f.assetID+"/original")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("auto mode for an unsignable path = %d, want 200 proxy fallback", resp.StatusCode)
+	}
+	if !bytes.Equal(body, f.photo) {
+		t.Fatalf("proxied body = %d bytes, want %d", len(body), len(f.photo))
 	}
 }
