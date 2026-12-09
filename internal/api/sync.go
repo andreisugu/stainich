@@ -2,6 +2,8 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"strings"
 
@@ -127,14 +129,17 @@ func (h *Handler) handleSyncAckSet(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "Sync endpoints cannot be used with API keys")
 		return
 	}
-	var body struct {
-		Acks []string `json:"acks"`
-	}
-	if err := readJSON(r, &body); err != nil {
+	// The phone echoes every ack it received, which for a 221k-asset library is
+	// ~11 MiB of JSON — far past readJSON's 2 MiB cap, so the whole POST used to
+	// fail with 400 and the session never stored a checkpoint. Stream the array
+	// instead and keep only the latest ack per entity type, which is all the
+	// checkpoints need.
+	acks, err := decodeSyncAckList(r.Body)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid request body")
 		return
 	}
-	for _, ack := range body.Acks {
+	for _, ack := range acks {
 		if strings.HasPrefix(ack, "SyncResetV1|") {
 			if err := h.st.DeleteSyncAcks(auth.Session.ID, nil); err != nil {
 				writeError(w, http.StatusInternalServerError, "Could not reset sync state")
@@ -148,11 +153,66 @@ func (h *Handler) handleSyncAckSet(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := h.st.SetSyncAcks(auth.Session.ID, body.Acks); err != nil {
+	if err := h.st.SetSyncAckMap(auth.Session.ID, acks); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// decodeSyncAckList streams a {"acks": [...]} body of any size and returns the
+// latest ack per entity type, as "Type|updateId". Malformed entries are skipped
+// so one bad ack cannot reject the whole batch.
+func decodeSyncAckList(body io.Reader) (map[string]string, error) {
+	dec := json.NewDecoder(body)
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return nil, errors.New("expected JSON object")
+	}
+	acks := make(map[string]string)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, _ := keyTok.(string)
+		if key != "acks" {
+			var skip any
+			if err := dec.Decode(&skip); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		if d, ok := tok.(json.Delim); !ok || d != '[' {
+			return nil, errors.New("acks must be an array")
+		}
+		for dec.More() {
+			var ack string
+			if err := dec.Decode(&ack); err != nil {
+				return nil, err
+			}
+			ack = strings.TrimSpace(ack)
+			if ack == "" {
+				continue
+			}
+			i := strings.IndexByte(ack, '|')
+			if i <= 0 || i == len(ack)-1 {
+				continue
+			}
+			acks[ack[:i]] = ack
+		}
+		if _, err := dec.Token(); err != nil { // closing ']'
+			return nil, err
+		}
+	}
+	return acks, nil
 }
 
 func (h *Handler) handleSyncAckDelete(w http.ResponseWriter, r *http.Request) {

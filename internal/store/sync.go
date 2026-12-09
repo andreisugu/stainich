@@ -74,6 +74,34 @@ func (s *Store) SetSyncAcks(sessionID string, acks []string) error {
 	return nil
 }
 
+// SetSyncAckMap upserts the latest ack per entity type for a session. Unlike
+// SetSyncAcks it takes the already-reduced map, so a phone echoing hundreds of
+// thousands of acks costs one row per entity type, not one per ack.
+func (s *Store) SetSyncAckMap(sessionID string, acks map[string]string) error {
+	if len(acks) == 0 {
+		return nil
+	}
+	now := ts(time.Now().UTC())
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("store: set sync acks: %w", err)
+	}
+	defer tx.Rollback()
+	for entityType, ack := range acks {
+		if _, err := tx.Exec(`INSERT INTO sync_checkpoints (session_id, type, ack, updated_at)
+			VALUES(?, ?, ?, ?)
+			ON CONFLICT(session_id, type) DO UPDATE SET ack = excluded.ack,
+				updated_at = excluded.updated_at`,
+			sessionID, entityType, ack, now); err != nil {
+			return fmt.Errorf("store: set sync ack %q: %w", entityType, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: set sync acks: %w", err)
+	}
+	return nil
+}
+
 // DeleteSyncAcks drops checkpoints so the next stream re-sends those types.
 func (s *Store) DeleteSyncAcks(sessionID string, types []string) error {
 	if len(types) == 0 {
