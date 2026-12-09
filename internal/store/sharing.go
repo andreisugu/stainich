@@ -106,7 +106,7 @@ func (s *Store) uniqueSharedLinkKey() (string, error) {
 			return "", err
 		}
 		var n int
-		if err := s.db.QueryRow(`SELECT COUNT(*) FROM shared_links WHERE "key" = ?`, key).
+		if err := s.reader().QueryRow(`SELECT COUNT(*) FROM shared_links WHERE "key" = ?`, key).
 			Scan(&n); err != nil {
 			return "", fmt.Errorf("store: shared link key: %w", err)
 		}
@@ -119,7 +119,7 @@ func (s *Store) uniqueSharedLinkKey() (string, error) {
 
 // GetSharedLinkByID loads a shared link by primary key.
 func (s *Store) GetSharedLinkByID(id string) (*SharedLink, error) {
-	row := s.db.QueryRow(`SELECT `+sharedLinkSelectColumns+` FROM shared_links sl
+	row := s.reader().QueryRow(`SELECT `+sharedLinkSelectColumns+` FROM shared_links sl
 		WHERE sl.id = ?`, id)
 	sl, err := scanSharedLink(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -139,7 +139,7 @@ func (s *Store) GetSharedLinkByKey(key string) (*SharedLink, error) {
 	if key == "" {
 		return nil, ErrNotFound
 	}
-	row := s.db.QueryRow(`SELECT `+sharedLinkSelectColumns+` FROM shared_links sl
+	row := s.reader().QueryRow(`SELECT `+sharedLinkSelectColumns+` FROM shared_links sl
 		WHERE sl."key" = ?`, key)
 	sl, err := scanSharedLink(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -156,7 +156,7 @@ func (s *Store) GetSharedLinkByKey(key string) (*SharedLink, error) {
 
 // ListSharedLinks returns a user's links, newest first.
 func (s *Store) ListSharedLinks(userID string) ([]SharedLink, error) {
-	rows, err := s.db.Query(`SELECT `+sharedLinkSelectColumns+` FROM shared_links sl
+	rows, err := s.reader().Query(`SELECT `+sharedLinkSelectColumns+` FROM shared_links sl
 		WHERE sl.user_id = ? ORDER BY sl.created_at DESC, sl.id DESC`, userID)
 	if err != nil {
 		return nil, fmt.Errorf("store: list shared links: %w", err)
@@ -207,7 +207,7 @@ func (s *Store) loadSharedLinkAssets(links []*SharedLink) error {
 		q := `SELECT shared_link_id, asset_id FROM shared_link_assets
 			WHERE shared_link_id IN (` + placeholders(len(chunk)) + `)
 			ORDER BY asset_id ASC`
-		rows, err := s.db.Query(q, stringArgs(chunk)...)
+		rows, err := s.reader().Query(q, stringArgs(chunk)...)
 		if err != nil {
 			return fmt.Errorf("store: shared link assets: %w", err)
 		}

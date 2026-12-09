@@ -349,7 +349,7 @@ func (s *Store) UpsertAssetExif(ex *AssetExif) error {
 }
 
 func (s *Store) getExif(assetID string) (*AssetExif, error) {
-	row := s.db.QueryRow(`SELECT `+exifSelectColumns+` FROM asset_exif e WHERE e.asset_id = ?`, assetID)
+	row := s.reader().QueryRow(`SELECT `+exifSelectColumns+` FROM asset_exif e WHERE e.asset_id = ?`, assetID)
 	ex, err := scanExif(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -370,7 +370,7 @@ func (s *Store) exifByIDs(ids []string) (map[string]*AssetExif, error) {
 		chunk := ids[start:end]
 		q := `SELECT ` + exifSelectColumns + ` FROM asset_exif e WHERE e.asset_id IN (` +
 			placeholders(len(chunk)) + `)`
-		rows, err := s.db.Query(q, stringArgs(chunk)...)
+		rows, err := s.reader().Query(q, stringArgs(chunk)...)
 		if err != nil {
 			return nil, fmt.Errorf("store: list exif: %w", err)
 		}
@@ -459,7 +459,7 @@ func (s *Store) reindexAsset(assetID string) error {
 
 // GetAsset loads one asset together with its EXIF row.
 func (s *Store) GetAsset(id string) (*Asset, error) {
-	row := s.db.QueryRow(`SELECT `+assetSelectColumns+` FROM assets a WHERE a.id = ?`, id)
+	row := s.reader().QueryRow(`SELECT `+assetSelectColumns+` FROM assets a WHERE a.id = ?`, id)
 	a, err := scanAsset(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -480,7 +480,7 @@ func (s *Store) GetAssetByPath(origPath string) (*Asset, error) {
 	if origPath == "" {
 		return nil, ErrNotFound
 	}
-	row := s.db.QueryRow(`SELECT `+assetSelectColumns+` FROM assets a WHERE a.original_path = ?`, origPath)
+	row := s.reader().QueryRow(`SELECT `+assetSelectColumns+` FROM assets a WHERE a.original_path = ?`, origPath)
 	a, err := scanAsset(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -501,7 +501,7 @@ func (s *Store) GetAssetByChecksum(ownerID, checksum string) (*Asset, error) {
 	if checksum == "" {
 		return nil, ErrNotFound
 	}
-	row := s.db.QueryRow(`SELECT `+assetSelectColumns+` FROM assets a
+	row := s.reader().QueryRow(`SELECT `+assetSelectColumns+` FROM assets a
 		WHERE a.owner_id = ? AND a.checksum = ? AND a.deleted_at IS NULL
 		ORDER BY a.created_at ASC LIMIT 1`, ownerID, checksum)
 	a, err := scanAsset(row)
@@ -521,7 +521,7 @@ func (s *Store) GetAssetByChecksum(ownerID, checksum string) (*Asset, error) {
 
 // GetDeviceAssetIDs returns the ids a device already uploaded.
 func (s *Store) GetDeviceAssetIDs(ownerID, deviceID string) ([]string, error) {
-	rows, err := s.db.Query(`SELECT a.id FROM assets a
+	rows, err := s.reader().Query(`SELECT a.id FROM assets a
 		WHERE a.owner_id = ? AND a.device_id = ? AND a.deleted_at IS NULL`, ownerID, deviceID)
 	if err != nil {
 		return nil, fmt.Errorf("store: device asset ids: %w", err)
@@ -562,7 +562,7 @@ func (s *Store) BulkCheckChecksums(ownerID string, checksums []string) (map[stri
 			WHERE a.owner_id = ? AND a.deleted_at IS NULL AND a.checksum IN (` +
 			placeholders(len(chunk)) + `)`
 		args := append([]any{ownerID}, stringArgs(chunk)...)
-		rows, err := s.db.Query(q, args...)
+		rows, err := s.reader().Query(q, args...)
 		if err != nil {
 			return nil, fmt.Errorf("store: bulk checksums: %w", err)
 		}
@@ -685,7 +685,7 @@ func ftsMatchQuery(q string) string {
 func (s *Store) QueryAssets(f AssetFilter) ([]Asset, int, error) {
 	whereSQL, args := assetWhere(f)
 	var total int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM assets a`+whereSQL, args...).Scan(&total); err != nil {
+	if err := s.reader().QueryRow(`SELECT COUNT(*) FROM assets a`+whereSQL, args...).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("store: count assets: %w", err)
 	}
 	dir := orderDirection(f.Order)
@@ -700,7 +700,7 @@ func (s *Store) QueryAssets(f AssetFilter) ([]Asset, int, error) {
 		}
 	}
 	qargs := append(append([]any{}, args...), limit, offset)
-	rows, err := s.db.Query(q, qargs...)
+	rows, err := s.reader().Query(q, qargs...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("store: query assets: %w", err)
 	}
@@ -730,7 +730,7 @@ func (s *Store) QueryAssets(f AssetFilter) ([]Asset, int, error) {
 // written; any successful edit bumps update_id for sync.
 func (s *Store) UpdateAssetFields(ownerID, id string, isFav *bool, visibility *string, desc *string, lat, lon *float64, rating *int, dtOrig *time.Time) (*Asset, error) {
 	var owner string
-	err := s.db.QueryRow(`SELECT owner_id FROM assets WHERE id = ?`, id).Scan(&owner)
+	err := s.reader().QueryRow(`SELECT owner_id FROM assets WHERE id = ?`, id).Scan(&owner)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -863,7 +863,7 @@ func (s *Store) HardDeleteAssets(ownerID string, ids []string) ([]string, error)
 		q := `SELECT id, original_path FROM assets WHERE owner_id = ? AND id IN (` +
 			placeholders(len(chunk)) + `)`
 		args := append([]any{ownerID}, stringArgs(chunk)...)
-		rows, err := s.db.Query(q, args...)
+		rows, err := s.reader().Query(q, args...)
 		if err != nil {
 			return nil, fmt.Errorf("store: hard delete assets: %w", err)
 		}
@@ -934,35 +934,53 @@ func (s *Store) HardDeleteAssets(ownerID string, ids []string) ([]string, error)
 	return deleted, nil
 }
 
+// timeBucketsQuery builds the monthly grouping used by GetTimeBuckets.
+//
+// file_created_at is a fixed-width UTC string, so its first seven bytes are the
+// month. Grouping on that slice lets idx_assets_timeline_month, an expression
+// index on the same text, serve the whole query in index order: no strftime()
+// per row, no table lookups, and no temporary b-tree for the group. Formatting
+// the Immich bucket string is left to the caller.
+func timeBucketsQuery(f AssetFilter, order string) (string, []any) {
+	filter, args := assetWhere(f)
+	if filter == "" {
+		filter = " WHERE 1 = 1"
+	}
+	q := `SELECT substr(a.file_created_at, 1, 7) AS month, COUNT(*)
+		FROM assets a` + filter + ` GROUP BY month ORDER BY month ` + orderDirection(order)
+	return q, args
+}
+
 // GetTimeBuckets groups an owner's assets into monthly timeline buckets.
 func (s *Store) GetTimeBuckets(ownerID, albumID string, isFav, isTrashed *bool, visibility, order string) ([]TimeBucket, error) {
-	filter, args := assetWhere(AssetFilter{
+	// The common timeline request has no album, favourite or search filter, so
+	// it can read the pre-aggregated monthly counts maintained by triggers.
+	if ownerID != "" && albumID == "" && isFav == nil && isTrashed != nil && visibility != "" {
+		return s.monthCounts(ownerID, visibility, *isTrashed, order)
+	}
+	q, args := timeBucketsQuery(AssetFilter{
 		OwnerID:    ownerID,
 		AlbumID:    albumID,
 		IsFavorite: isFav,
 		IsTrashed:  isTrashed,
 		Visibility: visibility,
-	})
-	if filter == "" {
-		filter = " WHERE 1 = 1"
-	}
-	q := `SELECT COALESCE(strftime('%Y-%m-01T00:00:00.000Z', a.file_created_at), '') AS bucket,
-			COUNT(*)
-		FROM assets a` + filter + ` GROUP BY bucket ORDER BY bucket ` + orderDirection(order)
-	rows, err := s.db.Query(q, args...)
+	}, order)
+	rows, err := s.reader().Query(q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: time buckets: %w", err)
 	}
 	buckets := make([]TimeBucket, 0, 24)
 	for rows.Next() {
+		var month string
 		var b TimeBucket
-		if err := rows.Scan(&b.TimeBucket, &b.Count); err != nil {
+		if err := rows.Scan(&month, &b.Count); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("store: time buckets: %w", err)
 		}
-		if b.TimeBucket == "" {
+		if month == "" {
 			continue
 		}
+		b.TimeBucket = month + "-01T00:00:00.000Z"
 		buckets = append(buckets, b)
 	}
 	if err := rows.Err(); err != nil {
@@ -971,6 +989,44 @@ func (s *Store) GetTimeBuckets(ownerID, albumID string, isFav, isTrashed *bool, 
 	}
 	if err := rows.Close(); err != nil {
 		return nil, fmt.Errorf("store: time buckets: %w", err)
+	}
+	return buckets, nil
+}
+
+// monthCounts reads the timeline aggregate maintained by the assets triggers.
+func (s *Store) monthCounts(ownerID, visibility string, trashed bool, order string) ([]TimeBucket, error) {
+	trashedFlag := 0
+	if trashed {
+		trashedFlag = 1
+	}
+	rows, err := s.reader().Query(`SELECT month, count FROM asset_month_counts
+		WHERE owner_id = ? AND visibility = ? AND trashed = ?
+		ORDER BY month `+orderDirection(order), ownerID, visibility, trashedFlag)
+	if err != nil {
+		return nil, fmt.Errorf("store: month counts: %w", err)
+	}
+	buckets := make([]TimeBucket, 0, 24)
+	for rows.Next() {
+		var (
+			month string
+			b     TimeBucket
+		)
+		if err := rows.Scan(&month, &b.Count); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: month counts: %w", err)
+		}
+		if month == "" || b.Count <= 0 {
+			continue
+		}
+		b.TimeBucket = month + "-01T00:00:00.000Z"
+		buckets = append(buckets, b)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("store: month counts: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("store: month counts: %w", err)
 	}
 	return buckets, nil
 }
@@ -997,7 +1053,7 @@ func (s *Store) GetTimeBucketAssets(ownerID, timeBucket, albumID string, isFav, 
 	dir := orderDirection(order)
 	q := `SELECT ` + assetSelectColumns + ` FROM assets a` + filter +
 		` ORDER BY a.file_created_at ` + dir + `, a.id ` + dir
-	rows, err := s.db.Query(q, args...)
+	rows, err := s.reader().Query(q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: time bucket assets: %w", err)
 	}
@@ -1050,7 +1106,7 @@ func (s *Store) GetMapMarkers(ownerID string, isFav *bool) ([]MapMarker, error) 
 		where = append(where, "a.is_favorite = ?")
 		args = append(args, b2i(*isFav))
 	}
-	rows, err := s.db.Query(`SELECT a.id, e.latitude, e.longitude, e.city, e.state, e.country
+	rows, err := s.reader().Query(`SELECT a.id, e.latitude, e.longitude, e.city, e.state, e.country
 		FROM assets a JOIN asset_exif e ON e.asset_id = a.id
 		WHERE `+strings.Join(where, " AND ")+`
 		ORDER BY a.file_created_at DESC`, args...)
@@ -1080,7 +1136,7 @@ func (s *Store) GetMapMarkers(ownerID string, isFav *bool) ([]MapMarker, error) 
 // empty, Exif carries the location and SizeBytes carries the asset count, which
 // is all /api/search/cities needs without a dedicated model.
 func (s *Store) GetDistinctCities(ownerID string) ([]Asset, error) {
-	rows, err := s.db.Query(`SELECT e.city, e.state, e.country, COUNT(*)
+	rows, err := s.reader().Query(`SELECT e.city, e.state, e.country, COUNT(*)
 		FROM assets a JOIN asset_exif e ON e.asset_id = a.id
 		WHERE a.owner_id = ? AND a.deleted_at IS NULL AND e.city <> ''
 		GROUP BY e.city, e.state, e.country
@@ -1114,39 +1170,81 @@ func (s *Store) GetDistinctCities(ownerID string) ([]Asset, error) {
 	return cities, nil
 }
 
-// GetExistingPathMap indexes stored assets by original path for the scanner.
-func (s *Store) GetExistingPathMap() (map[string]PathMeta, error) {
-	rows, err := s.db.Query(`SELECT id, original_path, size_bytes, file_modified_at,
-			encoded_video_path
-		FROM assets WHERE original_path <> ''`)
-	if err != nil {
-		return nil, fmt.Errorf("store: existing path map: %w", err)
+// PathSizesInDir returns the stored size of every asset whose original_path is
+// directly under dir, keyed by original_path. It is served by
+// idx_assets_path_size, so a directory with tens of thousands of entries is one
+// index-only range scan instead of a full-library map in the scanner's heap.
+func (s *Store) PathSizesInDir(dir string) (map[string]int64, error) {
+	prefix := strings.Trim(strings.TrimSpace(dir), "/")
+	out := make(map[string]int64, 32)
+	if prefix == "" {
+		return out, nil
 	}
-	out := make(map[string]PathMeta, 1024)
+	lo := prefix + "/"
+	hi := nextPathPrefix(lo)
+	rows, err := s.reader().Query(`SELECT original_path, size_bytes FROM assets
+		WHERE original_path >= ? AND original_path < ?
+		  AND instr(substr(original_path, ?), '/') = 0`, lo, hi, len(lo)+1)
+	if err != nil {
+		return nil, fmt.Errorf("store: path sizes in %q: %w", dir, err)
+	}
 	for rows.Next() {
 		var (
-			id, path, encoded, modified string
-			size                        int64
+			path string
+			size int64
 		)
-		if err := rows.Scan(&id, &path, &size, &modified, &encoded); err != nil {
+		if err := rows.Scan(&path, &size); err != nil {
 			rows.Close()
-			return nil, fmt.Errorf("store: existing path map: %w", err)
+			return nil, fmt.Errorf("store: path sizes in %q: %w", dir, err)
 		}
-		at, err := parseTime(modified)
-		if err != nil {
-			rows.Close()
-			return nil, err
-		}
-		out[path] = PathMeta{ID: id, SizeBytes: size, FileModifiedAt: at, EncodedVideoPath: encoded}
+		out[path] = size
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return nil, fmt.Errorf("store: existing path map: %w", err)
+		return nil, fmt.Errorf("store: path sizes in %q: %w", dir, err)
 	}
 	if err := rows.Close(); err != nil {
-		return nil, fmt.Errorf("store: existing path map: %w", err)
+		return nil, fmt.Errorf("store: path sizes in %q: %w", dir, err)
 	}
 	return out, nil
+}
+
+// GetPathMeta loads the scanner bookkeeping for one stored path. It returns
+// ErrNotFound when the row is gone, which the scanner treats as a new file.
+func (s *Store) GetPathMeta(origPath string) (PathMeta, error) {
+	var (
+		id, modified, encoded string
+		size                  int64
+	)
+	err := s.reader().QueryRow(`SELECT id, size_bytes, file_modified_at, encoded_video_path
+		FROM assets WHERE original_path = ?`, origPath).
+		Scan(&id, &size, &modified, &encoded)
+	if errors.Is(err, sql.ErrNoRows) {
+		return PathMeta{}, ErrNotFound
+	}
+	if err != nil {
+		return PathMeta{}, fmt.Errorf("store: path meta %q: %w", origPath, err)
+	}
+	at, err := parseTime(modified)
+	if err != nil {
+		return PathMeta{}, err
+	}
+	return PathMeta{ID: id, SizeBytes: size, FileModifiedAt: at, EncodedVideoPath: encoded}, nil
+}
+
+// nextPathPrefix returns the first string that sorts after every string with
+// prefix p. Directory prefixes end in '/', so the last byte can always advance;
+// the p+"\x00" fallback keeps the range non-empty for a pathological prefix of
+// 0xff bytes.
+func nextPathPrefix(p string) string {
+	b := []byte(p)
+	for i := len(b) - 1; i >= 0; i-- {
+		if b[i] < 0xff {
+			b[i]++
+			return string(b[:i+1])
+		}
+	}
+	return p + "\x00"
 }
 
 // UpdateEncodedVideoPath records a pre-encoded video location.

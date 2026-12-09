@@ -1,12 +1,14 @@
 // Package store implements PicLite's SQLite persistence layer.
 //
-// The store runs SQLite in WAL mode on a single pooled connection
-// (db.SetMaxOpenConns(1)) to keep the resident footprint tiny on the small
-// always-on VM that hosts it. Because there is exactly one connection, a
-// *sql.Rows
-// still open holds the only connection: any follow-up query issued before
-// rows.Close() deadlocks the whole process. Every list function in this
-// package therefore collects its rows into a slice, closes the rows
+// Writes go through a single pooled connection (db.SetMaxOpenConns(1)) so
+// SQLite keeps exactly one writer; reads use a small bounded pool
+// (readPoolSize connections) opened on the same file. WAL lets those readers
+// run beside the writer, so a long read such as the scanner's 220k-row path map
+// load cannot starve the HTTP API and cannot delay writes.
+//
+// A *sql.Rows held on the writer still owns that connection: any follow-up
+// write issued before rows.Close() would wait forever. Every list function in
+// this package therefore collects its rows into a slice, closes the rows
 // explicitly, and only then runs follow-up queries.
 package store
 
@@ -23,11 +25,20 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
 )
+
+// monthCountsMarker records that asset_month_counts matches the assets table.
+const monthCountsMarker = "asset_month_counts_v1"
+
+// readPoolSize bounds the reader connections that share the WAL with the single
+// writer. Two would cover "one long scan read plus one API read"; three leaves
+// room for a second API request and costs about 1 MiB of page cache each.
+const readPoolSize = 3
 
 var (
 	// ErrNotFound is returned when a requested record does not exist.
@@ -41,10 +52,15 @@ const timeLayout = "2006-01-02T15:04:05.000000000Z"
 
 // Store is a SQLite-backed PicLite database handle.
 type Store struct {
-	db         *sql.DB
+	db         *sql.DB // the single writer connection
+	rdb        *sql.DB // bounded read pool; == db for in-memory databases
 	path       string
 	bulkImport bool
 }
+
+// reader returns the bounded read pool. Read-only queries must use it so a long
+// listing cannot hold the writer and stall the API.
+func (s *Store) reader() *sql.DB { return s.rdb }
 
 // SetForeignKeys toggles SQLite foreign-key enforcement and bulk-import mode.
 // Used by the streaming PostgreSQL importer where pg_dump exports tables in
@@ -156,13 +172,55 @@ func Open(dbPath string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	if err := s.openReaders(dbPath); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return s, nil
+}
+
+// openReaders creates the bounded read pool on the same database file. A
+// private in-memory database cannot be shared between connections, so there the
+// pool stays the writer handle and reads are serialised exactly as before.
+func (s *Store) openReaders(dbPath string) error {
+	if strings.Contains(dbPath, ":memory:") || strings.Contains(dbPath, "mode=memory") {
+		s.rdb = s.db
+		return nil
+	}
+	dsn, err := readDSN(dbPath)
+	if err != nil {
+		return err
+	}
+	rdb, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return fmt.Errorf("store: open sqlite reader: %w", err)
+	}
+	rdb.SetMaxOpenConns(readPoolSize)
+	rdb.SetMaxIdleConns(readPoolSize)
+	rdb.SetConnMaxLifetime(0)
+	if err := rdb.Ping(); err != nil {
+		rdb.Close()
+		return fmt.Errorf("store: ping sqlite reader: %w", err)
+	}
+	s.rdb = rdb
+	return nil
 }
 
 // dsnFor builds a file: URI carrying the PRAGMAs so every new connection gets
 // them, not just the first one. The pragma text is deliberately left literal:
 // modernc.org/sqlite splits the query string itself.
 func dsnFor(dbPath string) (string, error) {
+	return fileDSN(dbPath, 4000, true)
+}
+
+// readDSN is the writer DSN minus everything a reader does not need, with a
+// smaller page cache and query_only as a guard: a read method that accidentally
+// writes fails loudly instead of quietly using the read pool.
+func readDSN(dbPath string) (string, error) {
+	return fileDSN(dbPath, 1000, false)
+}
+
+func fileDSN(dbPath string, cacheKiB int, writer bool) (string, error) {
 	if dbPath == ":memory:" || strings.HasPrefix(dbPath, "file:") {
 		return dbPath, nil
 	}
@@ -173,10 +231,16 @@ func dsnFor(dbPath string) (string, error) {
 	escaped := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23", " ", "%20").Replace(abs)
 	pragmas := []string{
 		"_pragma=busy_timeout(5000)",
-		"_pragma=journal_mode(WAL)",
-		"_pragma=synchronous(NORMAL)",
-		"_pragma=foreign_keys(1)",
-		"_pragma=cache_size(-4000)",
+		"_pragma=cache_size(-" + strconv.Itoa(cacheKiB) + ")",
+	}
+	if writer {
+		pragmas = append(pragmas,
+			"_pragma=journal_mode(WAL)",
+			"_pragma=synchronous(NORMAL)",
+			"_pragma=foreign_keys(1)",
+		)
+	} else {
+		pragmas = append(pragmas, "_pragma=query_only(1)")
 	}
 	return "file:" + escaped + "?" + strings.Join(pragmas, "&"), nil
 }
@@ -287,6 +351,9 @@ var schemaStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_assets_owner_update ON assets(owner_id, update_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_assets_checksum ON assets(owner_id, checksum)`,
 	`CREATE INDEX IF NOT EXISTS idx_assets_device ON assets(owner_id, device_id)`,
+	`DROP INDEX IF EXISTS idx_assets_timeline_bucket`,
+	`CREATE INDEX IF NOT EXISTS idx_assets_timeline_month ON assets(owner_id, visibility, deleted_at, substr(file_created_at, 1, 7))`,
+	`CREATE INDEX IF NOT EXISTS idx_assets_path_size ON assets(original_path, size_bytes)`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_assets_original_path ON assets(original_path) WHERE original_path <> ''`,
 	`CREATE TABLE IF NOT EXISTS asset_exif (
 		asset_id            TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
@@ -430,6 +497,60 @@ var schemaStatements = []string{
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_sync_deletes_owner ON sync_deletes(owner_id, entity_type, update_id)`,
 	`CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(asset_id UNINDEXED, text, tokenize='unicode61 remove_diacritics 2')`,
+	// asset_month_counts is the timeline's monthly aggregate. Keeping it in the
+	// database turns the bucket query from a 220k-row index scan into a lookup of
+	// a few hundred rows, which matters on a 1 vCPU host. The triggers below keep
+	// it exact for every insert, update and delete, including bulk imports.
+	`CREATE TABLE IF NOT EXISTS asset_month_counts (
+		owner_id   TEXT NOT NULL,
+		visibility TEXT NOT NULL,
+		trashed    INTEGER NOT NULL,
+		month      TEXT NOT NULL,
+		count      INTEGER NOT NULL,
+		PRIMARY KEY (owner_id, visibility, trashed, month)
+	) WITHOUT ROWID`,
+	`CREATE TRIGGER IF NOT EXISTS assets_month_insert AFTER INSERT ON assets
+	BEGIN
+		INSERT INTO asset_month_counts (owner_id, visibility, trashed, month, count)
+		VALUES (new.owner_id, new.visibility,
+			CASE WHEN new.deleted_at IS NULL THEN 0 ELSE 1 END,
+			substr(new.file_created_at, 1, 7), 1)
+		ON CONFLICT(owner_id, visibility, trashed, month)
+		DO UPDATE SET count = count + 1;
+	END`,
+	`CREATE TRIGGER IF NOT EXISTS assets_month_delete AFTER DELETE ON assets
+	BEGIN
+		UPDATE asset_month_counts SET count = count - 1
+		WHERE owner_id = old.owner_id AND visibility = old.visibility
+		  AND trashed = CASE WHEN old.deleted_at IS NULL THEN 0 ELSE 1 END
+		  AND month = substr(old.file_created_at, 1, 7);
+		DELETE FROM asset_month_counts
+		WHERE owner_id = old.owner_id AND visibility = old.visibility
+		  AND trashed = CASE WHEN old.deleted_at IS NULL THEN 0 ELSE 1 END
+		  AND month = substr(old.file_created_at, 1, 7) AND count <= 0;
+	END`,
+	`CREATE TRIGGER IF NOT EXISTS assets_month_update
+	AFTER UPDATE OF owner_id, visibility, deleted_at, file_created_at ON assets
+	WHEN old.owner_id IS NOT new.owner_id
+	  OR old.visibility IS NOT new.visibility
+	  OR (old.deleted_at IS NULL) <> (new.deleted_at IS NULL)
+	  OR old.file_created_at IS NOT new.file_created_at
+	BEGIN
+		UPDATE asset_month_counts SET count = count - 1
+		WHERE owner_id = old.owner_id AND visibility = old.visibility
+		  AND trashed = CASE WHEN old.deleted_at IS NULL THEN 0 ELSE 1 END
+		  AND month = substr(old.file_created_at, 1, 7);
+		DELETE FROM asset_month_counts
+		WHERE owner_id = old.owner_id AND visibility = old.visibility
+		  AND trashed = CASE WHEN old.deleted_at IS NULL THEN 0 ELSE 1 END
+		  AND month = substr(old.file_created_at, 1, 7) AND count <= 0;
+		INSERT INTO asset_month_counts (owner_id, visibility, trashed, month, count)
+		VALUES (new.owner_id, new.visibility,
+			CASE WHEN new.deleted_at IS NULL THEN 0 ELSE 1 END,
+			substr(new.file_created_at, 1, 7), 1)
+		ON CONFLICT(owner_id, visibility, trashed, month)
+		DO UPDATE SET count = count + 1;
+	END`,
 }
 
 func (s *Store) migrate() error {
@@ -438,13 +559,123 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("store: migrate: %w", err)
 		}
 	}
+	return s.backfillMonthCounts()
+}
+
+// backfillMonthCounts rebuilds the monthly aggregate once for databases that
+// predate it (and trivially for a fresh one). It walks one (owner, visibility)
+// pair at a time so every count is an index range over
+// idx_assets_timeline_month that streams in month order; a single GROUP BY over
+// the whole table instead builds a 220k-row sorter, which takes tens of seconds
+// and hundreds of MiB on the 1 vCPU host. Rows are written exactly (not
+// additively), so re-running it cannot double count.
+func (s *Store) backfillMonthCounts() error {
+	var marker string
+	err := s.db.QueryRow(`SELECT value FROM meta WHERE "key" = ?`, monthCountsMarker).Scan(&marker)
+	if err == nil && marker == "1" {
+		return nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("store: month counts marker: %w", err)
+	}
+
+	type key struct{ owner, visibility string }
+	var keys []key
+	rows, err := s.db.Query(`SELECT owner_id, visibility FROM assets GROUP BY owner_id, visibility`)
+	if err != nil {
+		return fmt.Errorf("store: month count owners: %w", err)
+	}
+	for rows.Next() {
+		var k key
+		if err := rows.Scan(&k.owner, &k.visibility); err != nil {
+			rows.Close()
+			return fmt.Errorf("store: month count owners: %w", err)
+		}
+		keys = append(keys, k)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("store: month count owners: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("store: month count owners: %w", err)
+	}
+
+	type bucket struct {
+		owner, visibility string
+		trashed           int
+		month             string
+		count             int64
+	}
+	var buckets []bucket
+	for _, k := range keys {
+		for _, trashed := range []int{0, 1} {
+			clause := "deleted_at IS NULL"
+			if trashed == 1 {
+				clause = "deleted_at IS NOT NULL"
+			}
+			rows, err := s.db.Query(`SELECT substr(file_created_at, 1, 7), COUNT(*) FROM assets
+				WHERE owner_id = ? AND visibility = ? AND `+clause+` GROUP BY 1`, k.owner, k.visibility)
+			if err != nil {
+				return fmt.Errorf("store: month count scan: %w", err)
+			}
+			for rows.Next() {
+				b := bucket{owner: k.owner, visibility: k.visibility, trashed: trashed}
+				if err := rows.Scan(&b.month, &b.count); err != nil {
+					rows.Close()
+					return fmt.Errorf("store: month count scan: %w", err)
+				}
+				buckets = append(buckets, b)
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return fmt.Errorf("store: month count scan: %w", err)
+			}
+			if err := rows.Close(); err != nil {
+				return fmt.Errorf("store: month count scan: %w", err)
+			}
+		}
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("store: month count backfill: %w", err)
+	}
+	stmt, err := tx.Prepare(`INSERT INTO asset_month_counts (owner_id, visibility, trashed, month, count)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(owner_id, visibility, trashed, month) DO UPDATE SET count = excluded.count`)
+	if err != nil {
+		tx.Rollback()
+		return fmt.Errorf("store: month count backfill: %w", err)
+	}
+	for _, b := range buckets {
+		if _, err := stmt.Exec(b.owner, b.visibility, b.trashed, b.month, b.count); err != nil {
+			stmt.Close()
+			tx.Rollback()
+			return fmt.Errorf("store: month count backfill: %w", err)
+		}
+	}
+	if err := stmt.Close(); err != nil {
+		tx.Rollback()
+		return fmt.Errorf("store: month count backfill: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: month count backfill: %w", err)
+	}
+	if _, err := s.db.Exec(`INSERT INTO meta("key", value) VALUES(?, '1')
+		ON CONFLICT("key") DO UPDATE SET value = excluded.value`, monthCountsMarker); err != nil {
+		return fmt.Errorf("store: month counts marker: %w", err)
+	}
 	return nil
 }
 
-// Close releases the database connection.
+// Close releases the reader pool and the writer connection.
 func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
+	}
+	if s.rdb != nil && s.rdb != s.db {
+		_ = s.rdb.Close()
 	}
 	return s.db.Close()
 }
@@ -452,7 +683,7 @@ func (s *Store) Close() error {
 // GetMeta returns a metadata value, or ErrNotFound.
 func (s *Store) GetMeta(key string) (string, error) {
 	var v string
-	err := s.db.QueryRow(`SELECT value FROM meta WHERE "key" = ?`, key).Scan(&v)
+	err := s.reader().QueryRow(`SELECT value FROM meta WHERE "key" = ?`, key).Scan(&v)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrNotFound
 	}
@@ -531,7 +762,7 @@ func (s *Store) GetStats(ownerID string) (Stats, error) {
 		assetFilter = " AND owner_id = ?"
 		args = append(args, ownerID)
 	}
-	err := s.db.QueryRow(`SELECT
+	err := s.reader().QueryRow(`SELECT
 			COALESCE(SUM(CASE WHEN type = 'IMAGE' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN type = 'VIDEO' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN type = 'IMAGE' THEN size_bytes ELSE 0 END), 0),
@@ -549,7 +780,7 @@ func (s *Store) GetStats(ownerID string) (Stats, error) {
 		albumFilter = " AND owner_id = ?"
 		albumArgs = append(albumArgs, ownerID)
 	}
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM albums WHERE deleted_at IS NULL`+albumFilter, albumArgs...).
+	if err := s.reader().QueryRow(`SELECT COUNT(*) FROM albums WHERE deleted_at IS NULL`+albumFilter, albumArgs...).
 		Scan(&st.Albums); err != nil {
 		return Stats{}, fmt.Errorf("store: stats albums: %w", err)
 	}
@@ -559,11 +790,11 @@ func (s *Store) GetStats(ownerID string) (Stats, error) {
 		peopleFilter = " AND owner_id = ?"
 		peopleArgs = append(peopleArgs, ownerID)
 	}
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM people WHERE 1 = 1`+peopleFilter, peopleArgs...).
+	if err := s.reader().QueryRow(`SELECT COUNT(*) FROM people WHERE 1 = 1`+peopleFilter, peopleArgs...).
 		Scan(&st.People); err != nil {
 		return Stats{}, fmt.Errorf("store: stats people: %w", err)
 	}
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE deleted_at IS NULL`).
+	if err := s.reader().QueryRow(`SELECT COUNT(*) FROM users WHERE deleted_at IS NULL`).
 		Scan(&st.Users); err != nil {
 		return Stats{}, fmt.Errorf("store: stats users: %w", err)
 	}
@@ -573,7 +804,7 @@ func (s *Store) GetStats(ownerID string) (Stats, error) {
 // GetUserUsage returns the non-trashed photo/video counts and byte totals of a
 // single user.
 func (s *Store) GetUserUsage(userID string) (photos, videos, photoBytes, videoBytes int64, err error) {
-	err = s.db.QueryRow(`SELECT
+	err = s.reader().QueryRow(`SELECT
 			COALESCE(SUM(CASE WHEN type = 'IMAGE' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN type = 'VIDEO' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN type = 'IMAGE' THEN size_bytes ELSE 0 END), 0),

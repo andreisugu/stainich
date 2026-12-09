@@ -8,7 +8,7 @@ import (
 
 // GetSyncCheckpoints returns every stored ack for a session.
 func (s *Store) GetSyncCheckpoints(sessionID string) ([]SyncCheckpoint, error) {
-	rows, err := s.db.Query(`SELECT session_id, type, ack, updated_at
+	rows, err := s.reader().Query(`SELECT session_id, type, ack, updated_at
 		FROM sync_checkpoints WHERE session_id = ? ORDER BY type ASC`, sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("store: get sync checkpoints: %w", err)
@@ -94,7 +94,7 @@ func (s *Store) DeleteSyncAcks(sessionID string, types []string) error {
 
 // ListUsersAfter streams users changed after the cursor.
 func (s *Store) ListUsersAfter(afterUpdateID string) ([]User, error) {
-	rows, err := s.db.Query(`SELECT `+userSelectColumns+` FROM users u
+	rows, err := s.reader().Query(`SELECT `+userSelectColumns+` FROM users u
 		WHERE u.update_id > ? ORDER BY u.update_id ASC`, afterUpdateID)
 	if err != nil {
 		return nil, fmt.Errorf("store: list users after: %w", err)
@@ -120,7 +120,7 @@ func (s *Store) ListUsersAfter(afterUpdateID string) ([]User, error) {
 
 // ListAssetsAfter streams an owner's changed assets, tombstones included.
 func (s *Store) ListAssetsAfter(ownerID, afterUpdateID string, limit int) ([]Asset, error) {
-	rows, err := s.db.Query(`SELECT `+assetSelectColumns+` FROM assets a
+	rows, err := s.reader().Query(`SELECT `+assetSelectColumns+` FROM assets a
 		WHERE a.owner_id = ? AND a.update_id > ?
 		ORDER BY a.update_id ASC LIMIT ?`, ownerID, afterUpdateID, limitOrAll(limit))
 	if err != nil {
@@ -147,7 +147,7 @@ func (s *Store) ListAssetsAfter(ownerID, afterUpdateID string, limit int) ([]Ass
 
 // ListAssetExifsAfter streams an owner's changed EXIF rows.
 func (s *Store) ListAssetExifsAfter(ownerID, afterUpdateID string, limit int) ([]AssetExif, error) {
-	rows, err := s.db.Query(`SELECT `+exifSelectColumns+`
+	rows, err := s.reader().Query(`SELECT `+exifSelectColumns+`
 		FROM asset_exif e JOIN assets a ON a.id = e.asset_id
 		WHERE a.owner_id = ? AND e.update_id > ?
 		ORDER BY e.update_id ASC LIMIT ?`, ownerID, afterUpdateID, limitOrAll(limit))
@@ -179,7 +179,7 @@ const albumAccessSQL = `(al.owner_id = ? OR EXISTS (
 
 // ListAlbumsAfter streams albums visible to a user.
 func (s *Store) ListAlbumsAfter(userID, afterUpdateID string) ([]Album, error) {
-	rows, err := s.db.Query(`SELECT `+albumSelectColumns+` FROM albums al
+	rows, err := s.reader().Query(`SELECT `+albumSelectColumns+` FROM albums al
 		WHERE al.deleted_at IS NULL AND `+albumAccessSQL+` AND al.update_id > ?
 		ORDER BY al.update_id ASC`, userID, userID, afterUpdateID)
 	if err != nil {
@@ -206,7 +206,7 @@ func (s *Store) ListAlbumsAfter(userID, afterUpdateID string) ([]Album, error) {
 
 // ListAlbumUsersAfter streams memberships of the albums a user can see.
 func (s *Store) ListAlbumUsersAfter(userID, afterUpdateID string) ([]AlbumUser, error) {
-	rows, err := s.db.Query(`SELECT `+albumUserSelectColumns+`
+	rows, err := s.reader().Query(`SELECT `+albumUserSelectColumns+`
 		FROM album_users au JOIN albums al ON al.id = au.album_id
 		WHERE al.deleted_at IS NULL AND `+albumAccessSQL+` AND au.update_id > ?
 		ORDER BY au.update_id ASC`, userID, userID, afterUpdateID)
@@ -234,7 +234,7 @@ func (s *Store) ListAlbumUsersAfter(userID, afterUpdateID string) ([]AlbumUser, 
 
 // ListAlbumAssetsAfter streams album-to-asset links visible to a user.
 func (s *Store) ListAlbumAssetsAfter(userID, afterUpdateID string, limit int) ([]AlbumAsset, error) {
-	rows, err := s.db.Query(`SELECT `+albumAssetSelectColumns+`
+	rows, err := s.reader().Query(`SELECT `+albumAssetSelectColumns+`
 		FROM album_assets aa JOIN albums al ON al.id = aa.album_id
 		WHERE al.deleted_at IS NULL AND `+albumAccessSQL+` AND aa.update_id > ?
 		ORDER BY aa.update_id ASC LIMIT ?`, userID, userID, afterUpdateID, limitOrAll(limit))
@@ -262,7 +262,7 @@ func (s *Store) ListAlbumAssetsAfter(userID, afterUpdateID string, limit int) ([
 
 // ListPeopleAfter streams an owner's changed people.
 func (s *Store) ListPeopleAfter(ownerID, afterUpdateID string) ([]Person, error) {
-	rows, err := s.db.Query(`SELECT `+personSelectColumns+` FROM people p
+	rows, err := s.reader().Query(`SELECT `+personSelectColumns+` FROM people p
 		WHERE p.owner_id = ? AND p.update_id > ?
 		ORDER BY p.update_id ASC`, ownerID, afterUpdateID)
 	if err != nil {
@@ -289,7 +289,7 @@ func (s *Store) ListPeopleAfter(ownerID, afterUpdateID string) ([]Person, error)
 
 // ListAssetFacesAfter streams an owner's changed faces.
 func (s *Store) ListAssetFacesAfter(ownerID, afterUpdateID string, limit int) ([]AssetFace, error) {
-	rows, err := s.db.Query(`SELECT `+faceSelectColumns+` FROM asset_faces f
+	rows, err := s.reader().Query(`SELECT `+faceSelectColumns+` FROM asset_faces f
 		WHERE f.owner_id = ? AND f.update_id > ?
 		ORDER BY f.update_id ASC LIMIT ?`, ownerID, afterUpdateID, limitOrAll(limit))
 	if err != nil {
@@ -322,7 +322,7 @@ func (s *Store) ListSyncDeletesAfter(ownerID, entityType, afterUpdateID string) 
 		where = append(where, "entity_type = ?")
 		args = append(args, entityType)
 	}
-	rows, err := s.db.Query(`SELECT entity_type, entity_id, parent_id, owner_id,
+	rows, err := s.reader().Query(`SELECT entity_type, entity_id, parent_id, owner_id,
 			deleted_at, update_id
 		FROM sync_deletes WHERE `+strings.Join(where, " AND ")+`
 		ORDER BY update_id ASC`, args...)
@@ -358,7 +358,7 @@ func (s *Store) ListSyncDeletesAfter(ownerID, entityType, afterUpdateID string) 
 
 // ListMemoriesOnThisDay returns "N years ago today" candidates for MemoriesV1.
 func (s *Store) ListMemoriesOnThisDay(ownerID string, month, day int) ([]Asset, error) {
-	rows, err := s.db.Query(`SELECT `+assetSelectColumns+` FROM assets a
+	rows, err := s.reader().Query(`SELECT `+assetSelectColumns+` FROM assets a
 		WHERE a.owner_id = ? AND a.deleted_at IS NULL AND a.visibility = 'timeline'
 		  AND CAST(strftime('%m', a.file_created_at) AS INTEGER) = ?
 		  AND CAST(strftime('%d', a.file_created_at) AS INTEGER) = ?

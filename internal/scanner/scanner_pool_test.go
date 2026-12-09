@@ -31,8 +31,12 @@ func newPoolStore() *poolStore {
 
 func (p *poolStore) ListUsers() ([]store.User, error) { return p.users, nil }
 
-func (p *poolStore) GetExistingPathMap() (map[string]store.PathMeta, error) {
-	return map[string]store.PathMeta{}, nil
+func (p *poolStore) PathSizesInDir(string) (map[string]int64, error) {
+	return map[string]int64{}, nil
+}
+
+func (p *poolStore) GetPathMeta(string) (store.PathMeta, error) {
+	return store.PathMeta{}, store.ErrNotFound
 }
 
 func (p *poolStore) UpsertAsset(a *store.Asset) error {
@@ -116,6 +120,19 @@ func (m *poolDAV) ListDir(ctx context.Context, relDir string) ([]storage.Entry, 
 		return nil, fmt.Errorf("%w: pool webdav: no such directory %q", storage.ErrNotFound, relDir)
 	}
 	return entries, nil
+}
+
+func (m *poolDAV) ListDirFunc(ctx context.Context, relDir string, fn func(storage.Entry) error) error {
+	entries, err := m.ListDir(ctx, relDir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if err := fn(entry); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (m *poolDAV) ReadRange(ctx context.Context, relPath string, offset, length int64) ([]byte, int64, error) {

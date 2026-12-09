@@ -29,11 +29,22 @@ type mockStore struct {
 
 func (m *mockStore) ListUsers() ([]store.User, error) { return m.users, nil }
 
-func (m *mockStore) GetExistingPathMap() (map[string]store.PathMeta, error) {
-	if m.existing == nil {
-		return map[string]store.PathMeta{}, nil
+func (m *mockStore) PathSizesInDir(dir string) (map[string]int64, error) {
+	out := map[string]int64{}
+	prefix := strings.Trim(dir, "/") + "/"
+	for p, meta := range m.existing {
+		if strings.HasPrefix(p, prefix) && !strings.Contains(strings.TrimPrefix(p, prefix), "/") {
+			out[p] = meta.SizeBytes
+		}
 	}
-	return m.existing, nil
+	return out, nil
+}
+
+func (m *mockStore) GetPathMeta(origPath string) (store.PathMeta, error) {
+	if meta, ok := m.existing[origPath]; ok {
+		return meta, nil
+	}
+	return store.PathMeta{}, store.ErrNotFound
 }
 
 func (m *mockStore) UpsertAsset(a *store.Asset) error {
@@ -69,6 +80,19 @@ func (m *mockDAV) ListDir(_ context.Context, relDir string) ([]storage.Entry, er
 		return nil, fmt.Errorf("%w: mock webdav: no such directory %q", storage.ErrNotFound, relDir)
 	}
 	return entries, nil
+}
+
+func (m *mockDAV) ListDirFunc(ctx context.Context, relDir string, fn func(storage.Entry) error) error {
+	entries, err := m.ListDir(ctx, relDir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if err := fn(entry); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (m *mockDAV) ReadRange(_ context.Context, relPath string, offset, length int64) ([]byte, int64, error) {
@@ -302,6 +326,19 @@ func (m *blockingDAV) ListDir(context.Context, string) ([]storage.Entry, error) 
 	}
 	<-m.release
 	return nil, nil
+}
+
+func (m *blockingDAV) ListDirFunc(ctx context.Context, relDir string, fn func(storage.Entry) error) error {
+	entries, err := m.ListDir(ctx, relDir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if err := fn(entry); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (m *blockingDAV) ReadRange(context.Context, string, int64, int64) ([]byte, int64, error) {

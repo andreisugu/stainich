@@ -203,7 +203,7 @@ func (s *Store) AuthenticateUser(email, password string) (*User, error) {
 
 // GetUserByID loads a single user.
 func (s *Store) GetUserByID(id string) (*User, error) {
-	row := s.db.QueryRow(`SELECT `+userSelectColumns+` FROM users u WHERE u.id = ?`, id)
+	row := s.reader().QueryRow(`SELECT `+userSelectColumns+` FROM users u WHERE u.id = ?`, id)
 	u, err := scanUser(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -217,7 +217,7 @@ func (s *Store) GetUserByID(id string) (*User, error) {
 // GetUserByEmail loads a single user by lowercased email address.
 func (s *Store) GetUserByEmail(email string) (*User, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
-	row := s.db.QueryRow(`SELECT `+userSelectColumns+` FROM users u WHERE u.email = ?`, email)
+	row := s.reader().QueryRow(`SELECT `+userSelectColumns+` FROM users u WHERE u.email = ?`, email)
 	u, err := scanUser(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -230,7 +230,7 @@ func (s *Store) GetUserByEmail(email string) (*User, error) {
 
 // ListUsers returns every user, oldest first.
 func (s *Store) ListUsers() ([]User, error) {
-	rows, err := s.db.Query(`SELECT ` + userSelectColumns + ` FROM users u ORDER BY u.created_at ASC, u.id ASC`)
+	rows, err := s.reader().Query(`SELECT ` + userSelectColumns + ` FROM users u ORDER BY u.created_at ASC, u.id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list users: %w", err)
 	}
@@ -256,7 +256,7 @@ func (s *Store) ListUsers() ([]User, error) {
 // CountUsers returns the number of user rows, including soft-deleted ones.
 func (s *Store) CountUsers() (int, error) {
 	var n int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&n); err != nil {
+	if err := s.reader().QueryRow(`SELECT COUNT(*) FROM users`).Scan(&n); err != nil {
 		return 0, fmt.Errorf("store: count users: %w", err)
 	}
 	return n, nil
@@ -408,7 +408,7 @@ func (s *Store) LookupSession(rawToken string) (*Session, *User, error) {
 	if rawToken == "" {
 		return nil, nil, ErrNotFound
 	}
-	row := s.db.QueryRow(`SELECT `+sessionSelectColumns+`, `+userSelectColumns+`
+	row := s.reader().QueryRow(`SELECT `+sessionSelectColumns+`, `+userSelectColumns+`
 		FROM sessions s JOIN users u ON u.id = s.user_id
 		WHERE s.token_hash = ?`, sha256Hex(rawToken))
 	sess := &Session{}
@@ -491,7 +491,7 @@ func (s *Store) DeleteSessionByToken(rawToken string) error {
 
 // ListSessions returns the user's sessions, newest first.
 func (s *Store) ListSessions(userID string) ([]Session, error) {
-	rows, err := s.db.Query(`SELECT `+sessionSelectColumns+` FROM sessions s
+	rows, err := s.reader().Query(`SELECT `+sessionSelectColumns+` FROM sessions s
 		WHERE s.user_id = ? ORDER BY s.created_at DESC, s.id DESC`, userID)
 	if err != nil {
 		return nil, fmt.Errorf("store: list sessions: %w", err)
@@ -602,7 +602,7 @@ func (s *Store) LookupAPIKey(rawKey string) (*APIKey, *User, error) {
 	if rawKey == "" {
 		return nil, nil, ErrNotFound
 	}
-	row := s.db.QueryRow(`SELECT `+apiKeySelectColumns+` FROM api_keys k WHERE k.key_hash = ?`,
+	row := s.reader().QueryRow(`SELECT `+apiKeySelectColumns+` FROM api_keys k WHERE k.key_hash = ?`,
 		sha256Hex(rawKey))
 	key, err := scanAPIKey(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -626,7 +626,7 @@ func (s *Store) LookupAPIKey(rawKey string) (*APIKey, *User, error) {
 
 // ListAPIKeys returns the user's API keys, newest first.
 func (s *Store) ListAPIKeys(userID string) ([]APIKey, error) {
-	rows, err := s.db.Query(`SELECT `+apiKeySelectColumns+` FROM api_keys k
+	rows, err := s.reader().Query(`SELECT `+apiKeySelectColumns+` FROM api_keys k
 		WHERE k.user_id = ? ORDER BY k.created_at DESC, k.id DESC`, userID)
 	if err != nil {
 		return nil, fmt.Errorf("store: list api keys: %w", err)

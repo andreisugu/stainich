@@ -157,7 +157,7 @@ func (s *Store) ListPeople(ownerID string, withHidden bool) ([]Person, error) {
 	if !withHidden {
 		where += " AND p.is_hidden = 0"
 	}
-	rows, err := s.db.Query(`SELECT `+personSelectColumns+` FROM people p
+	rows, err := s.reader().Query(`SELECT `+personSelectColumns+` FROM people p
 		WHERE `+where+` ORDER BY p.name ASC, p.id ASC`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: list people: %w", err)
@@ -183,7 +183,7 @@ func (s *Store) ListPeople(ownerID string, withHidden bool) ([]Person, error) {
 
 // GetPerson loads one person.
 func (s *Store) GetPerson(ownerID, id string) (*Person, error) {
-	row := s.db.QueryRow(`SELECT `+personSelectColumns+` FROM people p
+	row := s.reader().QueryRow(`SELECT `+personSelectColumns+` FROM people p
 		WHERE p.owner_id = ? AND p.id = ?`, ownerID, id)
 	p, err := scanPerson(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -229,7 +229,7 @@ func (s *Store) UpdatePerson(ownerID, id string, name *string, isHidden, isFav *
 
 // GetPersonAssets returns the non-trashed assets a person appears in.
 func (s *Store) GetPersonAssets(ownerID, personID string) ([]Asset, error) {
-	rows, err := s.db.Query(`SELECT DISTINCT `+assetSelectColumns+`
+	rows, err := s.reader().Query(`SELECT DISTINCT `+assetSelectColumns+`
 		FROM assets a JOIN asset_faces f ON f.asset_id = a.id
 		WHERE f.person_id = ? AND f.deleted_at IS NULL
 		  AND a.owner_id = ? AND a.deleted_at IS NULL

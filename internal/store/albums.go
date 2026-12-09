@@ -246,7 +246,7 @@ func (s *Store) UpsertImportedAlbumAsset(aa *AlbumAsset) error {
 
 // GetAlbum loads an album with its members and, optionally, its assets.
 func (s *Store) GetAlbum(id string, includeAssets bool) (*Album, []Asset, []AlbumUser, error) {
-	row := s.db.QueryRow(`SELECT `+albumSelectColumns+` FROM albums al WHERE al.id = ?`, id)
+	row := s.reader().QueryRow(`SELECT `+albumSelectColumns+` FROM albums al WHERE al.id = ?`, id)
 	al, err := scanAlbum(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, nil, ErrNotFound
@@ -255,7 +255,7 @@ func (s *Store) GetAlbum(id string, includeAssets bool) (*Album, []Asset, []Albu
 		return nil, nil, nil, fmt.Errorf("store: get album %q: %w", id, err)
 	}
 
-	userRows, err := s.db.Query(`SELECT `+albumUserSelectColumns+`
+	userRows, err := s.reader().Query(`SELECT `+albumUserSelectColumns+`
 		FROM album_users au WHERE au.album_id = ?
 		ORDER BY au.created_at ASC`, id)
 	if err != nil {
@@ -281,7 +281,7 @@ func (s *Store) GetAlbum(id string, includeAssets bool) (*Album, []Asset, []Albu
 	if !includeAssets {
 		return al, nil, users, nil
 	}
-	assetRows, err := s.db.Query(`SELECT `+assetSelectColumns+`
+	assetRows, err := s.reader().Query(`SELECT `+assetSelectColumns+`
 		FROM assets a JOIN album_assets aa ON aa.asset_id = a.id
 		WHERE aa.album_id = ? AND a.deleted_at IS NULL
 		ORDER BY aa.created_at ASC, a.id ASC`, id)
@@ -312,7 +312,7 @@ func (s *Store) GetAlbum(id string, includeAssets bool) (*Album, []Asset, []Albu
 
 // ListAlbums returns owned and shared albums, newest first.
 func (s *Store) ListAlbums(userID string) ([]Album, error) {
-	rows, err := s.db.Query(`SELECT `+albumSelectColumns+` FROM albums al
+	rows, err := s.reader().Query(`SELECT `+albumSelectColumns+` FROM albums al
 		WHERE al.deleted_at IS NULL
 		  AND (al.owner_id = ? OR EXISTS (
 			SELECT 1 FROM album_users au WHERE au.album_id = al.id AND au.user_id = ?))
@@ -380,7 +380,7 @@ func (s *Store) UpdateAlbum(userID, id string, name, desc, thumbAssetID, order *
 }
 
 func (s *Store) getAlbumMeta(id string) (*Album, error) {
-	row := s.db.QueryRow(`SELECT `+albumSelectColumns+` FROM albums al WHERE al.id = ?`, id)
+	row := s.reader().QueryRow(`SELECT `+albumSelectColumns+` FROM albums al WHERE al.id = ?`, id)
 	al, err := scanAlbum(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -565,7 +565,7 @@ func (s *Store) AddAlbumUsers(albumID string, users []AlbumUser) error {
 // RemoveAlbumUser revokes a user's album membership. The owner stays.
 func (s *Store) RemoveAlbumUser(albumID, userID string) error {
 	var role string
-	err := s.db.QueryRow(`SELECT role FROM album_users WHERE album_id = ? AND user_id = ?`,
+	err := s.reader().QueryRow(`SELECT role FROM album_users WHERE album_id = ? AND user_id = ?`,
 		albumID, userID).Scan(&role)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
@@ -586,7 +586,7 @@ func (s *Store) RemoveAlbumUser(albumID, userID string) error {
 
 // GetAlbumAssets returns the assets of an album, oldest link first.
 func (s *Store) GetAlbumAssets(albumID string) ([]Asset, error) {
-	rows, err := s.db.Query(`SELECT `+assetSelectColumns+`
+	rows, err := s.reader().Query(`SELECT `+assetSelectColumns+`
 		FROM assets a JOIN album_assets aa ON aa.asset_id = a.id
 		WHERE aa.album_id = ? AND a.deleted_at IS NULL
 		ORDER BY aa.created_at ASC, a.id ASC`, albumID)

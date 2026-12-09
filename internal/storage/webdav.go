@@ -65,8 +65,19 @@ const (
 		`<d:getcontenttype/><d:getlastmodified/>` +
 		`</d:prop></d:propfind>`
 
-	maxPropfindBytes = 16 << 20
-	userAgent        = "PicLite/1.0 (WebDAV)"
+	// maxPropfindBytes is a safety ceiling, not a truncation point. The body is
+	// decoded as a stream, so this only bounds a hostile or broken server; a
+	// valid listing that reaches it fails that directory with an explicit
+	// error instead of being parsed as a half document. At roughly 500 bytes
+	// per entry this admits ~500k entries in one directory.
+	maxPropfindBytes = 256 << 20
+
+	// defaultPropfindTimeout bounds one directory listing end to end. A host
+	// that stalls mid-body must not wedge a scan forever; a timeout is
+	// reported for that directory and the walk continues with its siblings.
+	defaultPropfindTimeout = 2 * time.Minute
+
+	userAgent = "PicLite/1.0 (WebDAV)"
 )
 
 // Entry is one directory item returned by ListDir.
@@ -95,6 +106,9 @@ type Client struct {
 	streamTTL      time.Duration
 	http           *http.Client
 	retry          RetryPolicy
+
+	propfindLimit   int64
+	propfindTimeout time.Duration
 }
 
 // NewClient builds a WebDAV client. baseURL must be absolute (http/https).
@@ -127,17 +141,31 @@ func NewClient(baseURL, user, pass, streamBaseURL, streamSecret string, streamTT
 		ReadBufferSize:        32 << 10,
 	}
 	return &Client{
-		baseURL:        base,
-		basePath:       strings.TrimRight(u.Path, "/"),
-		user:           user,
-		pass:           pass,
-		streamBaseURL:  strings.TrimRight(strings.TrimSpace(streamBaseURL), "/"),
-		streamSecret:   streamSecret,
-		streamSignPath: DefaultStreamSignPath,
-		streamTTL:      streamTTL,
-		http:           &http.Client{Transport: tr},
-		retry:          DefaultRetryPolicy(),
+		baseURL:         base,
+		basePath:        strings.TrimRight(u.Path, "/"),
+		user:            user,
+		pass:            pass,
+		streamBaseURL:   strings.TrimRight(strings.TrimSpace(streamBaseURL), "/"),
+		streamSecret:    streamSecret,
+		streamSignPath:  DefaultStreamSignPath,
+		streamTTL:       streamTTL,
+		http:            &http.Client{Transport: tr},
+		retry:           DefaultRetryPolicy(),
+		propfindLimit:   maxPropfindBytes,
+		propfindTimeout: defaultPropfindTimeout,
 	}, nil
+}
+
+// setPropfindLimits replaces the listing ceiling and deadline. It exists so
+// tests can exercise the failure paths without streaming hundreds of MiB or
+// waiting minutes.
+func (c *Client) setPropfindLimits(limit int64, timeout time.Duration) {
+	if limit > 0 {
+		c.propfindLimit = limit
+	}
+	if timeout > 0 {
+		c.propfindTimeout = timeout
+	}
 }
 
 // RetryPolicy returns the policy applied to idempotent reads.
@@ -266,12 +294,39 @@ func streamURLPrefix(base, signPath string) string {
 
 // ListDir lists relDir (Depth: 1). The requested directory itself is skipped.
 func (c *Client) ListDir(ctx context.Context, relDir string) ([]Entry, error) {
-	clean, err := cleanRelDir(relDir)
-	if err != nil {
+	out := make([]Entry, 0, 32)
+	if err := c.ListDirFunc(ctx, relDir, func(e Entry) error {
+		out = append(out, e)
+		return nil
+	}); err != nil {
 		return nil, err
 	}
+	return out, nil
+}
+
+// ListDirFunc lists relDir (Depth: 1) and hands each entry to fn as soon as it
+// has been decoded, so a directory with tens of thousands of entries neither
+// buffers the whole XML body nor waits for the last byte before processing the
+// first entry. fn runs on the caller's goroutine; a returned error stops the
+// listing and is returned unchanged.
+//
+// The body is bounded by a byte ceiling and an overall deadline; hitting either
+// fails the whole directory with an explicit error. Callers must treat an error
+// as "this directory is not fully known" rather than as a partial success.
+func (c *Client) ListDirFunc(ctx context.Context, relDir string, fn func(Entry) error) error {
+	clean, err := cleanRelDir(relDir)
+	if err != nil {
+		return err
+	}
+	timeout := c.propfindTimeout
+	if timeout <= 0 {
+		timeout = defaultPropfindTimeout
+	}
+	listCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
 	build := func() (*http.Request, error) {
-		req, err := http.NewRequestWithContext(ctx, "PROPFIND", c.pathURL(clean), strings.NewReader(propfindBody))
+		req, err := http.NewRequestWithContext(listCtx, "PROPFIND", c.pathURL(clean), strings.NewReader(propfindBody))
 		if err != nil {
 			return nil, err
 		}
@@ -279,30 +334,85 @@ func (c *Client) ListDir(ctx context.Context, relDir string) ([]Entry, error) {
 		req.Header.Set("Content-Type", `application/xml; charset="utf-8"`)
 		return req, nil
 	}
-	resp, err := c.doRead(ctx, build)
+	resp, err := c.doRead(listCtx, build)
 	if err != nil {
-		return nil, err
+		return listingError(err, clean, timeout, ctx)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusMultiStatus && resp.StatusCode != http.StatusOK {
-		return nil, c.statusError("PROPFIND", clean, resp)
+		return c.statusError("PROPFIND", clean, resp)
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxPropfindBytes))
-	if err != nil {
-		return nil, fmt.Errorf("storage: read PROPFIND response: %w", err)
+
+	limit := c.propfindLimit
+	if limit <= 0 {
+		limit = maxPropfindBytes
 	}
-	var ms davMultistatus
-	if err := xml.Unmarshal(raw, &ms); err != nil {
-		return nil, fmt.Errorf("storage: parse PROPFIND response: %w", err)
-	}
-	out := make([]Entry, 0, len(ms.Responses))
-	for _, r := range ms.Responses {
+	counted := &countingReader{r: io.LimitReader(resp.Body, limit+1)}
+	dec := xml.NewDecoder(counted)
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			if counted.n > limit {
+				return propfindCeilingError(clean, limit)
+			}
+			return nil
+		}
+		if counted.n > limit {
+			return propfindCeilingError(clean, limit)
+		}
+		if err != nil {
+			return listingError(fmt.Errorf("parse PROPFIND %s: %w", clean, err), clean, timeout, ctx)
+		}
+		start, ok := tok.(xml.StartElement)
+		if !ok || start.Name.Local != "response" {
+			continue
+		}
+		var r davResponse
+		if err := dec.DecodeElement(&r, &start); err != nil {
+			if counted.n > limit {
+				return propfindCeilingError(clean, limit)
+			}
+			return listingError(fmt.Errorf("parse PROPFIND %s: %w", clean, err), clean, timeout, ctx)
+		}
 		e, ok := c.entryFromResponse(r, clean)
-		if ok {
-			out = append(out, e)
+		if !ok {
+			continue
+		}
+		if err := fn(e); err != nil {
+			return err
 		}
 	}
-	return out, nil
+}
+
+// countingReader reports how many body bytes the decoder has consumed, which is
+// what the ceiling is enforced against.
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+func propfindCeilingError(dir string, limit int64) error {
+	return fmt.Errorf("storage: PROPFIND %s: listing exceeds the %d MiB safety ceiling; refusing to parse a truncated listing",
+		dir, limit>>20)
+}
+
+// listingError turns a deadline or transport failure while listing one directory
+// into a message that says which directory failed and why, so the scan reports
+// it instead of dropping the subtree.
+func listingError(err error, dir string, timeout time.Duration, parent context.Context) error {
+	if parent.Err() != nil {
+		return parent.Err()
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("storage: PROPFIND %s: listing timed out after %s: %w", dir, timeout, err)
+	}
+	return err
 }
 
 // MkcolAll creates relDir and every missing parent (201/200/301/405 are OK).
@@ -831,11 +941,6 @@ func parseContentRange(v string) (start, end, total int64, ok bool) {
 		end = n
 	}
 	return start, end, total, true
-}
-
-type davMultistatus struct {
-	XMLName   xml.Name      `xml:"multistatus"`
-	Responses []davResponse `xml:"response"`
 }
 
 type davResponse struct {

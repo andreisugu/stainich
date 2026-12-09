@@ -60,7 +60,7 @@ func (s *Store) CountAssetsByLibrary(libraries []LibraryPrefix) (map[string]int,
 	query.WriteString(" END AS lib_key, COUNT(*) FROM assets" +
 		" WHERE deleted_at IS NULL AND original_path <> '' GROUP BY lib_key")
 
-	rows, err := s.db.Query(query.String(), args...)
+	rows, err := s.reader().Query(query.String(), args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: count assets by library: %w", err)
 	}

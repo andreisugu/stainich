@@ -887,10 +887,158 @@ func TestSnapshotGzipBytes(t *testing.T) {
 	}
 }
 
-func TestSingleConnectionNoNestedQueryDeadlock(t *testing.T) {
+func TestMonthCountsTrackAssetMutations(t *testing.T) {
+	s := newTestStore(t)
+	u := mustUser(t, s, "months@example.com")
+
+	jan := mustAsset(t, s, u.ID, "jan.jpg", time.Date(2024, 1, 5, 0, 0, 0, 0, time.UTC), "c-jan")
+	feb := mustAsset(t, s, u.ID, "feb.jpg", time.Date(2024, 2, 5, 0, 0, 0, 0, time.UTC), "c-feb")
+	locked := mustAsset(t, s, u.ID, "locked.jpg", time.Date(2024, 1, 9, 0, 0, 0, 0, time.UTC), "c-locked")
+	if _, err := s.UpdateAssetFields(u.ID, locked.ID, nil, ptrString("locked"), nil, nil, nil, nil, nil); err != nil {
+		t.Fatalf("set locked visibility: %v", err)
+	}
+
+	check := func(stage string) {
+		t.Helper()
+		for _, tc := range []struct {
+			visibility string
+			trashed    bool
+		}{
+			{"timeline", false},
+			{"timeline", true},
+			{"locked", false},
+		} {
+			want := rawMonthCounts(t, s, u.ID, tc.visibility, tc.trashed)
+			trashed := tc.trashed
+			got, err := s.GetTimeBuckets(u.ID, "", nil, &trashed, tc.visibility, "desc")
+			if err != nil {
+				t.Fatalf("%s: GetTimeBuckets: %v", stage, err)
+			}
+			if len(got) != len(want) {
+				t.Fatalf("%s: %s trashed=%v got %d buckets, want %d", stage, tc.visibility, tc.trashed, len(got), len(want))
+			}
+			for i, b := range got {
+				month := strings.TrimSuffix(b.TimeBucket, "-01T00:00:00.000Z")
+				if want[month] != b.Count {
+					t.Fatalf("%s: %s trashed=%v month %s count %d, want %d",
+						stage, tc.visibility, tc.trashed, month, b.Count, want[month])
+				}
+				if i > 0 && got[i-1].TimeBucket <= b.TimeBucket {
+					t.Fatalf("%s: buckets not descending: %q then %q", stage, got[i-1].TimeBucket, b.TimeBucket)
+				}
+			}
+		}
+	}
+
+	check("inserts")
+
+	// Moving an asset to another month must move its count.
+	moved := *jan
+	moved.FileCreatedAt = time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC)
+	moved.Exif = nil
+	if err := s.UpsertAsset(&moved); err != nil {
+		t.Fatalf("move january asset: %v", err)
+	}
+	check("month-move")
+
+	if err := s.TrashAssets(u.ID, []string{feb.ID}); err != nil {
+		t.Fatalf("trash: %v", err)
+	}
+	check("trash")
+	if err := s.RestoreAssets(u.ID, []string{feb.ID}); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	check("restore")
+
+	if _, err := s.UpdateAssetFields(u.ID, locked.ID, nil, ptrString("timeline"), nil, nil, nil, nil, nil); err != nil {
+		t.Fatalf("unlock: %v", err)
+	}
+	check("visibility")
+
+	if _, err := s.HardDeleteAssets(u.ID, []string{jan.ID}); err != nil {
+		t.Fatalf("hard delete: %v", err)
+	}
+	check("delete")
+}
+
+// rawMonthCounts computes the expected monthly buckets directly from assets,
+// bypassing the aggregate table.
+func rawMonthCounts(t *testing.T, s *Store, ownerID, visibility string, trashed bool) map[string]int {
+	t.Helper()
+	clause := "deleted_at IS NULL"
+	if trashed {
+		clause = "deleted_at IS NOT NULL"
+	}
+	rows, err := s.db.Query(`SELECT substr(file_created_at, 1, 7), COUNT(*) FROM assets
+		WHERE owner_id = ? AND visibility = ? AND `+clause+` GROUP BY 1`, ownerID, visibility)
+	if err != nil {
+		t.Fatalf("raw counts: %v", err)
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var (
+			month string
+			count int
+		)
+		if err := rows.Scan(&month, &count); err != nil {
+			t.Fatalf("raw counts scan: %v", err)
+		}
+		out[month] = count
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("raw counts rows: %v", err)
+	}
+	return out
+}
+
+func TestPathSizesInDirDirectChildrenOnly(t *testing.T) {
+	s := newTestStore(t)
+	u := mustUser(t, s, "paths@example.com")
+	a := mustAsset(t, s, u.ID, "dir/a.jpg", time.Date(2024, 5, 1, 0, 0, 0, 0, time.UTC), "c-a")
+	mustAsset(t, s, u.ID, "dir/b.jpg", time.Date(2024, 5, 2, 0, 0, 0, 0, time.UTC), "c-b")
+	mustAsset(t, s, u.ID, "dir/sub/c.jpg", time.Date(2024, 5, 3, 0, 0, 0, 0, time.UTC), "c-sub")
+	mustAsset(t, s, u.ID, "other/d.jpg", time.Date(2024, 5, 4, 0, 0, 0, 0, time.UTC), "c-other")
+
+	sizes, err := s.PathSizesInDir("immich/library/dir")
+	if err != nil {
+		t.Fatalf("PathSizesInDir: %v", err)
+	}
+	if len(sizes) != 2 {
+		t.Fatalf("sizes = %v, want only the two direct children", sizes)
+	}
+	if got := sizes[a.OriginalPath]; got != a.SizeBytes {
+		t.Fatalf("size for %q = %d, want %d", a.OriginalPath, got, a.SizeBytes)
+	}
+	if _, ok := sizes["immich/library/dir/sub/c.jpg"]; ok {
+		t.Fatal("subtree asset leaked into the direct-children result")
+	}
+	if empty, err := s.PathSizesInDir("immich/library/absent"); err != nil || len(empty) != 0 {
+		t.Fatalf("absent dir = %v, %v", empty, err)
+	}
+
+	meta, err := s.GetPathMeta(a.OriginalPath)
+	if err != nil {
+		t.Fatalf("GetPathMeta: %v", err)
+	}
+	if meta.ID != a.ID || meta.SizeBytes != a.SizeBytes {
+		t.Fatalf("meta = %+v, want id %s size %d", meta, a.ID, a.SizeBytes)
+	}
+	if _, err := s.GetPathMeta("immich/library/missing.jpg"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing meta error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestBoundedReadPoolKeepsReadsOffTheWriter(t *testing.T) {
 	s := newTestStore(t)
 	if got := s.db.Stats().MaxOpenConnections; got != 1 {
-		t.Fatalf("MaxOpenConnections = %d; want 1", got)
+		t.Fatalf("writer MaxOpenConnections = %d; want 1", got)
+	}
+	if s.reader() == s.db {
+		t.Fatal("reader pool shares the writer handle on a file database")
+	}
+	if got := s.reader().Stats().MaxOpenConnections; got != readPoolSize {
+		t.Fatalf("reader MaxOpenConnections = %d; want %d", got, readPoolSize)
 	}
 	u := mustUser(t, s, "deadlock@example.com")
 	for i := 0; i < 20; i++ {
@@ -898,27 +1046,42 @@ func TestSingleConnectionNoNestedQueryDeadlock(t *testing.T) {
 			time.Date(2024, 1, 1+i, 0, 0, 0, 0, time.UTC), "c-dl-"+string(rune('a'+i)))
 	}
 
-	done := make(chan struct{})
+	// Hold the writer's only connection, the way a long write or an open
+	// writer cursor does, and prove reads still flow through the pool.
+	held, err := s.db.Query(`SELECT id FROM assets`)
+	if err != nil {
+		t.Fatalf("hold writer: %v", err)
+	}
+
+	done := make(chan error, 1)
 	go func() {
-		defer close(done)
 		for i := 0; i < 5; i++ {
 			if _, _, err := s.QueryAssets(AssetFilter{OwnerID: u.ID, Query: "dl", Size: 10}); err != nil {
-				t.Errorf("QueryAssets in goroutine: %v", err)
+				done <- err
 				return
 			}
-			if _, err := s.GetExistingPathMap(); err != nil {
-				t.Errorf("GetExistingPathMap in goroutine: %v", err)
+			if _, err := s.PathSizesInDir("immich/library"); err != nil {
+				done <- err
 				return
 			}
 		}
+		done <- nil
 	}()
 	select {
-	case <-done:
-	case <-time.After(20 * time.Second):
-		t.Fatal("nested query deadlocked on the single SQLite connection")
+	case err := <-done:
+		if err != nil {
+			held.Close()
+			t.Fatalf("read through the pool: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		held.Close()
+		t.Fatal("reads waited on the writer connection held by an open cursor")
+	}
+	if err := held.Close(); err != nil {
+		t.Fatalf("release writer: %v", err)
 	}
 
-	// The documented safe pattern: drain, close, then query again.
+	// The writer is usable again now that its cursor is drained and closed.
 	rows, err := s.db.Query(`SELECT id FROM assets`)
 	if err != nil {
 		t.Fatalf("raw query: %v", err)
@@ -938,7 +1101,7 @@ func TestSingleConnectionNoNestedQueryDeadlock(t *testing.T) {
 		t.Fatalf("raw row count = %d; want 20", n)
 	}
 	if _, err := s.GetUserByID(u.ID); err != nil {
-		t.Fatalf("query after rows.Close: %v", err)
+		t.Fatalf("GetUserByID after release: %v", err)
 	}
 }
 

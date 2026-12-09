@@ -27,14 +27,15 @@ import (
 // Store is the subset of *store.Store required by the scanner.
 type Store interface {
 	ListUsers() ([]store.User, error)
-	GetExistingPathMap() (map[string]store.PathMeta, error)
+	PathSizesInDir(dir string) (map[string]int64, error)
+	GetPathMeta(origPath string) (store.PathMeta, error)
 	UpsertAsset(a *store.Asset) error
 	UpdateEncodedVideoPath(assetID, encPath string) error
 }
 
 // WebDAV is the subset of *storage.Client required by the scanner.
 type WebDAV interface {
-	ListDir(ctx context.Context, relDir string) ([]storage.Entry, error)
+	ListDirFunc(ctx context.Context, relDir string, fn func(storage.Entry) error) error
 	ReadRange(ctx context.Context, relPath string, offset, length int64) ([]byte, int64, error)
 }
 
@@ -190,7 +191,6 @@ type scanRun struct {
 	uploadPrefix string
 	ownerByLabel map[string]string
 	defaultOwner string
-	existing     map[string]store.PathMeta
 }
 
 func (s *Scanner) scan(ctx context.Context, force bool) error {
@@ -201,13 +201,6 @@ func (s *Scanner) scan(ctx context.Context, force bool) error {
 		return err
 	}
 	ownerByLabel, defaultOwner := resolveOwners(users)
-
-	existing, err := s.st.GetExistingPathMap()
-	if err != nil {
-		err = fmt.Errorf("load existing paths: %w", err)
-		s.noteError(err)
-		return err
-	}
 
 	// A library that fails somewhere must not stop the others: each walk
 	// contributes its own failures to this list.
@@ -223,7 +216,6 @@ func (s *Scanner) scan(ctx context.Context, force bool) error {
 			uploadPrefix: s.cfg.UploadPrefix,
 			ownerByLabel: ownerByLabel,
 			defaultOwner: defaultOwner,
-			existing:     existing,
 		}
 		if err := s.scanLibrary(ctx, run, prefix); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
@@ -235,8 +227,8 @@ func (s *Scanner) scan(ctx context.Context, force bool) error {
 
 	if encPrefix := strings.Trim(s.cfg.EncodedPrefix, "/"); encPrefix != "" {
 		w := &walkState{ctx: ctx, dav: s.dav, tolerateMissingRoot: true}
-		err := w.walk(encPrefix, true, func(relPath string, _ storage.Entry) error {
-			s.mapEncoded(ctx, relPath)
+		err := w.walk(encPrefix, true, func(job fileJob) error {
+			s.mapEncoded(ctx, job.path)
 			return nil
 		})
 		if err != nil {
@@ -256,10 +248,14 @@ func (s *Scanner) scan(ctx context.Context, force bool) error {
 	return errors.Join(walkErrs...)
 }
 
-// fileJob is one file handed from the directory walker to the worker pool.
+// fileJob is one file handed from the directory walker to the worker pool,
+// with the size the catalogue already has for that path so the worker can skip
+// an unchanged file without another query.
 type fileJob struct {
-	path  string
-	entry storage.Entry
+	path     string
+	entry    storage.Entry
+	prevSize int64
+	hadPrev  bool
 }
 
 // scanLibrary walks prefix on one goroutine while a bounded pool of workers
@@ -275,10 +271,10 @@ func (s *Scanner) scanLibrary(ctx context.Context, run *scanRun, prefix string) 
 	walked := make(chan *walkState, 1)
 
 	go func() {
-		w := &walkState{ctx: ctx, dav: s.dav}
-		err := w.walk(prefix, true, func(relPath string, entry storage.Entry) error {
+		w := &walkState{ctx: ctx, dav: s.dav, st: s.st}
+		err := w.walk(prefix, true, func(job fileJob) error {
 			select {
-			case jobs <- fileJob{path: relPath, entry: entry}:
+			case jobs <- job:
 				return nil
 			case <-ctx.Done():
 				return ctx.Err()
@@ -300,7 +296,7 @@ func (s *Scanner) scanLibrary(ctx context.Context, run *scanRun, prefix string) 
 				if ctx.Err() != nil {
 					continue
 				}
-				s.processFile(ctx, run, job.path, job.entry)
+				s.processFile(ctx, run, job)
 			}
 		}()
 	}
@@ -322,12 +318,18 @@ func (s *Scanner) scanLibrary(ctx context.Context, run *scanRun, prefix string) 
 type walkState struct {
 	ctx                 context.Context
 	dav                 WebDAV
+	st                  Store // nil when the walk only maps encoded videos
 	tolerateMissingRoot bool
 	failures            []error
 	fatal               error
 }
 
-func (w *walkState) walk(dir string, root bool, fn func(relPath string, entry storage.Entry) error) error {
+// walk lists one directory as a stream and processes its files before
+// descending into its subdirectories. Entries are only held for the duration of
+// one directory, never one library; the response body itself is decoded
+// incrementally by the storage client, so a directory with tens of thousands of
+// entries costs a slice of parsed entries rather than a copy of the XML.
+func (w *walkState) walk(dir string, root bool, fn func(job fileJob) error) error {
 	dir = strings.Trim(dir, "/")
 	if dir == "" {
 		return nil
@@ -335,7 +337,41 @@ func (w *walkState) walk(dir string, root bool, fn func(relPath string, entry st
 	if err := w.ctx.Err(); err != nil {
 		return err
 	}
-	entries, err := w.dav.ListDir(w.ctx, dir)
+	// Only this directory's known sizes are materialised, never the library's.
+	var sizes map[string]int64
+	if w.st != nil {
+		known, err := w.st.PathSizesInDir(dir)
+		if err != nil {
+			w.failures = append(w.failures, fmt.Errorf("known sizes for %q: %w", dir, err))
+			return nil
+		}
+		sizes = known
+	}
+	seen := make(map[string]struct{}, 64)
+	files := make([]fileJob, 0, 32)
+	subdirs := make([]string, 0, 8)
+	err := w.dav.ListDirFunc(w.ctx, dir, func(entry storage.Entry) error {
+		name := strings.Trim(strings.TrimSpace(entry.Name), "/")
+		if name == "" || name == "." || name == ".." {
+			return nil
+		}
+		if _, duplicate := seen[name]; duplicate {
+			// A WebDAV server that repeats an entry must not produce two
+			// assets for one path.
+			return nil
+		}
+		seen[name] = struct{}{}
+		relPath := path.Join(dir, name)
+		if entry.IsDir {
+			if !skipDirName(name) {
+				subdirs = append(subdirs, relPath)
+			}
+			return nil
+		}
+		size, hadPrev := sizes[relPath]
+		files = append(files, fileJob{path: relPath, entry: entry, prevSize: size, hadPrev: hadPrev})
+		return nil
+	})
 	if err != nil {
 		if ctxErr := w.ctx.Err(); ctxErr != nil {
 			return ctxErr
@@ -348,42 +384,27 @@ func (w *walkState) walk(dir string, root bool, fn func(relPath string, entry st
 		w.failures = append(w.failures, fmt.Errorf("list %q: %w", dir, err))
 		return nil
 	}
-	seen := make(map[string]struct{}, len(entries))
-	for _, entry := range entries {
+	for _, job := range files {
 		if err := w.ctx.Err(); err != nil {
 			return err
 		}
-		name := strings.Trim(strings.TrimSpace(entry.Name), "/")
-		if name == "" || name == "." || name == ".." {
-			continue
+		if err := fn(job); err != nil {
+			return err
 		}
-		if _, duplicate := seen[name]; duplicate {
-			// A WebDAV server that repeats an entry must not produce two
-			// assets for one path.
-			continue
-		}
-		seen[name] = struct{}{}
-		relPath := path.Join(dir, name)
-		if entry.IsDir {
-			if skipDirName(name) {
-				continue
-			}
-			if err := w.walk(relPath, false, fn); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := fn(relPath, entry); err != nil {
+	}
+	for _, sub := range subdirs {
+		if err := w.walk(sub, false, fn); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *Scanner) processFile(ctx context.Context, run *scanRun, relPath string, entry storage.Entry) {
+func (s *Scanner) processFile(ctx context.Context, run *scanRun, job fileJob) {
 	if err := ctx.Err(); err != nil {
 		return
 	}
+	relPath, entry := job.path, job.entry
 	name := entry.Name
 	if name == "" {
 		name = path.Base(relPath)
@@ -394,10 +415,23 @@ func (s *Scanner) processFile(ctx context.Context, run *scanRun, relPath string,
 	}
 	s.scanned.Add(1)
 
-	prev, hadPrev := run.existing[relPath]
-	if !run.force && hadPrev && prev.SizeBytes == entry.Size {
+	if !run.force && job.hadPrev && job.prevSize == entry.Size {
 		s.skipped.Add(1)
 		return
+	}
+	var prev store.PathMeta
+	hadPrev := job.hadPrev
+	if hadPrev {
+		known, err := s.st.GetPathMeta(relPath)
+		switch {
+		case err == nil:
+			prev = known
+		case errors.Is(err, store.ErrNotFound):
+			hadPrev = false
+		default:
+			s.noteError(fmt.Errorf("load path meta %s: %w", relPath, err))
+			return
+		}
 	}
 
 	head, _, err := s.dav.ReadRange(ctx, relPath, 0, headProbeBytes)
