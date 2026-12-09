@@ -588,21 +588,7 @@ func (h *Handler) streamAssetFaces(out *syncStream, ownerID, entityType string, 
 		}
 		for i := range page {
 			f := &page[i]
-			data := map[string]any{
-				"id":            f.ID,
-				"assetId":       f.AssetID,
-				"personId":      f.PersonID,
-				"imageWidth":    f.ImageWidth,
-				"imageHeight":   f.ImageHeight,
-				"boundingBoxX1": f.BoundingBoxX1,
-				"boundingBoxY1": f.BoundingBoxY1,
-				"boundingBoxX2": f.BoundingBoxX2,
-				"boundingBoxY2": f.BoundingBoxY2,
-				"sourceType":    f.SourceType,
-				"deletedAt":     isoTimePtr(f.DeletedAt),
-				"isVisible":     f.IsVisible,
-			}
-			if err := out.emit(entityType, f.UpdateID, data); err != nil {
+			if err := out.emit(entityType, f.UpdateID, syncAssetFaceData(f)); err != nil {
 				return err
 			}
 		}
@@ -615,66 +601,154 @@ func (h *Handler) streamAssetFaces(out *syncStream, ownerID, entityType string, 
 
 // ---- DTO builders ----
 
-func syncAssetV2Data(a *store.Asset) map[string]any {
+// assetV2DTO is the wire shape of one AssetV2 sync line. It is a struct, not a
+// map[string]any, because the sync stream renders one line per entity (221k+
+// assets on the live library) and map encoding costs far more CPU and allocs
+// per line. Nullable fields are pointers WITHOUT omitempty so they stay present
+// as explicit null, as the Immich v3.4.2 mobile conformance test requires.
+type assetV2DTO struct {
+	ID               string  `json:"id"`
+	OwnerID          string  `json:"ownerId"`
+	OriginalFileName string  `json:"originalFileName"`
+	Thumbhash        *string `json:"thumbhash"`
+	Checksum         string  `json:"checksum"`
+	FileCreatedAt    string  `json:"fileCreatedAt"`
+	FileModifiedAt   string  `json:"fileModifiedAt"`
+	CreatedAt        string  `json:"createdAt"`
+	LocalDateTime    string  `json:"localDateTime"`
+	Duration         *int64  `json:"duration"`
+	Type             string  `json:"type"`
+	DeletedAt        *string `json:"deletedAt"`
+	IsFavorite       bool    `json:"isFavorite"`
+	Visibility       string  `json:"visibility"`
+	LivePhotoVideoID *string `json:"livePhotoVideoId"`
+	StackID          *string `json:"stackId"`
+	LibraryID        *string `json:"libraryId"`
+	Width            *int    `json:"width"`
+	Height           *int    `json:"height"`
+	IsEdited         bool    `json:"isEdited"`
+}
+
+func syncAssetV2Data(a *store.Asset) assetV2DTO {
 	visibility := a.Visibility
 	if visibility == "" {
 		visibility = "timeline"
 	}
-	var duration *int64
-	if a.DurationMs != nil {
-		duration = a.DurationMs
-	}
-	return map[string]any{
-		"id":               a.ID,
-		"ownerId":          a.OwnerID,
-		"originalFileName": a.OriginalFileName,
-		"thumbhash":        strOrNil(a.Thumbhash),
-		"checksum":         a.Checksum,
-		"fileCreatedAt":    isoTime(a.FileCreatedAt),
-		"fileModifiedAt":   isoTime(a.FileModifiedAt),
-		"createdAt":        isoTime(a.CreatedAt),
-		"localDateTime":    isoTime(a.LocalDateTime),
-		"duration":         duration,
-		"type":             a.Type,
-		"deletedAt":        isoTimePtr(a.DeletedAt),
-		"isFavorite":       a.IsFavorite,
-		"visibility":       visibility,
-		"livePhotoVideoId": a.LivePhotoVideoID,
-		"stackId":          a.StackID,
-		"libraryId":        a.LibraryID,
-		"width":            a.Width,
-		"height":           a.Height,
-		"isEdited":         a.IsEdited,
+	return assetV2DTO{
+		ID:               a.ID,
+		OwnerID:          a.OwnerID,
+		OriginalFileName: a.OriginalFileName,
+		Thumbhash:        strOrNil(a.Thumbhash),
+		Checksum:         a.Checksum,
+		FileCreatedAt:    isoTime(a.FileCreatedAt),
+		FileModifiedAt:   isoTime(a.FileModifiedAt),
+		CreatedAt:        isoTime(a.CreatedAt),
+		LocalDateTime:    isoTime(a.LocalDateTime),
+		Duration:         a.DurationMs,
+		Type:             a.Type,
+		DeletedAt:        isoTimePtr(a.DeletedAt),
+		IsFavorite:       a.IsFavorite,
+		Visibility:       visibility,
+		LivePhotoVideoID: a.LivePhotoVideoID,
+		StackID:          a.StackID,
+		LibraryID:        a.LibraryID,
+		Width:            a.Width,
+		Height:           a.Height,
+		IsEdited:         a.IsEdited,
 	}
 }
 
-func syncAssetExifV1Data(ex *store.AssetExif) map[string]any {
-	return map[string]any{
-		"assetId":            ex.AssetID,
-		"description":        strOrNil(ex.Description),
-		"exifImageWidth":     ex.ExifImageWidth,
-		"exifImageHeight":    ex.ExifImageHeight,
-		"fileSizeInByte":     ex.FileSizeInByte,
-		"orientation":        strOrNil(ex.Orientation),
-		"dateTimeOriginal":   isoTimePtr(ex.DateTimeOriginal),
-		"modifyDate":         isoTimePtr(ex.ModifyDate),
-		"timeZone":           strOrNil(ex.TimeZone),
-		"latitude":           ex.Latitude,
-		"longitude":          ex.Longitude,
-		"projectionType":     strOrNil(ex.ProjectionType),
-		"city":               strOrNil(ex.City),
-		"state":              strOrNil(ex.State),
-		"country":            strOrNil(ex.Country),
-		"make":               strOrNil(ex.Make),
-		"model":              strOrNil(ex.Model),
-		"lensModel":          strOrNil(ex.LensModel),
-		"fNumber":            ex.FNumber,
-		"focalLength":        ex.FocalLength,
-		"iso":                ex.ISO,
-		"exposureTime":       strOrNil(ex.ExposureTime),
-		"profileDescription": strOrNil(ex.ProfileDescription),
-		"rating":             ex.Rating,
-		"fps":                ex.FPS,
+// assetExifV1DTO mirrors the AssetExifV1 sync line; same struct rationale and
+// null-preservation rule as assetV2DTO.
+type assetExifV1DTO struct {
+	AssetID            string   `json:"assetId"`
+	Description        *string  `json:"description"`
+	ExifImageWidth     *int     `json:"exifImageWidth"`
+	ExifImageHeight    *int     `json:"exifImageHeight"`
+	FileSizeInByte     *int64   `json:"fileSizeInByte"`
+	Orientation        *string  `json:"orientation"`
+	DateTimeOriginal   *string  `json:"dateTimeOriginal"`
+	ModifyDate         *string  `json:"modifyDate"`
+	TimeZone           *string  `json:"timeZone"`
+	Latitude           *float64 `json:"latitude"`
+	Longitude          *float64 `json:"longitude"`
+	ProjectionType     *string  `json:"projectionType"`
+	City               *string  `json:"city"`
+	State              *string  `json:"state"`
+	Country            *string  `json:"country"`
+	Make               *string  `json:"make"`
+	Model              *string  `json:"model"`
+	LensModel          *string  `json:"lensModel"`
+	FNumber            *float64 `json:"fNumber"`
+	FocalLength        *float64 `json:"focalLength"`
+	ISO                *int     `json:"iso"`
+	ExposureTime       *string  `json:"exposureTime"`
+	ProfileDescription *string  `json:"profileDescription"`
+	Rating             *int     `json:"rating"`
+	FPS                *float64 `json:"fps"`
+}
+
+func syncAssetExifV1Data(ex *store.AssetExif) assetExifV1DTO {
+	return assetExifV1DTO{
+		AssetID:            ex.AssetID,
+		Description:        strOrNil(ex.Description),
+		ExifImageWidth:     ex.ExifImageWidth,
+		ExifImageHeight:    ex.ExifImageHeight,
+		FileSizeInByte:     ex.FileSizeInByte,
+		Orientation:        strOrNil(ex.Orientation),
+		DateTimeOriginal:   isoTimePtr(ex.DateTimeOriginal),
+		ModifyDate:         isoTimePtr(ex.ModifyDate),
+		TimeZone:           strOrNil(ex.TimeZone),
+		Latitude:           ex.Latitude,
+		Longitude:          ex.Longitude,
+		ProjectionType:     strOrNil(ex.ProjectionType),
+		City:               strOrNil(ex.City),
+		State:              strOrNil(ex.State),
+		Country:            strOrNil(ex.Country),
+		Make:               strOrNil(ex.Make),
+		Model:              strOrNil(ex.Model),
+		LensModel:          strOrNil(ex.LensModel),
+		FNumber:            ex.FNumber,
+		FocalLength:        ex.FocalLength,
+		ISO:                ex.ISO,
+		ExposureTime:       strOrNil(ex.ExposureTime),
+		ProfileDescription: strOrNil(ex.ProfileDescription),
+		Rating:             ex.Rating,
+		FPS:                ex.FPS,
+	}
+}
+
+// assetFaceDTO is the AssetFaceV2/V3 sync line, struct-encoded for the same
+// reason as assetV2DTO (109k faces on the live library).
+type assetFaceDTO struct {
+	ID            string  `json:"id"`
+	AssetID       string  `json:"assetId"`
+	PersonID      *string `json:"personId"`
+	ImageWidth    int     `json:"imageWidth"`
+	ImageHeight   int     `json:"imageHeight"`
+	BoundingBoxX1 int     `json:"boundingBoxX1"`
+	BoundingBoxY1 int     `json:"boundingBoxY1"`
+	BoundingBoxX2 int     `json:"boundingBoxX2"`
+	BoundingBoxY2 int     `json:"boundingBoxY2"`
+	SourceType    string  `json:"sourceType"`
+	DeletedAt     *string `json:"deletedAt"`
+	IsVisible     bool    `json:"isVisible"`
+}
+
+func syncAssetFaceData(f *store.AssetFace) assetFaceDTO {
+	return assetFaceDTO{
+		ID:            f.ID,
+		AssetID:       f.AssetID,
+		PersonID:      f.PersonID,
+		ImageWidth:    f.ImageWidth,
+		ImageHeight:   f.ImageHeight,
+		BoundingBoxX1: f.BoundingBoxX1,
+		BoundingBoxY1: f.BoundingBoxY1,
+		BoundingBoxX2: f.BoundingBoxX2,
+		BoundingBoxY2: f.BoundingBoxY2,
+		SourceType:    f.SourceType,
+		DeletedAt:     isoTimePtr(f.DeletedAt),
+		IsVisible:     f.IsVisible,
 	}
 }
 
