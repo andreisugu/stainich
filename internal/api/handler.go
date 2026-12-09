@@ -27,6 +27,11 @@ func New(deps Deps) *Handler {
 func (h *Handler) registerRoutes() {
 	mux := h.mux
 
+	// ---- Discovery ----
+	// The official mobile app probes this unauthenticated route before any API
+	// call and uses api.endpoint as its base path. Real Immich answers /api.
+	mux.HandleFunc("GET /.well-known/immich", h.handleWellKnownImmich)
+
 	// ---- Server / system ----
 	mux.HandleFunc("GET /api/server/ping", h.handleServerPing)
 	mux.HandleFunc("GET /api/server/version", h.handleServerVersion)

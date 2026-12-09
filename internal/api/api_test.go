@@ -363,6 +363,21 @@ func TestImmichV342MobileConformance(t *testing.T) {
 		if w5DecodeMap(t, body)["res"] != "pong" {
 			t.Fatalf("ping body = %q, want res=pong", string(body))
 		}
+		// The official mobile app resolves the API base path from
+		// /.well-known/immich before issuing any /api call. Without it the app
+		// keeps the bare origin as its base path, requests /server/version
+		// instead of /api/server/version, treats the 404 as "no server version",
+		// and blocks the login screen with the compatibility banner.
+		resp, body = w5Do(t, http.MethodGet, server.URL+"/.well-known/immich", "", nil, nil)
+		w5RequireStatus(t, "well-known immich", resp, http.StatusOK)
+		if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+			t.Fatalf("well-known content type = %q, want application/json", ct)
+		}
+		discovery := w5DecodeMap(t, body)
+		api, _ := discovery["api"].(map[string]any)
+		if api == nil || api["endpoint"] != "/api" {
+			t.Fatalf("well-known immich = %#v, want api.endpoint=/api", discovery)
+		}
 		resp, body = w5Do(t, http.MethodGet, server.URL+"/api/server/version", "", nil, nil)
 		w5RequireStatus(t, "version", resp, http.StatusOK)
 		version := w5DecodeMap(t, body)

@@ -16,6 +16,15 @@ var picliteStartedAt = time.Now()
 
 // ---- Server endpoints ----
 
+// handleWellKnownImmich advertises the API base path to Immich clients. The
+// mobile app probes it before login; a 404 leaves the app using the bare
+// origin, so /server/version and every other call miss the /api prefix.
+func (h *Handler) handleWellKnownImmich(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"api": map[string]string{"endpoint": "/api"},
+	})
+}
+
 func (h *Handler) handleServerPing(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"res": "pong"})
 }
