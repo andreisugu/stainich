@@ -1,0 +1,39 @@
+# Built binaries
+/piclite
+/piclite.exe
+/dist/
+
+# SQLite database and its write-ahead log
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Local configuration and secrets (the examples are tracked)
+/config.yml
+/secrets.yml
+*.secret
+.env
+.env.*
+
+# Runtime data: thumbnail cache, avatars, backups
+/data/
+/thumbs/
+/avatars/
+/backups/
+
+# Test and profiling output
+*.test
+*.out
+coverage.*
+
+# Editor and OS noise
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~
+.idea/
+.vscode/

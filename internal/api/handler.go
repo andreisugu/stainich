@@ -1,0 +1,239 @@
+package api
+
+import (
+	"log"
+	"net/http"
+	"runtime/debug"
+	"strings"
+)
+
+// New constructs the PicLite HTTP handler and registers every Immich v3.4.2
+// compatible route plus the PicLite admin endpoints.
+func New(deps Deps) *Handler {
+	h := &Handler{
+		cfg:     deps.Config,
+		secrets: deps.Secrets,
+		st:      deps.Store,
+		dav:     deps.Storage,
+		thumbs:  deps.Thumbs,
+		scan:    deps.Scanner,
+		webUI:   deps.WebUI,
+		mux:     http.NewServeMux(),
+	}
+	h.registerRoutes()
+	return h
+}
+
+func (h *Handler) registerRoutes() {
+	mux := h.mux
+
+	// ---- Server / system ----
+	mux.HandleFunc("GET /api/server/ping", h.handleServerPing)
+	mux.HandleFunc("GET /api/server/version", h.handleServerVersion)
+	mux.HandleFunc("GET /api/server/about", h.handleServerAbout)
+	mux.HandleFunc("GET /api/server/config", h.handleServerConfig)
+	mux.HandleFunc("GET /api/server/features", h.handleServerFeatures)
+	mux.HandleFunc("GET /api/server/media-types", h.handleServerMediaTypes)
+	mux.HandleFunc("GET /api/server/storage", h.handleServerStorage)
+	mux.HandleFunc("GET /api/server/statistics", h.handleServerStatistics)
+	mux.HandleFunc("GET /api/server/theme", h.handleServerTheme)
+	mux.HandleFunc("GET /api/server/version-history", h.handleServerVersionHistory)
+	mux.HandleFunc("GET /api/server/version-check", h.handleServerVersionCheck)
+	mux.HandleFunc("GET /api/server/apk-links", h.handleServerAPKLinks)
+	mux.HandleFunc("GET /api/system-config", h.handleSystemConfig)
+	mux.HandleFunc("GET /api/system-metadata/admin-onboarding", h.handleGetAdminOnboarding)
+	mux.HandleFunc("POST /api/system-metadata/admin-onboarding", h.handleSetAdminOnboarding)
+
+	// ---- Auth ----
+	mux.HandleFunc("POST /api/auth/login", h.handleLogin)
+	mux.HandleFunc("POST /api/auth/logout", h.handleLogout)
+	mux.HandleFunc("POST /api/auth/admin-sign-up", h.handleAdminSignUp)
+	mux.HandleFunc("POST /api/auth/validateToken", h.handleValidateToken)
+	mux.HandleFunc("GET /api/auth/status", h.handleAuthStatus)
+	mux.HandleFunc("POST /api/auth/change-password", h.handleChangePassword)
+	mux.HandleFunc("POST /api/auth/session/lock", h.handleSessionLock)
+	mux.HandleFunc("POST /api/auth/session/unlock", h.handleSessionUnlock)
+	mux.HandleFunc("POST /api/oauth/authorize", h.handleOAuthAuthorize)
+	mux.HandleFunc("POST /api/oauth/mobile-redirect", h.handleOAuthMobileRedirect)
+
+	// ---- Sessions & API keys ----
+	mux.HandleFunc("GET /api/sessions", h.handleListSessions)
+	mux.HandleFunc("DELETE /api/sessions", h.handleDeleteAllSessions)
+	mux.HandleFunc("DELETE /api/sessions/{id}", h.handleDeleteSession)
+	mux.HandleFunc("GET /api/api-keys", h.handleListAPIKeys)
+	mux.HandleFunc("POST /api/api-keys", h.handleCreateAPIKey)
+	mux.HandleFunc("DELETE /api/api-keys/{id}", h.handleDeleteAPIKey)
+
+	// ---- Users ----
+	mux.HandleFunc("GET /api/users/me", h.handleGetMyUser)
+	mux.HandleFunc("PUT /api/users/me", h.handleUpdateMyUser)
+	mux.HandleFunc("GET /api/users/me/preferences", h.handleGetMyPreferences)
+	mux.HandleFunc("PUT /api/users/me/preferences", h.handlePutMyPreferences)
+	mux.HandleFunc("GET /api/users/me/onboarding", h.handleGetMyOnboarding)
+	mux.HandleFunc("PUT /api/users/me/onboarding", h.handlePutMyOnboarding)
+	mux.HandleFunc("GET /api/users/me/license", h.handleGetMyLicense)
+	mux.HandleFunc("GET /api/users", h.handleListUsers)
+	mux.HandleFunc("GET /api/users/{id}", h.handleGetUser)
+	mux.HandleFunc("GET /api/users/{id}/profile-image", h.handleGetUserProfileImage)
+	mux.HandleFunc("GET /api/admin/users", h.handleAdminListUsers)
+	mux.HandleFunc("POST /api/admin/users", h.handleAdminCreateUser)
+	mux.HandleFunc("PUT /api/admin/users/{id}", h.handleAdminUpdateUser)
+	mux.HandleFunc("DELETE /api/admin/users/{id}", h.handleAdminDeleteUser)
+
+	// ---- Sync v2 ----
+	mux.HandleFunc("POST /api/sync/stream", h.handleSyncStream)
+	mux.HandleFunc("GET /api/sync/ack", h.handleSyncAckGet)
+	mux.HandleFunc("POST /api/sync/ack", h.handleSyncAckSet)
+	mux.HandleFunc("DELETE /api/sync/ack", h.handleSyncAckDelete)
+	mux.HandleFunc("POST /api/sync/full-sync", h.handleSyncFullSync)
+
+	// ---- Timeline / collections ----
+	mux.HandleFunc("GET /api/timeline/buckets", h.handleTimelineBuckets)
+	mux.HandleFunc("GET /api/timeline/bucket", h.handleTimelineBucket)
+	mux.HandleFunc("GET /api/partners", h.handlePartners)
+	mux.HandleFunc("GET /api/stacks", h.handleStacks)
+	mux.HandleFunc("GET /api/tags", h.handleTags)
+	mux.HandleFunc("GET /api/libraries", h.handleLibraries)
+	mux.HandleFunc("GET /api/notifications", h.handleNotifications)
+	mux.HandleFunc("GET /api/view/folder/unique-paths", h.handleFolderUniquePaths)
+
+	// ---- Socket.IO graceful stub ----
+	mux.HandleFunc("GET /api/socket.io/", h.handleSocketIOGet)
+	mux.HandleFunc("POST /api/socket.io/", h.handleSocketIOPost)
+
+	// ---- PicLite admin ----
+	mux.HandleFunc("GET /api/piclite/stats", h.handlePicLiteStats)
+	mux.HandleFunc("GET /api/piclite/scan", h.handlePicLiteScanStatus)
+	mux.HandleFunc("POST /api/piclite/scan", h.handlePicLiteScanTrigger)
+	mux.HandleFunc("POST /api/piclite/backup", h.handlePicLiteBackup)
+
+	// ---- Assets ----
+	mux.HandleFunc("POST /api/assets", h.handleUploadAsset)
+	mux.HandleFunc("POST /api/assets/bulk-upload-check", h.handleBulkUploadCheck)
+	mux.HandleFunc("POST /api/assets/exist", h.handleAssetsExist)
+	mux.HandleFunc("GET /api/assets/device/{deviceId}", h.handleGetDeviceAssets)
+	mux.HandleFunc("GET /api/assets/statistics", h.handleAssetStatistics)
+	mux.HandleFunc("GET /api/assets/{id}", h.handleGetAsset)
+	mux.HandleFunc("PUT /api/assets/{id}", h.handleUpdateAsset)
+	mux.HandleFunc("PUT /api/assets", h.handleUpdateAssets)
+	mux.HandleFunc("DELETE /api/assets", h.handleDeleteAssets)
+	// The three asset sub-resources share one wildcard pattern: registering
+	// them individually would collide with the literal /api/assets/device/{id}
+	// route, which net/http rejects because neither pattern is more specific.
+	mux.HandleFunc("GET /api/assets/{id}/{action...}", h.handleAssetSubresource)
+	mux.HandleFunc("POST /api/trash/empty", h.handleTrashEmpty)
+	mux.HandleFunc("POST /api/trash/restore", h.handleTrashRestore)
+	mux.HandleFunc("POST /api/trash/restore/assets", h.handleTrashRestoreAssets)
+
+	// ---- Albums ----
+	mux.HandleFunc("GET /api/albums", h.handleListAlbums)
+	mux.HandleFunc("POST /api/albums", h.handleCreateAlbum)
+	mux.HandleFunc("GET /api/albums/statistics", h.handleAlbumStatistics)
+	mux.HandleFunc("PUT /api/albums/assets", h.handleBulkAddAlbumsAssets)
+	mux.HandleFunc("GET /api/albums/{id}", h.handleGetAlbum)
+	mux.HandleFunc("PATCH /api/albums/{id}", h.handleUpdateAlbum)
+	mux.HandleFunc("DELETE /api/albums/{id}", h.handleDeleteAlbum)
+	mux.HandleFunc("PUT /api/albums/{id}/assets", h.handleAddAlbumAssets)
+	mux.HandleFunc("DELETE /api/albums/{id}/assets", h.handleRemoveAlbumAssets)
+	mux.HandleFunc("PUT /api/albums/{id}/users", h.handleAddAlbumUsers)
+	mux.HandleFunc("DELETE /api/albums/{id}/user/{userId}", h.handleRemoveAlbumUser)
+
+	// ---- Search / map / memories ----
+	mux.HandleFunc("POST /api/search/metadata", h.handleSearchMetadata)
+	mux.HandleFunc("POST /api/search/smart", h.handleSearchSmart)
+	mux.HandleFunc("GET /api/search/explore", h.handleSearchExplore)
+	mux.HandleFunc("GET /api/search/cities", h.handleSearchCities)
+	mux.HandleFunc("GET /api/search/places", h.handleSearchPlaces)
+	mux.HandleFunc("POST /api/search/statistics", h.handleSearchStatistics)
+	mux.HandleFunc("GET /api/search/suggestions", h.handleSearchSuggestions)
+	mux.HandleFunc("GET /api/map/markers", h.handleMapMarkers)
+	mux.HandleFunc("GET /api/memories", h.handleMemories)
+
+	// ---- People ----
+	mux.HandleFunc("GET /api/people", h.handleListPeople)
+	mux.HandleFunc("PUT /api/people", h.handleUpdatePeople)
+	mux.HandleFunc("GET /api/people/{id}", h.handleGetPerson)
+	mux.HandleFunc("PUT /api/people/{id}", h.handleUpdatePerson)
+	mux.HandleFunc("GET /api/people/{id}/thumbnail", h.handlePersonThumbnail)
+	mux.HandleFunc("GET /api/people/{id}/statistics", h.handlePersonStatistics)
+
+	// ---- Shared links ----
+	mux.HandleFunc("GET /api/shared-links", h.handleListSharedLinks)
+	mux.HandleFunc("POST /api/shared-links", h.handleCreateSharedLink)
+	mux.HandleFunc("GET /api/shared-links/me", h.handleGetMySharedLink)
+	mux.HandleFunc("GET /api/shared-links/{id}", h.handleGetSharedLink)
+	mux.HandleFunc("DELETE /api/shared-links/{id}", h.handleDeleteSharedLink)
+
+	// ---- Root: embedded Web UI, or 404 JSON for unknown API paths ----
+	mux.HandleFunc("/", h.handleRoot)
+}
+
+// ServeHTTP applies CORS, panic recovery, and dispatches to the mux.
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			log.Printf("api: panic on %s %s: %v\n%s", r.Method, r.URL.Path, rec, debug.Stack())
+			writeError(w, http.StatusInternalServerError, "Internal server error")
+		}
+	}()
+
+	origin := r.Header.Get("Origin")
+	if origin != "" {
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+		w.Header().Add("Vary", "Origin")
+	} else {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+	}
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers",
+		"Authorization, Content-Type, Accept, x-api-key, x-immich-checksum, "+
+			"x-immich-share-key, x-immich-user-token, x-immich-session-token, "+
+			"x-immich-device-type, x-immich-device-os, x-immich-app-version, x-immich-timezone")
+	w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Type, Content-Range")
+	w.Header().Set("Access-Control-Max-Age", "86400")
+
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	if h.mux == nil {
+		writeError(w, http.StatusNotFound, "Not found")
+		return
+	}
+	h.mux.ServeHTTP(w, r)
+}
+
+// handleRoot serves the embedded Web UI for non-API paths and a JSON 404 for
+// unknown /api/ paths so the mobile client never receives an HTML error page.
+func (h *Handler) handleRoot(w http.ResponseWriter, r *http.Request) {
+	if isAPIPath(r.URL.Path) {
+		writeError(w, http.StatusNotFound, "Cannot "+r.Method+" "+r.URL.Path)
+		return
+	}
+	if h.webUI != nil {
+		h.webUI.ServeHTTP(w, r)
+		return
+	}
+	writeError(w, http.StatusNotFound, "Not found")
+}
+
+// handleAssetSubresource dispatches the Immich asset sub-resources reached
+// through the single GET /api/assets/{id}/{action...} pattern.
+func (h *Handler) handleAssetSubresource(w http.ResponseWriter, r *http.Request) {
+	switch r.PathValue("action") {
+	case "thumbnail":
+		h.handleAssetThumbnail(w, r)
+	case "original":
+		h.handleAssetOriginal(w, r)
+	case "video/playback":
+		h.handleAssetVideoPlayback(w, r)
+	default:
+		writeError(w, http.StatusNotFound, "Cannot "+r.Method+" "+r.URL.Path)
+	}
+}
+
+func isAPIPath(path string) bool {
+	return path == "/api" || strings.HasPrefix(path, "/api/")
+}

@@ -1,0 +1,1185 @@
+package api
+
+import (
+	"context"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"chaonius/piclite/internal/config"
+	"chaonius/piclite/internal/media"
+	"chaonius/piclite/internal/store"
+)
+
+// ---------------------------------------------------------------------------
+// Upload
+// ---------------------------------------------------------------------------
+
+type w5UploadFields struct {
+	DeviceAssetID  string
+	DeviceID       string
+	FileCreatedAt  string
+	FileModifiedAt string
+	IsFavorite     string
+	Visibility     string
+	Duration       string
+	Filename       string
+}
+
+func (f *w5UploadFields) set(name, value string) {
+	switch name {
+	case "deviceAssetId":
+		f.DeviceAssetID = value
+	case "deviceId":
+		f.DeviceID = value
+	case "fileCreatedAt":
+		f.FileCreatedAt = value
+	case "fileModifiedAt":
+		f.FileModifiedAt = value
+	case "isFavorite":
+		f.IsFavorite = value
+	case "visibility":
+		f.Visibility = value
+	case "duration":
+		f.Duration = value
+	case "filename":
+		f.Filename = value
+	}
+}
+
+// headBuffer keeps the first max bytes of a stream for header probing without
+// buffering the whole upload in RAM.
+type w5HeadBuffer struct {
+	buf []byte
+	max int
+}
+
+func (b *w5HeadBuffer) Write(p []byte) (int, error) {
+	if len(b.buf) < b.max {
+		remain := b.max - len(b.buf)
+		if remain > len(p) {
+			remain = len(p)
+		}
+		b.buf = append(b.buf, p[:remain]...)
+	}
+	return len(p), nil
+}
+
+func (h *Handler) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	if h.st == nil || h.dav == nil || h.thumbs == nil {
+		writeError(w, http.StatusServiceUnavailable, "storage is not configured")
+		return
+	}
+	// Reject a read-only destination before buffering the upload.
+	if h.refuseReadOnlyWrite(w, h.uploadPrefix()) {
+		return
+	}
+
+	mr, err := r.MultipartReader()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "expected multipart/form-data")
+		return
+	}
+
+	var (
+		tmp          *os.File
+		size         int64
+		checksumB64  string
+		head         []byte
+		partFilename string
+		fields       w5UploadFields
+	)
+	cleanup := func() {
+		if tmp == nil {
+			return
+		}
+		name := tmp.Name()
+		_ = tmp.Close()
+		_ = os.Remove(name)
+	}
+	defer cleanup()
+
+	for {
+		part, err := mr.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid multipart body")
+			return
+		}
+		name := part.FormName()
+		if name == "assetData" {
+			if tmp != nil {
+				_ = part.Close()
+				writeError(w, http.StatusBadRequest, "multiple assetData parts")
+				return
+			}
+			tmp, size, checksumB64, _, head, err = h.w5SpoolUpload(part)
+			partFilename = part.FileName()
+			_ = part.Close()
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "could not store upload")
+				return
+			}
+			continue
+		}
+		value, err := io.ReadAll(io.LimitReader(part, 1<<20))
+		_ = part.Close()
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid multipart field")
+			return
+		}
+		fields.set(name, strings.TrimSpace(string(value)))
+	}
+	if tmp == nil || size == 0 {
+		writeError(w, http.StatusBadRequest, "assetData is required")
+		return
+	}
+
+	headerChecksum := w5NormalizeSHA1(r.Header.Get("x-immich-checksum"))
+	for _, sum := range []string{checksumB64, headerChecksum} {
+		if sum == "" {
+			continue
+		}
+		existing, err := h.st.GetAssetByChecksum(auth.User.ID, sum)
+		if err == nil && existing != nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"id":     existing.ID,
+				"status": "duplicate",
+			})
+			return
+		}
+	}
+
+	filename := strings.TrimSpace(fields.Filename)
+	if filename == "" {
+		filename = partFilename
+	}
+	filename = path.Base(strings.ReplaceAll(filename, "\\", "/"))
+	if filename == "" || filename == "." || filename == "/" {
+		filename = "upload.bin"
+	}
+
+	fileCreatedAt := w5ParseTime(fields.FileCreatedAt)
+	if fileCreatedAt.IsZero() {
+		fileCreatedAt = time.Now().UTC()
+	}
+	fileModifiedAt := w5ParseTime(fields.FileModifiedAt)
+	if fileModifiedAt.IsZero() {
+		fileModifiedAt = fileCreatedAt
+	}
+
+	meta := media.ProbeHeader(filename, head)
+	if meta.AssetType == "" {
+		assetType, mimeType, _ := media.ClassifyExt(filename)
+		meta.AssetType, meta.MimeType = assetType, mimeType
+	}
+	if meta.AssetType == "" {
+		meta.AssetType = "OTHER"
+	}
+	if meta.MimeType == "" {
+		meta.MimeType = "application/octet-stream"
+	}
+
+	var durationMs *int64
+	if fields.Duration != "" {
+		if n, err := strconv.ParseInt(fields.Duration, 10, 64); err == nil && n >= 0 {
+			durationMs = &n
+		}
+	}
+	if durationMs == nil {
+		durationMs = meta.DurationMs
+	}
+
+	visibility := strings.TrimSpace(fields.Visibility)
+	switch visibility {
+	case "timeline", "archive", "hidden", "locked":
+	default:
+		visibility = "timeline"
+	}
+
+	assetID := store.NewUUIDv4()
+	width, height := meta.Width, meta.Height
+	thumbhash := ""
+	if meta.AssetType == "IMAGE" {
+		if _, err := tmp.Seek(0, io.SeekStart); err == nil {
+			_, th, origW, origH, genErr := h.thumbs.GenerateFromReader(tmp, assetID, "thumbnail", meta.Orientation)
+			if genErr == nil {
+				thumbhash = th
+				if origW > 0 && origH > 0 {
+					width, height = origW, origH
+				}
+			}
+		}
+	}
+
+	dest := h.w5UploadPath(auth.User, filename, fileCreatedAt)
+	if h.refuseReadOnlyWrite(w, dest) {
+		return
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not rewind upload")
+		return
+	}
+	if err := h.dav.PutStream(r.Context(), dest, tmp, size, meta.MimeType); err != nil {
+		writeError(w, http.StatusBadGateway, "could not store original on the WebDAV host")
+		return
+	}
+
+	now := time.Now().UTC()
+	asset := &store.Asset{
+		ID:               assetID,
+		OwnerID:          auth.User.ID,
+		DeviceAssetID:    fields.DeviceAssetID,
+		DeviceID:         fields.DeviceID,
+		Type:             meta.AssetType,
+		OriginalPath:     dest,
+		OriginalFileName: filename,
+		OriginalMimeType: meta.MimeType,
+		Checksum:         checksumB64,
+		Thumbhash:        thumbhash,
+		FileCreatedAt:    fileCreatedAt,
+		FileModifiedAt:   fileModifiedAt,
+		LocalDateTime:    fileCreatedAt,
+		DurationMs:       durationMs,
+		SizeBytes:        size,
+		IsFavorite:       w5ParseBool(fields.IsFavorite),
+		Visibility:       visibility,
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}
+	if width > 0 {
+		asset.Width = w5IntPtr(width)
+	}
+	if height > 0 {
+		asset.Height = w5IntPtr(height)
+	}
+
+	exif := &store.AssetExif{
+		AssetID:          assetID,
+		Orientation:      meta.Orientation,
+		DateTimeOriginal: &fileCreatedAt,
+		Make:             meta.Make,
+		Model:            meta.Model,
+		LensModel:        meta.LensModel,
+		FNumber:          meta.FNumber,
+		FocalLength:      meta.FocalLength,
+		ISO:              meta.ISO,
+		ExposureTime:     meta.ExposureTime,
+		Latitude:         meta.Latitude,
+		Longitude:        meta.Longitude,
+	}
+	if meta.DateTimeOriginal != nil && !meta.DateTimeOriginal.IsZero() {
+		exif.DateTimeOriginal = meta.DateTimeOriginal
+	}
+	if width > 0 {
+		exif.ExifImageWidth = w5IntPtr(width)
+	}
+	if height > 0 {
+		exif.ExifImageHeight = w5IntPtr(height)
+	}
+	exif.FileSizeInByte = &size
+	asset.Exif = exif
+
+	if err := h.st.UpsertAsset(asset); err != nil {
+		_ = h.dav.DeleteFile(r.Context(), dest)
+		if thumbhash != "" {
+			_ = os.Remove(h.thumbs.PathFor(assetID, "thumbnail"))
+		}
+		writeError(w, http.StatusInternalServerError, "could not save asset")
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"id":     asset.ID,
+		"status": "created",
+	})
+}
+
+func (h *Handler) w5SpoolUpload(r io.Reader) (*os.File, int64, string, string, []byte, error) {
+	dir := os.TempDir()
+	if h.cfg != nil && h.cfg.DataDir != "" {
+		dir = filepath.Join(h.cfg.DataDir, "tmp")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, 0, "", "", nil, err
+		}
+	}
+	f, err := os.CreateTemp(dir, "upload-*.part")
+	if err != nil {
+		return nil, 0, "", "", nil, err
+	}
+	hasher := sha1.New()
+	head := &w5HeadBuffer{max: 65536}
+	n, err := io.Copy(io.MultiWriter(f, hasher, head), r)
+	if err != nil {
+		name := f.Name()
+		_ = f.Close()
+		_ = os.Remove(name)
+		return nil, 0, "", "", nil, err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		name := f.Name()
+		_ = f.Close()
+		_ = os.Remove(name)
+		return nil, 0, "", "", nil, err
+	}
+	sum := hasher.Sum(nil)
+	return f, n, base64.StdEncoding.EncodeToString(sum), hex.EncodeToString(sum), head.buf, nil
+}
+
+// uploadPrefix is the WebDAV tree phone uploads land in.
+func (h *Handler) uploadPrefix() string {
+	if h.cfg != nil && strings.TrimSpace(h.cfg.UploadPrefix) != "" {
+		return strings.Trim(h.cfg.UploadPrefix, "/")
+	}
+	return config.DefaultUploadPrefix
+}
+
+func (h *Handler) w5UploadPath(u *store.User, filename string, at time.Time) string {
+	prefix := h.uploadPrefix()
+	label := ""
+	if u != nil {
+		label = u.StorageLabel
+		if strings.TrimSpace(label) == "" {
+			label = u.ID
+		}
+	}
+	if label == "" {
+		label = "unknown"
+	}
+	dir := path.Join(prefix, w5CleanSegment(label), at.Format("2006"), at.Format("2006-01-02"))
+	base := w5CleanFilename(filename)
+	dest := path.Join(dir, base)
+	if _, err := h.st.GetAssetByPath(dest); err != nil {
+		return dest
+	}
+	ext := path.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	for i := 2; i < 32; i++ {
+		candidate := path.Join(dir, fmt.Sprintf("%s-%d%s", stem, i, ext))
+		if _, err := h.st.GetAssetByPath(candidate); err != nil {
+			return candidate
+		}
+	}
+	return path.Join(dir, fmt.Sprintf("%s-%d%s", stem, time.Now().UnixNano(), ext))
+}
+
+func w5CleanSegment(s string) string {
+	s = strings.TrimSpace(s)
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	out := strings.Trim(b.String(), "._")
+	if out == "" {
+		return "default"
+	}
+	return out
+}
+
+func w5CleanFilename(name string) string {
+	name = path.Base(strings.ReplaceAll(strings.TrimSpace(name), "\\", "/"))
+	ext := path.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	var b strings.Builder
+	for _, r := range stem {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9',
+			r == '-', r == '_', r == '.', r == ' ':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	stem = strings.TrimSpace(b.String())
+	if stem == "" {
+		stem = "upload"
+	}
+	if len(stem) > 160 {
+		stem = stem[:160]
+	}
+	ext = strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.':
+			return r
+		default:
+			return -1
+		}
+	}, ext)
+	if ext == "" || ext == "." {
+		ext = ".bin"
+	}
+	return stem + ext
+}
+
+// ---------------------------------------------------------------------------
+// Deduplication
+// ---------------------------------------------------------------------------
+
+func (h *Handler) handleBulkUploadCheck(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	var req struct {
+		Assets []struct {
+			ID       string `json:"id"`
+			Checksum string `json:"checksum"`
+		} `json:"assets"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	checksums := make([]string, len(req.Assets))
+	for i, item := range req.Assets {
+		checksums[i] = w5NormalizeSHA1(item.Checksum)
+	}
+	found, err := h.st.BulkCheckChecksums(auth.User.ID, checksums)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not check checksums")
+		return
+	}
+	results := make([]map[string]any, 0, len(req.Assets))
+	for i, item := range req.Assets {
+		result := map[string]any{"id": item.ID, "action": "accept"}
+		if checksums[i] != "" {
+			if assetID, ok := found[checksums[i]]; ok {
+				result["action"] = "reject"
+				result["assetId"] = assetID
+				result["reason"] = "duplicate"
+			}
+		}
+		results = append(results, result)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"results": results})
+}
+
+func (h *Handler) handleAssetsExist(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	var req struct {
+		DeviceID       string   `json:"deviceId"`
+		DeviceAssetIDs []string `json:"deviceAssetIds"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	existing, err := h.w5DeviceAssetIDs(auth.User.ID, req.DeviceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not list device assets")
+		return
+	}
+	known := make(map[string]bool, len(existing))
+	for _, id := range existing {
+		known[id] = true
+	}
+	ids := make([]string, 0, len(req.DeviceAssetIDs))
+	for _, id := range req.DeviceAssetIDs {
+		if known[id] {
+			ids = append(ids, id)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"existingIds": ids})
+}
+
+func (h *Handler) handleGetDeviceAssets(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	deviceID := r.PathValue("deviceId")
+	if deviceID == "" {
+		deviceID = w5LastPathSegment(r)
+	}
+	ids, err := h.w5DeviceAssetIDs(auth.User.ID, deviceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not list device assets")
+		return
+	}
+	writeJSON(w, http.StatusOK, ids)
+}
+
+// w5DeviceAssetIDs maps the store's internal asset ids back to the ids the
+// phone knows (deviceAssetId), falling back to the internal id when empty.
+func (h *Handler) w5DeviceAssetIDs(ownerID, deviceID string) ([]string, error) {
+	internal, err := h.st.GetDeviceAssetIDs(ownerID, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(internal))
+	for _, id := range internal {
+		asset, err := h.st.GetAsset(id)
+		if err != nil {
+			continue
+		}
+		if asset.DeviceAssetID != "" {
+			out = append(out, asset.DeviceAssetID)
+		} else {
+			out = append(out, asset.ID)
+		}
+	}
+	return out, nil
+}
+
+// ---------------------------------------------------------------------------
+// Read / update / delete
+// ---------------------------------------------------------------------------
+
+func (h *Handler) handleGetAsset(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireAuth(w, r)
+	if auth == nil {
+		return
+	}
+	id := r.PathValue("id")
+	if id == "" {
+		id = w5LastPathSegment(r)
+	}
+	asset, err := h.st.GetAsset(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "asset not found")
+		return
+	}
+	if !h.w5CanReadAsset(auth, asset) {
+		writeError(w, http.StatusNotFound, "asset not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, assetToDTO(asset, auth))
+}
+
+type w5UpdateAssetRequest struct {
+	IsFavorite       *bool    `json:"isFavorite"`
+	Visibility       *string  `json:"visibility"`
+	IsArchived       *bool    `json:"isArchived"`
+	Description      *string  `json:"description"`
+	Latitude         *float64 `json:"latitude"`
+	Longitude        *float64 `json:"longitude"`
+	Rating           *int     `json:"rating"`
+	DateTimeOriginal *string  `json:"dateTimeOriginal"`
+}
+
+func (h *Handler) handleUpdateAsset(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	id := r.PathValue("id")
+	if id == "" {
+		id = w5LastPathSegment(r)
+	}
+	var req w5UpdateAssetRequest
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	asset, err := h.w5ApplyAssetUpdate(auth.User.ID, id, &req)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "asset not found")
+		} else {
+			writeError(w, http.StatusInternalServerError, "could not update asset")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, assetToDTO(asset, auth))
+}
+
+func (h *Handler) handleUpdateAssets(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	var req struct {
+		IDs              []string `json:"ids"`
+		IsFavorite       *bool    `json:"isFavorite"`
+		Visibility       *string  `json:"visibility"`
+		IsArchived       *bool    `json:"isArchived"`
+		Description      *string  `json:"description"`
+		Latitude         *float64 `json:"latitude"`
+		Longitude        *float64 `json:"longitude"`
+		Rating           *int     `json:"rating"`
+		DateTimeOriginal *string  `json:"dateTimeOriginal"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	update := w5UpdateAssetRequest{
+		IsFavorite:       req.IsFavorite,
+		Visibility:       req.Visibility,
+		IsArchived:       req.IsArchived,
+		Description:      req.Description,
+		Latitude:         req.Latitude,
+		Longitude:        req.Longitude,
+		Rating:           req.Rating,
+		DateTimeOriginal: req.DateTimeOriginal,
+	}
+	out := make([]map[string]any, 0, len(req.IDs))
+	for _, id := range req.IDs {
+		asset, err := h.w5ApplyAssetUpdate(auth.User.ID, id, &update)
+		if err != nil {
+			continue
+		}
+		out = append(out, assetToDTO(asset, auth))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) w5ApplyAssetUpdate(ownerID, id string, req *w5UpdateAssetRequest) (*store.Asset, error) {
+	visibility := req.Visibility
+	if visibility != nil {
+		switch *visibility {
+		case "timeline", "archive", "hidden", "locked":
+		default:
+			return nil, fmt.Errorf("invalid visibility")
+		}
+	}
+	if req.IsArchived != nil {
+		v := "timeline"
+		if *req.IsArchived {
+			v = "archive"
+		}
+		visibility = &v
+	}
+	var dateTimeOriginal *time.Time
+	if req.DateTimeOriginal != nil {
+		if parsed := w5ParseTime(*req.DateTimeOriginal); !parsed.IsZero() {
+			dateTimeOriginal = &parsed
+		}
+	}
+	return h.st.UpdateAssetFields(ownerID, id, req.IsFavorite, visibility, req.Description,
+		req.Latitude, req.Longitude, req.Rating, dateTimeOriginal)
+}
+
+func (h *Handler) handleDeleteAssets(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	var req struct {
+		IDs   []string `json:"ids"`
+		Force bool     `json:"force"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	assets := make([]*store.Asset, 0, len(req.IDs))
+	for _, id := range req.IDs {
+		asset, err := h.st.GetAsset(id)
+		if err == nil && asset.OwnerID == auth.User.ID {
+			assets = append(assets, asset)
+		}
+	}
+	if req.Force {
+		if h.refuseReadOnlyDelete(w, assets) {
+			return
+		}
+		if err := h.w5HardDelete(r.Context(), auth.User.ID, req.IDs, assets); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not delete assets")
+			return
+		}
+	} else if err := h.st.TrashAssets(auth.User.ID, req.IDs); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not trash assets")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) w5HardDelete(ctx context.Context, ownerID string, ids []string, assets []*store.Asset) error {
+	if _, err := h.st.HardDeleteAssets(ownerID, ids); err != nil {
+		return err
+	}
+	for _, asset := range assets {
+		if asset == nil || asset.IsExternal {
+			continue
+		}
+		if h.dav != nil && asset.OriginalPath != "" {
+			_ = h.dav.DeleteFile(ctx, asset.OriginalPath)
+		}
+		if h.thumbs != nil {
+			_ = os.Remove(h.thumbs.PathFor(asset.ID, "thumbnail"))
+			_ = os.Remove(h.thumbs.PathFor(asset.ID, "preview"))
+		}
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Trash
+// ---------------------------------------------------------------------------
+
+func (h *Handler) handleTrashEmpty(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	assets, err := h.w5AllTrashed(auth.User.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not list trash")
+		return
+	}
+	if h.refuseReadOnlyDelete(w, assets) {
+		return
+	}
+	ids := make([]string, 0, len(assets))
+	for _, asset := range assets {
+		ids = append(ids, asset.ID)
+	}
+	if err := h.w5HardDelete(r.Context(), auth.User.ID, ids, assets); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not empty trash")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) handleTrashRestore(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	assets, err := h.w5AllTrashed(auth.User.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not list trash")
+		return
+	}
+	ids := make([]string, 0, len(assets))
+	for _, asset := range assets {
+		ids = append(ids, asset.ID)
+	}
+	if err := h.st.RestoreAssets(auth.User.ID, ids); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not restore assets")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) handleTrashRestoreAssets(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	var req struct {
+		IDs []string `json:"ids"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if err := h.st.RestoreAssets(auth.User.ID, req.IDs); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not restore assets")
+		return
+	}
+	results := make([]map[string]any, 0, len(req.IDs))
+	for _, id := range req.IDs {
+		results = append(results, map[string]any{"id": id, "success": true})
+	}
+	writeJSON(w, http.StatusOK, results)
+}
+
+func (h *Handler) w5AllTrashed(ownerID string) ([]*store.Asset, error) {
+	trashed := true
+	assets, _, err := h.st.QueryAssets(store.AssetFilter{OwnerID: ownerID, IsTrashed: &trashed})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*store.Asset, 0, len(assets))
+	for i := range assets {
+		out = append(out, &assets[i])
+	}
+	return out, nil
+}
+
+func (h *Handler) handleAssetStatistics(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	stats, err := h.st.GetStats(auth.User.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not compute statistics")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"images": stats.Photos,
+		"videos": stats.Videos,
+		"total":  stats.Photos + stats.Videos,
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Thumbnails
+// ---------------------------------------------------------------------------
+
+var w5ThumbLocks = struct {
+	sync.Mutex
+	m map[string]*sync.Mutex
+}{m: make(map[string]*sync.Mutex)}
+
+// w5LockThumb serialises generation for one asset/variant. Entries are kept
+// for the process lifetime: at a few words each that is negligible compared to
+// a decoded image, and it removes the unlock/delete race entirely.
+func w5LockThumb(key string) func() {
+	w5ThumbLocks.Lock()
+	mu := w5ThumbLocks.m[key]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		w5ThumbLocks.m[key] = mu
+	}
+	w5ThumbLocks.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+func (h *Handler) handleAssetThumbnail(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireAuth(w, r)
+	if auth == nil {
+		return
+	}
+	id := r.PathValue("id")
+	if id == "" {
+		id = w5LastPathSegment(r)
+	}
+	asset, err := h.st.GetAsset(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "asset not found")
+		return
+	}
+	if !h.w5CanReadAsset(auth, asset) {
+		writeError(w, http.StatusNotFound, "asset not found")
+		return
+	}
+	h.w5ServeThumbnail(w, r, asset, w5NormalizeThumbSize(r.URL.Query().Get("size")))
+}
+
+func w5NormalizeThumbSize(size string) string {
+	switch strings.ToLower(strings.TrimSpace(size)) {
+	case "preview", "fullsize", "full":
+		return "preview"
+	default:
+		return "thumbnail"
+	}
+}
+
+func (h *Handler) w5ServeThumbnail(w http.ResponseWriter, r *http.Request, asset *store.Asset, size string) {
+	if h.thumbs == nil {
+		writeError(w, http.StatusNotFound, "thumbnail not available")
+		return
+	}
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	if file, ok := h.thumbs.Exists(asset.ID, size); ok {
+		http.ServeFile(w, r, file)
+		return
+	}
+
+	unlock := w5LockThumb(asset.ID + ":" + size)
+	defer unlock()
+	if file, ok := h.thumbs.Exists(asset.ID, size); ok {
+		http.ServeFile(w, r, file)
+		return
+	}
+
+	if asset.Type == "VIDEO" {
+		file, err := h.thumbs.GenerateVideoPlaceholder(asset.ID, size, asset.OriginalFileName)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not render thumbnail")
+			return
+		}
+		http.ServeFile(w, r, file)
+		return
+	}
+
+	if h.dav == nil || asset.OriginalPath == "" {
+		writeError(w, http.StatusNotFound, "original not available")
+		return
+	}
+	stream, _, _, err := h.dav.OpenStream(r.Context(), asset.OriginalPath)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "original not available")
+		return
+	}
+	orientation := ""
+	if asset.Exif != nil {
+		orientation = asset.Exif.Orientation
+	}
+	file, thumbhash, width, height, err := h.thumbs.GenerateFromReader(stream, asset.ID, size, orientation)
+	_ = stream.Close()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not render thumbnail")
+		return
+	}
+	if thumbhash != "" && width > 0 && height > 0 &&
+		(asset.Thumbhash == "" || asset.Width == nil || asset.Height == nil) {
+		_ = h.st.UpdateThumbhashAndDims(asset.ID, thumbhash, width, height)
+	}
+	http.ServeFile(w, r, file)
+}
+
+// ---------------------------------------------------------------------------
+// Originals / video playback
+// ---------------------------------------------------------------------------
+
+func (h *Handler) handleAssetOriginal(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireAuth(w, r)
+	if auth == nil {
+		return
+	}
+	id := r.PathValue("id")
+	if id == "" {
+		id = w5LastPathSegment(r)
+	}
+	asset, err := h.st.GetAsset(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "asset not found")
+		return
+	}
+	if !h.w5CanReadAsset(auth, asset) {
+		writeError(w, http.StatusNotFound, "asset not found")
+		return
+	}
+	h.w5ServeStream(w, r, asset.OriginalPath, asset.OriginalMimeType)
+}
+
+func (h *Handler) handleAssetVideoPlayback(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireAuth(w, r)
+	if auth == nil {
+		return
+	}
+	id := r.PathValue("id")
+	if id == "" {
+		id = w5LastPathSegment(r)
+	}
+	asset, err := h.st.GetAsset(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "asset not found")
+		return
+	}
+	if !h.w5CanReadAsset(auth, asset) {
+		writeError(w, http.StatusNotFound, "asset not found")
+		return
+	}
+	relPath := asset.EncodedVideoPath
+	contentType := "video/mp4"
+	if relPath == "" {
+		relPath = asset.OriginalPath
+		contentType = asset.OriginalMimeType
+	}
+	h.w5ServeStream(w, r, relPath, contentType)
+}
+
+// w5ServeStream delivers an original or video. Delivery follows, in order:
+//
+//  1. ?proxy=1 forces the zero-copy proxy; ?proxy=0 forces a signed redirect.
+//  2. Otherwise default_stream_mode decides: proxy streams through PicLite,
+//     redirect always answers 302, auto signs when a stream base applies for
+//     this client and falls back to the proxy when it does not.
+func (h *Handler) w5ServeStream(w http.ResponseWriter, r *http.Request, relPath, contentType string) {
+	if h.dav == nil || relPath == "" {
+		writeError(w, http.StatusNotFound, "original not available")
+		return
+	}
+	mode := config.StreamModeAuto
+	if h.cfg != nil {
+		mode = h.cfg.GetDefaultStreamMode()
+	}
+	switch strings.TrimSpace(r.URL.Query().Get("proxy")) {
+	case "1":
+		mode = config.StreamModeProxy
+	case "0":
+		mode = config.StreamModeRedirect
+	}
+
+	if mode != config.StreamModeProxy {
+		if !h.dav.CanSignStream() {
+			if mode == config.StreamModeRedirect {
+				writeError(w, http.StatusServiceUnavailable,
+					"stream mode redirect requires stream_base_url and a stream secret; use ?proxy=1")
+				return
+			}
+			// auto: no signing host configured, so keep serving the bytes here.
+			mode = config.StreamModeProxy
+		}
+	}
+	if mode != config.StreamModeProxy {
+		if base := h.streamBaseForRequest(r); base != "" {
+			if signed, err := h.dav.SignStreamURLWithBase(base, relPath, time.Now()); err == nil {
+				w.Header().Set("Cache-Control", "no-store")
+				http.Redirect(w, r, signed, http.StatusFound)
+				return
+			}
+		}
+		if mode == config.StreamModeRedirect {
+			writeError(w, http.StatusServiceUnavailable, "no stream base URL applies to this request")
+			return
+		}
+	}
+	if err := h.dav.ProxyStream(w, r, relPath, contentType); err != nil {
+		writeError(w, http.StatusBadGateway, "stream unavailable")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Read-only libraries
+// ---------------------------------------------------------------------------
+
+// refuseReadOnlyWrite answers 403 and reports true when relPath falls inside a
+// library declared read_only: true.
+func (h *Handler) refuseReadOnlyWrite(w http.ResponseWriter, relPath string) bool {
+	if h.cfg == nil || relPath == "" {
+		return false
+	}
+	lib, ok := h.cfg.ReadOnlyLibraryFor(relPath)
+	if !ok {
+		return false
+	}
+	writeError(w, http.StatusForbidden,
+		fmt.Sprintf("library %q is read-only: refusing to write %q", lib.Name, relPath))
+	return true
+}
+
+// refuseReadOnlyDelete blocks a permanent delete that would remove originals
+// from a read-only library. Trashing is allowed (it only touches the
+// catalogue); emptying the trash is not.
+func (h *Handler) refuseReadOnlyDelete(w http.ResponseWriter, assets []*store.Asset) bool {
+	for _, asset := range assets {
+		if asset == nil || asset.OriginalPath == "" {
+			continue
+		}
+		if h.refuseReadOnlyWrite(w, asset.OriginalPath) {
+			return true
+		}
+	}
+	return false
+}
+
+// ---------------------------------------------------------------------------
+// Shared-link asset access
+// ---------------------------------------------------------------------------
+
+func (h *Handler) w5CanReadAsset(auth *AuthContext, asset *store.Asset) bool {
+	if auth == nil || asset == nil {
+		return false
+	}
+	if auth.SharedLink == nil {
+		return auth.User != nil && auth.User.ID == asset.OwnerID
+	}
+	link := auth.SharedLink
+	if link.ExpiresAt != nil && !link.ExpiresAt.IsZero() && time.Now().After(*link.ExpiresAt) {
+		return false
+	}
+	if asset.OwnerID != link.UserID {
+		return false
+	}
+	for _, id := range link.AssetIDs {
+		if id == asset.ID {
+			return true
+		}
+	}
+	if link.AlbumID != nil {
+		assets, err := h.st.GetAlbumAssets(*link.AlbumID)
+		if err == nil {
+			for i := range assets {
+				if assets[i].ID == asset.ID {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// ---------------------------------------------------------------------------
+// Small shared helpers
+// ---------------------------------------------------------------------------
+
+func w5ParseTime(value string) time.Time {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return time.Time{}
+	}
+	layouts := []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02T15:04:05.000Z",
+		"2006-01-02T15:04:05Z",
+		"2006-01-02T15:04:05",
+		"2006-01-02 15:04:05",
+		"2006-01-02",
+	}
+	for _, layout := range layouts {
+		if parsed, err := time.Parse(layout, value); err == nil {
+			return parsed.UTC()
+		}
+	}
+	return time.Time{}
+}
+
+func w5NormalizeSHA1(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	if len(value) == 40 {
+		if raw, err := hex.DecodeString(value); err == nil && len(raw) == 20 {
+			return base64.StdEncoding.EncodeToString(raw)
+		}
+	}
+	for _, encoding := range []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	} {
+		if raw, err := encoding.DecodeString(value); err == nil && len(raw) == 20 {
+			return base64.StdEncoding.EncodeToString(raw)
+		}
+	}
+	return value
+}
+
+func w5ParseBool(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func w5IntPtr(value int) *int {
+	v := value
+	return &v
+}
+
+func w5LastPathSegment(r *http.Request) string {
+	trimmed := strings.Trim(r.URL.Path, "/")
+	if trimmed == "" {
+		return ""
+	}
+	parts := strings.Split(trimmed, "/")
+	return parts[len(parts)-1]
+}

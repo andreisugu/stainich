@@ -1,0 +1,554 @@
+package api
+
+import (
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"chaonius/piclite/internal/store"
+)
+
+const (
+	cookieAccessToken   = "immich_access_token"
+	cookieAuthenticated = "immich_is_authenticated"
+	cookieAuthType      = "immich_auth_type"
+
+	headerDeviceType = "x-immich-device-type"
+	headerDeviceOS   = "x-immich-device-os"
+	headerAppVersion = "x-immich-app-version"
+
+	defaultDeviceType = "Web"
+	defaultDeviceOS   = "Unknown"
+	defaultAppVersion = "PicLite"
+)
+
+// errUnauthorized is returned when no credential channel matched.
+var errUnauthorized = errors.New("api: authentication required")
+
+// authenticate resolves the caller across every Immich credential channel in
+// priority order: bearer token, Immich token headers, access-token cookie,
+// sessionKey query, API key, then shared-link key.
+func (h *Handler) authenticate(r *http.Request) (*AuthContext, error) {
+	if h.st == nil {
+		return nil, errUnauthorized
+	}
+
+	if raw := bearerToken(r); raw != "" {
+		if ac, err := h.authFromAccessToken(raw); err == nil {
+			return ac, nil
+		}
+	}
+
+	for _, name := range []string{"x-immich-user-token", "x-immich-session-token"} {
+		if raw := strings.TrimSpace(r.Header.Get(name)); raw != "" {
+			if ac, err := h.authFromAccessToken(raw); err == nil {
+				return ac, nil
+			}
+		}
+	}
+
+	if c, err := r.Cookie(cookieAccessToken); err == nil {
+		if raw := strings.TrimSpace(c.Value); raw != "" {
+			if ac, err := h.authFromAccessToken(raw); err == nil {
+				return ac, nil
+			}
+		}
+	}
+
+	if raw := strings.TrimSpace(r.URL.Query().Get("sessionKey")); raw != "" {
+		if ac, err := h.authFromAccessToken(raw); err == nil {
+			return ac, nil
+		}
+	}
+
+	rawKey := strings.TrimSpace(r.Header.Get("x-api-key"))
+	if rawKey == "" {
+		rawKey = strings.TrimSpace(r.URL.Query().Get("apiKey"))
+	}
+	if rawKey != "" {
+		if ac, err := h.authFromAPIKey(rawKey); err == nil {
+			return ac, nil
+		}
+	}
+
+	shareKey := strings.TrimSpace(r.Header.Get("x-immich-share-key"))
+	if shareKey == "" {
+		shareKey = strings.TrimSpace(r.URL.Query().Get("key"))
+	}
+	if shareKey != "" {
+		if ac, err := h.authFromShareKey(shareKey, r); err == nil {
+			return ac, nil
+		}
+	}
+
+	return nil, errUnauthorized
+}
+
+// authFromAccessToken accepts either a session token or an API key, matching
+// Immich's bearer-token handling.
+func (h *Handler) authFromAccessToken(raw string) (*AuthContext, error) {
+	if sess, user, err := h.st.LookupSession(raw); err == nil {
+		return &AuthContext{User: user, Session: sess, RawToken: raw}, nil
+	}
+	return h.authFromAPIKey(raw)
+}
+
+func (h *Handler) authFromAPIKey(raw string) (*AuthContext, error) {
+	key, user, err := h.st.LookupAPIKey(raw)
+	if err != nil {
+		return nil, errUnauthorized
+	}
+	if user.DeletedAt != nil {
+		return nil, errUnauthorized
+	}
+	return &AuthContext{User: user, APIKey: key, RawToken: raw}, nil
+}
+
+func (h *Handler) authFromShareKey(key string, r *http.Request) (*AuthContext, error) {
+	link, err := h.st.GetSharedLinkByKey(key)
+	if err != nil {
+		return nil, errUnauthorized
+	}
+	if link.ExpiresAt != nil && link.ExpiresAt.Before(time.Now().UTC()) {
+		return nil, errUnauthorized
+	}
+	if link.Password != "" {
+		supplied := strings.TrimSpace(r.URL.Query().Get("password"))
+		if supplied == "" {
+			supplied = strings.TrimSpace(r.Header.Get("x-immich-share-password"))
+		}
+		if supplied == "" || supplied != link.Password {
+			return nil, errUnauthorized
+		}
+	}
+	owner, err := h.st.GetUserByID(link.UserID)
+	if err != nil {
+		return nil, errUnauthorized
+	}
+	return &AuthContext{User: owner, SharedLink: link, RawToken: key}, nil
+}
+
+func bearerToken(r *http.Request) string {
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if auth == "" {
+		return ""
+	}
+	if len(auth) >= 7 && strings.EqualFold(auth[:7], "bearer ") {
+		return strings.TrimSpace(auth[7:])
+	}
+	return ""
+}
+
+// requireAuth returns the caller or writes a 401 and returns nil.
+func (h *Handler) requireAuth(w http.ResponseWriter, r *http.Request) *AuthContext {
+	auth, err := h.authenticate(r)
+	if err != nil || auth == nil || auth.User == nil {
+		writeError(w, http.StatusUnauthorized, "Authentication required")
+		return nil
+	}
+	return auth
+}
+
+// requireUser is requireAuth plus a rejection of shared-link callers.
+func (h *Handler) requireUser(w http.ResponseWriter, r *http.Request) *AuthContext {
+	auth := h.requireAuth(w, r)
+	if auth == nil {
+		return nil
+	}
+	if auth.IsSharedLink() {
+		writeError(w, http.StatusUnauthorized, "Authentication required")
+		return nil
+	}
+	return auth
+}
+
+// requireAdmin is requireUser plus an admin check.
+func (h *Handler) requireAdmin(w http.ResponseWriter, r *http.Request) *AuthContext {
+	auth := h.requireUser(w, r)
+	if auth == nil {
+		return nil
+	}
+	if !auth.User.IsAdmin {
+		writeError(w, http.StatusForbidden, "Forbidden")
+		return nil
+	}
+	return auth
+}
+
+// ---- Login / logout ----
+
+func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Email      string `json:"email"`
+		Password   string `json:"password"`
+		DeviceType string `json:"deviceType"`
+		DeviceOS   string `json:"deviceOS"`
+		AppVersion string `json:"appVersion"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+
+	user, err := h.st.AuthenticateUser(body.Email, body.Password)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "Incorrect email or password")
+		return
+	}
+	if user.DeletedAt != nil {
+		writeError(w, http.StatusUnauthorized, "Incorrect email or password")
+		return
+	}
+
+	deviceType := pickNonEmpty(r.Header.Get(headerDeviceType), body.DeviceType, defaultDeviceType)
+	deviceOS := pickNonEmpty(r.Header.Get(headerDeviceOS), body.DeviceOS, defaultDeviceOS)
+	appVersion := pickNonEmpty(r.Header.Get(headerAppVersion), body.AppVersion, defaultAppVersion)
+
+	token, _, err := h.st.CreateSession(user.ID, deviceType, deviceOS, appVersion)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Could not create session")
+		return
+	}
+	setAuthCookies(w, r, token, "password")
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"accessToken":          token,
+		"userId":               user.ID,
+		"userEmail":            user.Email,
+		"name":                 user.Name,
+		"profileImagePath":     user.ProfileImagePath,
+		"isAdmin":              user.IsAdmin,
+		"shouldChangePassword": user.ShouldChangePassword,
+		"isOnboarded":          true,
+	})
+}
+
+func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if auth, err := h.authenticate(r); err == nil && auth != nil {
+		if auth.Session != nil {
+			_ = h.st.DeleteSession(auth.Session.ID)
+		} else if auth.RawToken != "" {
+			_ = h.st.DeleteSessionByToken(auth.RawToken)
+		}
+	}
+	clearAuthCookies(w, r)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"successful":  true,
+		"redirectUri": "/auth/login",
+	})
+}
+
+func (h *Handler) handleAdminSignUp(w http.ResponseWriter, r *http.Request) {
+	count, err := h.st.CountUsers()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Could not read users")
+		return
+	}
+	if count > 0 {
+		writeError(w, http.StatusBadRequest, "The server has already been initialized")
+		return
+	}
+	var body struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+		Name     string `json:"name"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	if strings.TrimSpace(body.Email) == "" || body.Password == "" {
+		writeError(w, http.StatusBadRequest, "Email and password are required")
+		return
+	}
+	user, err := h.st.CreateUser(body.Email, body.Name, body.Password, true, "")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, userAdminToDTO(user, 0))
+}
+
+func (h *Handler) handleValidateToken(w http.ResponseWriter, r *http.Request) {
+	if auth, err := h.authenticate(r); err != nil || auth == nil {
+		writeError(w, http.StatusUnauthorized, "Invalid token")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"authStatus": true})
+}
+
+func (h *Handler) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pinCode":    false,
+		"password":   true,
+		"isElevated": false,
+	})
+}
+
+func (h *Handler) handleChangePassword(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil {
+		return
+	}
+	var body struct {
+		Password           string `json:"password"`
+		NewPassword        string `json:"newPassword"`
+		InvalidateSessions bool   `json:"invalidateSessions"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	if len(body.NewPassword) < 8 {
+		writeError(w, http.StatusBadRequest, "New password must be at least 8 characters")
+		return
+	}
+	if _, err := h.st.AuthenticateUser(auth.User.Email, body.Password); err != nil {
+		writeError(w, http.StatusUnauthorized, "Incorrect password")
+		return
+	}
+	if err := h.st.UpdateUserPassword(auth.User.ID, body.NewPassword); err != nil {
+		writeError(w, http.StatusInternalServerError, "Could not update password")
+		return
+	}
+
+	user, err := h.st.GetUserByID(auth.User.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Could not load user")
+		return
+	}
+	if body.InvalidateSessions {
+		keep := ""
+		if auth.Session != nil {
+			keep = auth.Session.ID
+		}
+		if sessions, err := h.st.ListSessions(user.ID); err == nil {
+			for _, s := range sessions {
+				if s.ID != keep {
+					_ = h.st.DeleteSession(s.ID)
+				}
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, userAdminToDTO(user, h.userUsageBytes(user.ID)))
+}
+
+func (h *Handler) handleSessionLock(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) handleSessionUnlock(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
+	writeError(w, http.StatusBadRequest, "OAuth is not enabled")
+}
+
+func (h *Handler) handleOAuthMobileRedirect(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// ---- Sessions ----
+
+func (h *Handler) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil {
+		return
+	}
+	sessions, err := h.st.ListSessions(auth.User.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Could not list sessions")
+		return
+	}
+	current := ""
+	if auth.Session != nil {
+		current = auth.Session.ID
+	}
+	out := make([]map[string]any, 0, len(sessions))
+	for i := range sessions {
+		out = append(out, sessionToDTO(&sessions[i], current))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handleDeleteAllSessions(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil {
+		return
+	}
+	keep := ""
+	if auth.Session != nil {
+		keep = auth.Session.ID
+	}
+	sessions, err := h.st.ListSessions(auth.User.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Could not list sessions")
+		return
+	}
+	for _, s := range sessions {
+		if s.ID != keep {
+			_ = h.st.DeleteSession(s.ID)
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil {
+		return
+	}
+	id := r.PathValue("id")
+	sessions, err := h.st.ListSessions(auth.User.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Could not list sessions")
+		return
+	}
+	for _, s := range sessions {
+		if s.ID == id {
+			if err := h.st.DeleteSession(id); err != nil {
+				writeError(w, http.StatusNotFound, "Session not found")
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+	}
+	writeError(w, http.StatusNotFound, "Session not found")
+}
+
+func sessionToDTO(s *store.Session, currentID string) map[string]any {
+	return map[string]any{
+		"id":         s.ID,
+		"current":    s.ID == currentID,
+		"deviceType": s.DeviceType,
+		"deviceOS":   s.DeviceOS,
+		"appVersion": s.AppVersion,
+		"createdAt":  isoTime(s.CreatedAt),
+		"updatedAt":  isoTime(s.UpdatedAt),
+	}
+}
+
+// ---- API keys ----
+
+func (h *Handler) handleListAPIKeys(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil {
+		return
+	}
+	keys, err := h.st.ListAPIKeys(auth.User.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Could not list API keys")
+		return
+	}
+	out := make([]map[string]any, 0, len(keys))
+	for i := range keys {
+		out = append(out, apiKeyToDTO(&keys[i]))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil {
+		return
+	}
+	var body struct {
+		Name        string   `json:"name"`
+		Permissions []string `json:"permissions"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	if strings.TrimSpace(body.Name) == "" {
+		writeError(w, http.StatusBadRequest, "Name is required")
+		return
+	}
+	secret, key, err := h.st.CreateAPIKey(auth.User.ID, body.Name, body.Permissions)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	dto := apiKeyToDTO(key)
+	dto["secret"] = secret
+	writeJSON(w, http.StatusCreated, dto)
+}
+
+func (h *Handler) handleDeleteAPIKey(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil {
+		return
+	}
+	if err := h.st.DeleteAPIKey(auth.User.ID, r.PathValue("id")); err != nil {
+		writeError(w, http.StatusNotFound, "API key not found")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func apiKeyToDTO(k *store.APIKey) map[string]any {
+	return map[string]any{
+		"id":        k.ID,
+		"name":      k.Name,
+		"createdAt": isoTime(k.CreatedAt),
+		"updatedAt": isoTime(k.UpdatedAt),
+	}
+}
+
+// ---- cookies ----
+
+func setAuthCookies(w http.ResponseWriter, r *http.Request, token, authType string) {
+	secure := r.TLS != nil
+	http.SetCookie(w, &http.Cookie{
+		Name:     cookieAccessToken,
+		Value:    token,
+		Path:     "/",
+		MaxAge:   30 * 24 * 60 * 60,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   secure,
+	})
+	http.SetCookie(w, &http.Cookie{
+		Name:     cookieAuthenticated,
+		Value:    "true",
+		Path:     "/",
+		MaxAge:   30 * 24 * 60 * 60,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   secure,
+	})
+	http.SetCookie(w, &http.Cookie{
+		Name:     cookieAuthType,
+		Value:    authType,
+		Path:     "/",
+		MaxAge:   30 * 24 * 60 * 60,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   secure,
+	})
+}
+
+func clearAuthCookies(w http.ResponseWriter, r *http.Request) {
+	secure := r.TLS != nil
+	for _, name := range []string{cookieAccessToken, cookieAuthenticated, cookieAuthType} {
+		http.SetCookie(w, &http.Cookie{
+			Name:     name,
+			Value:    "",
+			Path:     "/",
+			MaxAge:   -1,
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+			Secure:   secure,
+		})
+	}
+}
+
+func pickNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v = strings.TrimSpace(v); v != "" {
+			return v
+		}
+	}
+	return ""
+}

@@ -1,0 +1,863 @@
+// Package storage implements the minimal WebDAV client PicLite needs plus the
+// signed-URL redirect contract (see docs/signed-urls.md) and a zero-buffer
+// range proxy for hosts that have no signing endpoint.
+package storage
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand"
+	"net"
+	"net/http"
+	"net/url"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// ErrSigningDisabled is returned when no stream secret is configured.
+var ErrSigningDisabled = errors.New("storage: stream signing disabled (no secret)")
+
+// ErrNotFound reports that the requested resource does not exist on the WebDAV
+// host, so callers can tell an absent optional directory from a transport or
+// authentication failure.
+var ErrNotFound = errors.New("storage: not found")
+
+// Retry bounds for idempotent reads (PROPFIND and GET). Three attempts with a
+// short exponential backoff absorb a transient server hiccup without turning a
+// scan into a retry storm.
+const (
+	defaultRetryMaxAttempts = 3
+	maxRetryMaxAttempts     = 5
+	defaultRetryBaseDelay   = 200 * time.Millisecond
+	defaultRetryMaxDelay    = 2 * time.Second
+)
+
+// RetryPolicy bounds retries for idempotent WebDAV reads. MaxAttempts counts
+// the first try. Only transport failures, 5xx and 429 are retried: 401/403/404
+// are permanent answers and retrying them only multiplies load on the host.
+type RetryPolicy struct {
+	MaxAttempts int
+	BaseDelay   time.Duration
+	MaxDelay    time.Duration
+}
+
+// DefaultRetryPolicy is the policy used by NewClient.
+func DefaultRetryPolicy() RetryPolicy {
+	return RetryPolicy{
+		MaxAttempts: defaultRetryMaxAttempts,
+		BaseDelay:   defaultRetryBaseDelay,
+		MaxDelay:    defaultRetryMaxDelay,
+	}
+}
+
+const (
+	propfindBody = `<?xml version="1.0" encoding="utf-8"?>` +
+		`<d:propfind xmlns:d="DAV:"><d:prop>` +
+		`<d:resourcetype/><d:displayname/><d:getcontentlength/>` +
+		`<d:getcontenttype/><d:getlastmodified/>` +
+		`</d:prop></d:propfind>`
+
+	maxPropfindBytes = 16 << 20
+	userAgent        = "PicLite/1.0 (WebDAV)"
+)
+
+// Entry is one directory item returned by ListDir.
+type Entry struct {
+	RelPath     string
+	Name        string
+	IsDir       bool
+	Size        int64
+	ModTime     time.Time
+	ContentType string
+}
+
+// DefaultStreamSignPath is the prefix signed when no sign path is configured.
+// It matches the original FinLite-style /stream/ endpoint.
+const DefaultStreamSignPath = "/stream/"
+
+// Client is a small WebDAV client bound to one base URL.
+type Client struct {
+	baseURL        string
+	basePath       string
+	user           string
+	pass           string
+	streamBaseURL  string
+	streamSecret   string
+	streamSignPath string
+	streamTTL      time.Duration
+	http           *http.Client
+	retry          RetryPolicy
+}
+
+// NewClient builds a WebDAV client. baseURL must be absolute (http/https).
+// streamTTL defaults to six hours when non-positive.
+func NewClient(baseURL, user, pass, streamBaseURL, streamSecret string, streamTTL time.Duration) (*Client, error) {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		return nil, errors.New("storage: empty WebDAV base URL")
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		return nil, fmt.Errorf("storage: invalid WebDAV base URL %q: %w", baseURL, err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, fmt.Errorf("storage: unsupported WebDAV scheme %q", u.Scheme)
+	}
+	if streamTTL <= 0 {
+		streamTTL = 6 * time.Hour
+	}
+	tr := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		MaxIdleConns:          8,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		WriteBufferSize:       32 << 10,
+		ReadBufferSize:        32 << 10,
+	}
+	return &Client{
+		baseURL:        base,
+		basePath:       strings.TrimRight(u.Path, "/"),
+		user:           user,
+		pass:           pass,
+		streamBaseURL:  strings.TrimRight(strings.TrimSpace(streamBaseURL), "/"),
+		streamSecret:   streamSecret,
+		streamSignPath: DefaultStreamSignPath,
+		streamTTL:      streamTTL,
+		http:           &http.Client{Transport: tr},
+		retry:          DefaultRetryPolicy(),
+	}, nil
+}
+
+// RetryPolicy returns the policy applied to idempotent reads.
+func (c *Client) RetryPolicy() RetryPolicy {
+	if c.retry.MaxAttempts <= 0 {
+		return DefaultRetryPolicy()
+	}
+	return c.retry
+}
+
+// SetRetryPolicy replaces the read retry policy, clamping it to sane bounds so
+// a typo cannot produce an unbounded retry loop.
+func (c *Client) SetRetryPolicy(p RetryPolicy) {
+	if p.MaxAttempts < 1 {
+		p.MaxAttempts = 1
+	}
+	if p.MaxAttempts > maxRetryMaxAttempts {
+		p.MaxAttempts = maxRetryMaxAttempts
+	}
+	if p.BaseDelay <= 0 {
+		p.BaseDelay = defaultRetryBaseDelay
+	}
+	if p.MaxDelay <= 0 {
+		p.MaxDelay = defaultRetryMaxDelay
+	}
+	if p.MaxDelay < p.BaseDelay {
+		p.MaxDelay = p.BaseDelay
+	}
+	c.retry = p
+}
+
+// CloseIdleConnections releases pooled keep-alive connections.
+func (c *Client) CloseIdleConnections() { c.http.CloseIdleConnections() }
+
+// CanSignStream reports whether signed redirect URLs can be produced.
+func (c *Client) CanSignStream() bool {
+	return c.streamSecret != "" && c.streamBaseURL != ""
+}
+
+// StreamSignPath returns the prefix covered by the signature.
+func (c *Client) StreamSignPath() string {
+	if c.streamSignPath == "" {
+		return DefaultStreamSignPath
+	}
+	return c.streamSignPath
+}
+
+// SetStreamSignPath replaces the signed prefix. The value needs its leading and
+// trailing slash; it is trimmed and completed here so a hand-written config
+// still produces the message the verifier expects.
+func (c *Client) SetStreamSignPath(p string) error {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		c.streamSignPath = DefaultStreamSignPath
+		return nil
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	if !strings.HasSuffix(p, "/") {
+		p += "/"
+	}
+	if strings.ContainsAny(p, "?#\\%") || strings.Contains(p, "..") || strings.Contains(p, "//") {
+		return fmt.Errorf("storage: invalid stream sign path %q", p)
+	}
+	c.streamSignPath = p
+	return nil
+}
+
+// SignStreamURL signs relPath against the configured stream base URL.
+func (c *Client) SignStreamURL(relPath string, now time.Time) (string, error) {
+	if c.streamBaseURL == "" {
+		return "", ErrSigningDisabled
+	}
+	return c.SignStreamURLWithBase(c.streamBaseURL, relPath, now)
+}
+
+// SignStreamURLWithBase implements the signed-URL contract documented in
+// docs/signed-urls.md:
+//
+//	sig = hex(HMAC-SHA256(secret, "<sign path><escaped path>|<exp>"))
+//	url = <base>/<escaped path>?exp=<exp>&sig=<sig>
+//
+// The sign path defaults to "/stream/" and is configuration, so any host that
+// validates the same message can serve the bytes.
+func (c *Client) SignStreamURLWithBase(baseURL, relPath string, now time.Time) (string, error) {
+	if c.streamSecret == "" {
+		return "", ErrSigningDisabled
+	}
+	clean, err := cleanRelPath(relPath)
+	if err != nil {
+		return "", err
+	}
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		return "", errors.New("storage: empty stream base URL")
+	}
+	encoded := encodeRelPath(clean)
+	exp := now.Add(c.streamTTL).Unix()
+	msg := fmt.Sprintf("%s%s|%d", c.StreamSignPath(), encoded, exp)
+	mac := hmac.New(sha256.New, []byte(c.streamSecret))
+	mac.Write([]byte(msg))
+	sig := hex.EncodeToString(mac.Sum(nil))
+	return fmt.Sprintf("%s/%s?exp=%d&sig=%s", streamURLPrefix(base, c.StreamSignPath()), encoded, exp, sig), nil
+}
+
+// streamURLPrefix makes the configured base URL and the signed prefix agree.
+// A base whose path already ends with the sign path is used as written, which
+// keeps every existing /stream/ deployment byte-identical; any other base gets
+// the sign path appended, so base and message cannot drift apart.
+func streamURLPrefix(base, signPath string) string {
+	base = strings.TrimRight(strings.TrimSpace(base), "/")
+	signPath = "/" + strings.Trim(strings.TrimSpace(signPath), "/") + "/"
+	if base == "" || signPath == "//" {
+		return base
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		return base
+	}
+	if bp := strings.TrimRight(u.Path, "/"); strings.HasSuffix(bp, strings.TrimRight(signPath, "/")) {
+		return base
+	}
+	return base + strings.TrimRight(signPath, "/")
+}
+
+// ListDir lists relDir (Depth: 1). The requested directory itself is skipped.
+func (c *Client) ListDir(ctx context.Context, relDir string) ([]Entry, error) {
+	clean, err := cleanRelDir(relDir)
+	if err != nil {
+		return nil, err
+	}
+	build := func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, "PROPFIND", c.pathURL(clean), strings.NewReader(propfindBody))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Depth", "1")
+		req.Header.Set("Content-Type", `application/xml; charset="utf-8"`)
+		return req, nil
+	}
+	resp, err := c.doRead(ctx, build)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusMultiStatus && resp.StatusCode != http.StatusOK {
+		return nil, c.statusError("PROPFIND", clean, resp)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxPropfindBytes))
+	if err != nil {
+		return nil, fmt.Errorf("storage: read PROPFIND response: %w", err)
+	}
+	var ms davMultistatus
+	if err := xml.Unmarshal(raw, &ms); err != nil {
+		return nil, fmt.Errorf("storage: parse PROPFIND response: %w", err)
+	}
+	out := make([]Entry, 0, len(ms.Responses))
+	for _, r := range ms.Responses {
+		e, ok := c.entryFromResponse(r, clean)
+		if ok {
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
+// MkcolAll creates relDir and every missing parent (201/200/301/405 are OK).
+func (c *Client) MkcolAll(ctx context.Context, relDir string) error {
+	clean, err := cleanRelDir(relDir)
+	if err != nil {
+		return err
+	}
+	if clean == "" {
+		return nil
+	}
+	segs := strings.Split(clean, "/")
+	current := ""
+	for _, seg := range segs {
+		if current == "" {
+			current = seg
+		} else {
+			current += "/" + seg
+		}
+		req, err := http.NewRequestWithContext(ctx, "MKCOL", c.pathURL(current), nil)
+		if err != nil {
+			return err
+		}
+		resp, err := c.do(req)
+		if err != nil {
+			return err
+		}
+		resp.Body.Close()
+		switch resp.StatusCode {
+		case http.StatusCreated, http.StatusOK, http.StatusNoContent, http.StatusMovedPermanently, http.StatusMethodNotAllowed:
+			// Already exists or created.
+		case http.StatusConflict:
+			return fmt.Errorf("storage: MKCOL %s: parent still missing (409)", current)
+		default:
+			return fmt.Errorf("storage: MKCOL %s: unexpected status %d", current, resp.StatusCode)
+		}
+	}
+	return nil
+}
+
+// ReadRange fetches length bytes at offset. It returns the bytes and the total
+// object size (from Content-Range when the server honours the range).
+func (c *Client) ReadRange(ctx context.Context, relPath string, offset, length int64) ([]byte, int64, error) {
+	clean, err := cleanRelPath(relPath)
+	if err != nil {
+		return nil, 0, err
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	rangeHeader := fmt.Sprintf("bytes=%d-", offset)
+	if length > 0 {
+		rangeHeader = fmt.Sprintf("bytes=%d-%d", offset, offset+length-1)
+	}
+	build := func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.pathURL(clean), nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Range", rangeHeader)
+		return req, nil
+	}
+	resp, err := c.doRead(ctx, build)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+		return nil, 0, c.statusError("GET range", clean, resp)
+	}
+
+	start, _, total, haveRange := parseContentRange(resp.Header.Get("Content-Range"))
+	if !haveRange {
+		total = resp.ContentLength
+		if total < 0 {
+			total = 0
+		}
+		start = 0
+	}
+
+	limit := length
+	if limit < 0 {
+		limit = 0
+	}
+	if resp.StatusCode == http.StatusOK && start == 0 && offset > 0 {
+		// Server ignored the range: skip to the requested offset without
+		// buffering the whole object.
+		if _, err := io.CopyN(io.Discard, resp.Body, offset); err != nil && !errors.Is(err, io.EOF) {
+			return nil, total, fmt.Errorf("storage: skip to offset %d: %w", offset, err)
+		}
+	}
+	var reader io.Reader = resp.Body
+	if limit > 0 {
+		reader = io.LimitReader(resp.Body, limit)
+	}
+	buf, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, total, fmt.Errorf("storage: read range %s: %w", clean, err)
+	}
+	if total == 0 && resp.StatusCode == http.StatusOK {
+		total = int64(len(buf))
+	}
+	return buf, total, nil
+}
+
+// OpenStream opens a streaming GET of relPath. Only the response head is
+// retried: once the body is handed to the caller a retry cannot restart it.
+func (c *Client) OpenStream(ctx context.Context, relPath string) (io.ReadCloser, int64, string, error) {
+	clean, err := cleanRelPath(relPath)
+	if err != nil {
+		return nil, 0, "", err
+	}
+	build := func() (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, http.MethodGet, c.pathURL(clean), nil)
+	}
+	resp, err := c.doRead(ctx, build)
+	if err != nil {
+		return nil, 0, "", err
+	}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		err := c.statusError("GET", clean, resp)
+		resp.Body.Close()
+		return nil, 0, "", err
+	}
+	return resp.Body, resp.ContentLength, resp.Header.Get("Content-Type"), nil
+}
+
+// PutStream streams r into relPath, creating parent collections first.
+func (c *Client) PutStream(ctx context.Context, relPath string, r io.Reader, size int64, contentType string) error {
+	clean, err := cleanRelPath(relPath)
+	if err != nil {
+		return err
+	}
+	if dir := path.Dir(clean); dir != "." && dir != "/" {
+		if err := c.MkcolAll(ctx, dir); err != nil {
+			return err
+		}
+	}
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.pathURL(clean), r)
+	if err != nil {
+		return err
+	}
+	if size >= 0 {
+		req.ContentLength = size
+	}
+	req.Header.Set("Content-Type", contentType)
+	resp, err := c.do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusCreated, http.StatusNoContent, http.StatusAccepted:
+		return nil
+	default:
+		return c.statusError("PUT", clean, resp)
+	}
+}
+
+// DeleteFile removes relPath. A missing file is not an error.
+func (c *Client) DeleteFile(ctx context.Context, relPath string) error {
+	clean, err := cleanRelPath(relPath)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.pathURL(clean), nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusNoContent, http.StatusNotFound, http.StatusGone:
+		return nil
+	default:
+		return c.statusError("DELETE", clean, resp)
+	}
+}
+
+// ProxyStream forwards relPath to the client with zero buffering, preserving
+// range semantics so players and <video> tags can seek.
+func (c *Client) ProxyStream(w http.ResponseWriter, r *http.Request, relPath, contentType string) error {
+	clean, err := cleanRelPath(relPath)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, c.pathURL(clean), nil)
+	if err != nil {
+		return err
+	}
+	if v := r.Header.Get("Range"); v != "" {
+		req.Header.Set("Range", v)
+	}
+	if v := r.Header.Get("If-Range"); v != "" {
+		req.Header.Set("If-Range", v)
+	}
+	resp, err := c.do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		return c.statusError("GET proxy", clean, resp)
+	}
+
+	h := w.Header()
+	ct := resp.Header.Get("Content-Type")
+	if ct == "" || ct == "application/octet-stream" {
+		if contentType != "" {
+			ct = contentType
+		}
+	}
+	if ct != "" {
+		h.Set("Content-Type", ct)
+	}
+	for _, name := range []string{"Content-Length", "Content-Range", "ETag", "Last-Modified"} {
+		if v := resp.Header.Get(name); v != "" {
+			h.Set(name, v)
+		}
+	}
+	if v := resp.Header.Get("Accept-Ranges"); v != "" {
+		h.Set("Accept-Ranges", v)
+	} else {
+		h.Set("Accept-Ranges", "bytes")
+	}
+	if v := resp.Header.Get("Cache-Control"); v != "" {
+		h.Set("Cache-Control", v)
+	}
+	w.WriteHeader(resp.StatusCode)
+	if r.Method == http.MethodHead {
+		return nil
+	}
+	if _, err := io.Copy(w, resp.Body); err != nil {
+		return fmt.Errorf("storage: proxy %s: %w", clean, err)
+	}
+	return nil
+}
+
+// internal helpers
+
+func cleanRelPath(rel string) (string, error) {
+	rel = strings.TrimSpace(strings.ReplaceAll(rel, "\\", "/"))
+	rel = strings.Trim(rel, "/")
+	if rel == "" {
+		return "", errors.New("storage: empty path")
+	}
+	segs := strings.Split(rel, "/")
+	for _, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("storage: illegal path %q", rel)
+		}
+	}
+	return strings.Join(segs, "/"), nil
+}
+
+func cleanRelDir(rel string) (string, error) {
+	rel = strings.TrimSpace(strings.ReplaceAll(rel, "\\", "/"))
+	rel = strings.Trim(rel, "/")
+	if rel == "" {
+		return "", nil
+	}
+	return cleanRelPath(rel)
+}
+
+func encodeRelPath(clean string) string {
+	segs := strings.Split(clean, "/")
+	for i, seg := range segs {
+		segs[i] = url.PathEscape(seg)
+	}
+	return strings.Join(segs, "/")
+}
+
+func (c *Client) pathURL(clean string) string {
+	if clean == "" {
+		return c.baseURL + "/"
+	}
+	return c.baseURL + "/" + encodeRelPath(clean)
+}
+
+func (c *Client) do(req *http.Request) (*http.Response, error) {
+	if c.user != "" {
+		req.SetBasicAuth(c.user, c.pass)
+	}
+	req.Header.Set("User-Agent", userAgent)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("storage: %s %s: %w", req.Method, req.URL.Redacted(), err)
+	}
+	return resp, nil
+}
+
+// doRead executes an idempotent request under the retry policy. build is called
+// once per attempt so every try carries a fresh body and context. The last
+// response is returned as-is: callers keep their own status handling and error
+// messages.
+func (c *Client) doRead(ctx context.Context, build func() (*http.Request, error)) (*http.Response, error) {
+	policy := c.RetryPolicy()
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		req, err := build()
+		if err != nil {
+			return nil, err
+		}
+		resp, err := c.do(req)
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, err
+			}
+			if attempt >= policy.MaxAttempts {
+				return nil, err
+			}
+			if err := sleepContext(ctx, backoffDelay(policy, attempt, 0)); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if !retryableStatus(resp.StatusCode) {
+			return resp, nil
+		}
+		if attempt >= policy.MaxAttempts {
+			return resp, nil
+		}
+		wait := backoffDelay(policy, attempt, parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()))
+		drainAndClose(resp.Body)
+		if err := sleepContext(ctx, wait); err != nil {
+			return nil, err
+		}
+	}
+}
+
+// retryableStatus lists the transient answers worth another attempt. 401, 403,
+// 404, 409 and other 4xx are final.
+func retryableStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+// backoffDelay grows exponentially from BaseDelay, honours a server Retry-After
+// up to MaxDelay, and adds +/-25% jitter so parallel workers do not retry in
+// lockstep.
+func backoffDelay(policy RetryPolicy, attempt int, retryAfter time.Duration) time.Duration {
+	delay := policy.BaseDelay
+	for i := 1; i < attempt && delay < policy.MaxDelay; i++ {
+		delay *= 2
+	}
+	if retryAfter > delay {
+		delay = retryAfter
+	}
+	if delay > policy.MaxDelay {
+		delay = policy.MaxDelay
+	}
+	if delay <= 0 {
+		return 0
+	}
+	jitterSpan := int64(delay) / 2 // +/-25% of the delay
+	if jitterSpan > 0 {
+		delay += time.Duration(rand.Int63n(jitterSpan) - jitterSpan/2)
+	}
+	if delay < 0 {
+		return 0
+	}
+	return delay
+}
+
+// parseRetryAfter reads a Retry-After header as delta-seconds or an HTTP date.
+func parseRetryAfter(value string, now time.Time) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	if seconds, err := strconv.Atoi(value); err == nil {
+		if seconds <= 0 {
+			return 0
+		}
+		return time.Duration(seconds) * time.Second
+	}
+	if when, err := http.ParseTime(value); err == nil {
+		if d := when.Sub(now); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// drainAndClose releases a discarded response so the connection can be reused,
+// reading at most a few KiB.
+func drainAndClose(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 4<<10))
+	_ = body.Close()
+}
+
+func (c *Client) statusError(op, rel string, resp *http.Response) error {
+	snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	msg := strings.TrimSpace(string(snippet))
+	var base error
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
+		base = fmt.Errorf("%w: %s %s: status %d", ErrNotFound, op, rel, resp.StatusCode)
+	} else {
+		base = fmt.Errorf("storage: %s %s: status %d", op, rel, resp.StatusCode)
+	}
+	if msg == "" {
+		return base
+	}
+	return fmt.Errorf("%w: %s", base, msg)
+}
+
+func (c *Client) entryFromResponse(r davResponse, dir string) (Entry, bool) {
+	href := strings.TrimSpace(r.Href)
+	if href == "" {
+		return Entry{}, false
+	}
+	p := href
+	if u, err := url.Parse(href); err == nil && u.Path != "" {
+		p = u.Path
+	}
+	if unescaped, err := url.PathUnescape(p); err == nil {
+		p = unescaped
+	}
+	if c.basePath != "" {
+		p = strings.TrimPrefix(p, c.basePath)
+	}
+	rel := strings.Trim(p, "/")
+	if rel == "" || rel == dir {
+		return Entry{}, false
+	}
+	e := Entry{RelPath: rel, Name: path.Base(rel)}
+	for _, ps := range r.Propstat {
+		if !propstatOK(ps.Status) {
+			continue
+		}
+		if ps.Prop.ResourceType.Collection != nil {
+			e.IsDir = true
+		}
+		if name := strings.TrimSpace(ps.Prop.DisplayName); name != "" {
+			e.Name = name
+		}
+		if e.ContentType == "" {
+			e.ContentType = strings.TrimSpace(ps.Prop.ContentType)
+		}
+		if v := strings.TrimSpace(ps.Prop.ContentLength); v != "" {
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil && n >= 0 {
+				e.Size = n
+			}
+		}
+		if v := strings.TrimSpace(ps.Prop.LastModified); v != "" {
+			if t, err := http.ParseTime(v); err == nil {
+				e.ModTime = t
+			}
+		}
+	}
+	if e.IsDir {
+		e.Size = 0
+	}
+	return e, true
+}
+
+func propstatOK(status string) bool {
+	status = strings.TrimSpace(status)
+	if status == "" {
+		return true
+	}
+	return strings.Contains(status, " 200 ")
+}
+
+func parseContentRange(v string) (start, end, total int64, ok bool) {
+	v = strings.TrimSpace(v)
+	if v == "" || !strings.HasPrefix(v, "bytes ") {
+		return 0, 0, 0, false
+	}
+	v = strings.TrimSpace(strings.TrimPrefix(v, "bytes "))
+	rangePart, sizePart, found := strings.Cut(v, "/")
+	if !found {
+		return 0, 0, 0, false
+	}
+	if sizePart != "*" {
+		n, err := strconv.ParseInt(sizePart, 10, 64)
+		if err != nil {
+			return 0, 0, 0, false
+		}
+		total = n
+	}
+	s, e, found := strings.Cut(rangePart, "-")
+	if !found {
+		return 0, 0, total, true
+	}
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		start = n
+	}
+	if n, err := strconv.ParseInt(e, 10, 64); err == nil {
+		end = n
+	}
+	return start, end, total, true
+}
+
+type davMultistatus struct {
+	XMLName   xml.Name      `xml:"multistatus"`
+	Responses []davResponse `xml:"response"`
+}
+
+type davResponse struct {
+	Href     string        `xml:"href"`
+	Propstat []davPropstat `xml:"propstat"`
+}
+
+type davPropstat struct {
+	Status string  `xml:"status"`
+	Prop   davProp `xml:"prop"`
+}
+
+type davProp struct {
+	ResourceType  davResourceType `xml:"resourcetype"`
+	DisplayName   string          `xml:"displayname"`
+	ContentLength string          `xml:"getcontentlength"`
+	ContentType   string          `xml:"getcontenttype"`
+	LastModified  string          `xml:"getlastmodified"`
+}
+
+type davResourceType struct {
+	Collection *davCollection `xml:"collection"`
+}
+
+type davCollection struct{}

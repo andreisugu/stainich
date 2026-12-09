@@ -1,0 +1,76 @@
+# PicLite configuration example. Copy it to /etc/piclite/config.yml.
+# Every host, path and credential below is a placeholder: replace it with the
+# one your deployment uses. Secrets do not belong in this file; keep them in the
+# 0600 secrets_file referenced below.
+
+# --- HTTP ---------------------------------------------------------------
+# Loopback by default. Put a TLS-terminating reverse proxy in front to expose
+# PicLite to the network.
+listen_addr: "127.0.0.1:2283"
+# Public origin clients use to reach the API.
+public_url: "https://photos.example.com"
+server_name: "PicLite"
+
+# --- Storage ------------------------------------------------------------
+# Holds the SQLite database, the thumbnail cache and avatars.
+data_dir: "/var/lib/piclite"
+# YAML with webdav_user, webdav_pass and optional internal_token.
+secrets_file: "/etc/piclite/secrets.yml"
+# WebDAV root that exposes the media trees. Every prefix below is relative to
+# this URL.
+webdav_base_url: "https://storage.example.com"
+
+# --- Uploads and scanning -----------------------------------------------
+# WebDAV tree that phone uploads land in. Default: immich/library
+upload_prefix: "immich/library"
+# WebDAV tree of pre-encoded videos, served instead of transcoding.
+# Default: immich/encoded-video
+encoded_video_prefix: "immich/encoded-video"
+# Concurrent file reads during a scan, clamped to 1..32. Default: 8
+scan_workers: 8
+# Minutes between automatic scans; 0 disables them. Default: 60
+scan_interval_min: 60
+# Soft limit on the on-disk thumbnail cache, in GiB. Default: 10
+thumb_cache_max_gb: 10
+# Days an asset stays in the trash before it can be purged. Default: 30
+trash_days: 30
+
+# --- Backup -------------------------------------------------------------
+# WebDAV path for the SQLite snapshot when `piclite backup` gets no --out.
+# Default: backups/piclite.db.gz
+backup_nas_path: "backups/piclite.db.gz"
+
+# --- Libraries ----------------------------------------------------------
+# Prefixes must be unique and must not overlap: each file belongs to exactly
+# one library. read_only refuses every write below that prefix.
+libraries:
+  - name: "Immich"
+    prefix: "immich/library"
+    is_external: false
+    read_only: false
+  - name: "External"
+    prefix: "external"
+    is_external: true
+    read_only: true
+
+# --- Immich import ------------------------------------------------------
+# `piclite import-immich` already maps Immich's own layout
+# (/data/library, upload/library, /usr/src/app/library, /data/encoded-video,
+# upload/encoded-video) onto upload_prefix and encoded_video_prefix above.
+# Add entries only for external library roots, which Immich stores as host
+# paths. The longest matching prefix wins.
+# path_prefixes:
+#   "/mnt/photos": "external"
+
+# --- Signed URL redirects (optional; see docs/signed-urls.md) -----------
+# With stream_base_url empty, PicLite serves every byte itself.
+# stream_base_url: "https://media.example.com"
+# lan_stream_base_url: "https://media.lan.example.com"
+# stream_secret_file: "/etc/piclite/stream.secret"
+# Path prefix that is signed and served by the verifier. Default: /stream/
+# stream_sign_path: "/stream/"
+# Signed-URL lifetime in seconds. Default: 21600 (6 hours)
+# stream_ttl_seconds: 21600
+# auto redirects when a signing host is configured, otherwise proxies;
+# redirect requires signing; proxy never redirects.
+# default_stream_mode: "auto"

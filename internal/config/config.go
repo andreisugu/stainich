@@ -1,0 +1,356 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	"gopkg.in/yaml.v3"
+)
+
+// ErrReadOnlyLibrary is wrapped by RequireWritable when a write targets a
+// library declared with read_only: true.
+var ErrReadOnlyLibrary = errors.New("config: library is read-only")
+
+// IsReadOnlyLibraryError reports whether err comes from a read-only library.
+func IsReadOnlyLibraryError(err error) bool { return errors.Is(err, ErrReadOnlyLibrary) }
+
+// Stream modes accepted by default_stream_mode.
+const (
+	StreamModeAuto     = "auto"
+	StreamModeRedirect = "redirect"
+	StreamModeProxy    = "proxy"
+)
+
+// DefaultStreamSignPath is the path prefix signed into every redirect URL when
+// stream_sign_path is unset. Any external signer that validates the documented
+// message can be used; the prefix only has to match that signer.
+const DefaultStreamSignPath = "/stream/"
+
+// Default WebDAV locations, relative to the WebDAV root. They follow the stock
+// Immich data layout: the upload library lives under immich/library and the
+// pre-encoded videos under immich/encoded-video. A deployment that keeps the
+// files elsewhere sets the matching key in config.yml.
+const (
+	DefaultUploadPrefix  = "immich/library"
+	DefaultEncodedPrefix = "immich/encoded-video"
+	DefaultBackupPath    = "backups/piclite.db.gz"
+)
+
+// Scan worker bounds. Measured against a WebDAV subtree of 815 assets on a
+// small ARM server: 6 workers give ~76 assets/s, 8 give ~87, 12 give ~88 - the
+// knee is 8, which also matches the measured 8-request comfort zone of that
+// server. The serial PROPFIND walker adds one more in-flight request. Each
+// worker holds one 64 KiB head buffer.
+const (
+	DefaultScanWorkers = 8
+	MaxScanWorkers     = 32
+)
+
+// LibraryConfig maps a WebDAV directory into PicLite.
+type LibraryConfig struct {
+	Name       string `yaml:"name"`
+	Prefix     string `yaml:"prefix"`      // e.g. "immich/library" or "external/2024"
+	IsExternal bool   `yaml:"is_external"` // true for external libraries, false for the managed upload tree
+	ReadOnly   bool   `yaml:"read_only"`
+}
+
+// Config is loaded from /etc/piclite/config.yml (non-secret runtime config).
+type Config struct {
+	ListenAddr        string          `yaml:"listen_addr"`
+	PublicURL         string          `yaml:"public_url"`
+	ServerName        string          `yaml:"server_name"`
+	DataDir           string          `yaml:"data_dir"`
+	SecretsFile       string          `yaml:"secrets_file"`
+	WebDAVBaseURL     string          `yaml:"webdav_base_url"`      // e.g. "https://nas.example.com"
+	StreamBaseURL     string          `yaml:"stream_base_url"`      // e.g. "https://media.example.com/stream"
+	LANStreamBaseURL  string          `yaml:"lan_stream_base_url"`  // optional LAN alternative
+	StreamSecretFile  string          `yaml:"stream_secret_file"`   // e.g. "/etc/piclite/stream.secret"
+	StreamSignPath    string          `yaml:"stream_sign_path"`     // signed prefix; default "/stream/"
+	StreamTTLSeconds  int             `yaml:"stream_ttl_seconds"`   // default 21600 (6h)
+	DefaultStreamMode string          `yaml:"default_stream_mode"`  // auto|redirect|proxy
+	UploadPrefix      string          `yaml:"upload_prefix"`        // default "immich/library"
+	EncodedPrefix     string          `yaml:"encoded_video_prefix"` // default "immich/encoded-video"
+	BackupNASPath     string          `yaml:"backup_nas_path"`      // default "backups/piclite.db.gz"
+	ScanIntervalMin   int             `yaml:"scan_interval_min"`    // default 60; 0 disables
+	ScanWorkers       int             `yaml:"scan_workers"`         // concurrent file reads during a scan; default 8
+	ThumbCacheMaxGB   int             `yaml:"thumb_cache_max_gb"`   // soft limit on the disk thumb cache
+	TrashDays         int             `yaml:"trash_days"`           // default 30
+	Libraries         []LibraryConfig `yaml:"libraries"`
+
+	// PathPrefixes maps original Immich path prefixes to WebDAV prefixes for
+	// import-immich; the longest matching prefix wins. The importer already
+	// maps Immich's own /data/library and /data/encoded-video layout onto
+	// upload_prefix and encoded_video_prefix, so entries here are only needed
+	// for external library roots that Immich recorded as host paths.
+	PathPrefixes map[string]string `yaml:"path_prefixes"`
+
+	mu         sync.RWMutex
+	secrets    Secrets
+	streamKey  string
+	configPath string
+}
+
+// Secrets lives in a separate 0600 file (/etc/piclite/secrets.yml).
+type Secrets struct {
+	WebDAVUser    string `yaml:"webdav_user"`
+	WebDAVPass    string `yaml:"webdav_pass"`
+	InternalToken string `yaml:"internal_token,omitempty"`
+}
+
+func Load(path string) (*Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config %s: %w", path, err)
+	}
+	cfg := &Config{
+		ListenAddr:        "127.0.0.1:2283",
+		ServerName:        "PicLite",
+		DataDir:           "/var/lib/piclite",
+		StreamTTLSeconds:  21600,
+		DefaultStreamMode: "auto",
+		UploadPrefix:      DefaultUploadPrefix,
+		EncodedPrefix:     DefaultEncodedPrefix,
+		BackupNASPath:     DefaultBackupPath,
+		ScanIntervalMin:   60,
+		ScanWorkers:       DefaultScanWorkers,
+		ThumbCacheMaxGB:   10,
+		TrashDays:         30,
+		configPath:        path,
+	}
+	if err := yaml.Unmarshal(raw, cfg); err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	cfg.WebDAVBaseURL = strings.TrimRight(cfg.WebDAVBaseURL, "/")
+	cfg.StreamBaseURL = strings.TrimRight(cfg.StreamBaseURL, "/")
+	cfg.LANStreamBaseURL = strings.TrimRight(cfg.LANStreamBaseURL, "/")
+	cfg.StreamSignPath = normalizeStreamSignPath(cfg.StreamSignPath)
+	cfg.UploadPrefix = strings.Trim(cfg.UploadPrefix, "/")
+	cfg.EncodedPrefix = strings.Trim(cfg.EncodedPrefix, "/")
+	for from, to := range cfg.PathPrefixes {
+		cfg.PathPrefixes[from] = strings.TrimSpace(strings.Trim(to, "/"))
+	}
+	for i := range cfg.Libraries {
+		cfg.Libraries[i].Prefix = strings.Trim(cfg.Libraries[i].Prefix, "/")
+	}
+
+	if err := cfg.validate(); err != nil {
+		return nil, fmt.Errorf("config %s: %w", path, err)
+	}
+
+	if cfg.SecretsFile != "" {
+		if b, err := os.ReadFile(cfg.SecretsFile); err == nil {
+			_ = yaml.Unmarshal(b, &cfg.secrets)
+		}
+	}
+	if cfg.StreamSecretFile != "" {
+		if b, err := os.ReadFile(cfg.StreamSecretFile); err == nil {
+			cfg.streamKey = strings.TrimSpace(string(b))
+		}
+	}
+	return cfg, nil
+}
+
+func (c *Config) DBPath() string     { return filepath.Join(c.DataDir, "piclite.db") }
+func (c *Config) ThumbsDir() string  { return filepath.Join(c.DataDir, "thumbs") }
+func (c *Config) AvatarsDir() string { return filepath.Join(c.DataDir, "avatars") }
+
+func (c *Config) GetWebDAV() (baseURL, user, pass string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.WebDAVBaseURL, c.secrets.WebDAVUser, c.secrets.WebDAVPass
+}
+
+func (c *Config) GetStreamSecret() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.streamKey
+}
+
+func (c *Config) GetLANStreamBaseURL() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.LANStreamBaseURL
+}
+
+func (c *Config) GetDefaultStreamMode() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return normalizeStreamMode(c.DefaultStreamMode)
+}
+
+// GetStreamSignPath returns the path prefix that is signed into redirect URLs.
+func (c *Config) GetStreamSignPath() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return normalizeStreamSignPath(c.StreamSignPath)
+}
+
+// GetScanWorkers returns the effective scanner concurrency: the configured
+// value clamped to [1, MaxScanWorkers], or DefaultScanWorkers when unset.
+func (c *Config) GetScanWorkers() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return clampScanWorkers(c.ScanWorkers)
+}
+
+// normalizeStreamMode lowercases the mode and maps the empty value to auto.
+func normalizeStreamMode(mode string) string {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode == "" {
+		return StreamModeAuto
+	}
+	return mode
+}
+
+// normalizeStreamSignPath trims space, adds the leading and trailing slash the
+// signer requires, and maps the empty value to DefaultStreamSignPath.
+func normalizeStreamSignPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return DefaultStreamSignPath
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	if !strings.HasSuffix(p, "/") {
+		p += "/"
+	}
+	return p
+}
+
+// validateStreamSignPath rejects a prefix that cannot appear verbatim in a
+// signed URL: a query/fragment separator, a backslash or a dot-segment would
+// make the signed message ambiguous for the verifier.
+func validateStreamSignPath(p string) error {
+	if strings.ContainsAny(p, "?#\\%") || strings.Contains(p, "..") || strings.Contains(p, "//") {
+		return fmt.Errorf("stream_sign_path %q must be a plain absolute path prefix such as %q",
+			p, DefaultStreamSignPath)
+	}
+	return nil
+}
+
+func clampScanWorkers(n int) int {
+	switch {
+	case n < 1:
+		return DefaultScanWorkers
+	case n > MaxScanWorkers:
+		return MaxScanWorkers
+	default:
+		return n
+	}
+}
+
+// validate rejects configuration that would otherwise fail silently at run
+// time: an unknown stream mode or overlapping library prefixes (which would
+// index the same file twice).
+func (c *Config) validate() error {
+	mode := normalizeStreamMode(c.DefaultStreamMode)
+	switch mode {
+	case StreamModeAuto, StreamModeRedirect, StreamModeProxy:
+		c.DefaultStreamMode = mode
+	default:
+		return fmt.Errorf("default_stream_mode %q is not one of %q, %q, %q",
+			c.DefaultStreamMode, StreamModeAuto, StreamModeRedirect, StreamModeProxy)
+	}
+
+	if err := validateStreamSignPath(c.StreamSignPath); err != nil {
+		return err
+	}
+
+	for i := range c.Libraries {
+		c.Libraries[i].Prefix = strings.Trim(strings.TrimSpace(c.Libraries[i].Prefix), "/")
+	}
+	for i := range c.Libraries {
+		a := c.Libraries[i]
+		if a.Prefix == "" {
+			return fmt.Errorf("library %q has an empty prefix", a.Name)
+		}
+		for j := i + 1; j < len(c.Libraries); j++ {
+			b := c.Libraries[j]
+			if b.Prefix == "" {
+				continue
+			}
+			if pathWithin(a.Prefix, b.Prefix) || pathWithin(b.Prefix, a.Prefix) {
+				return fmt.Errorf("library prefixes overlap: %q (%s) and %q (%s); assign each path to exactly one library",
+					a.Prefix, a.Name, b.Prefix, b.Name)
+			}
+		}
+	}
+	return nil
+}
+
+// pathWithin reports whether rel is base itself or lives under base, matching
+// on path separators only.
+func pathWithin(rel, base string) bool {
+	rel = strings.Trim(strings.TrimSpace(strings.ReplaceAll(rel, "\\", "/")), "/")
+	base = strings.Trim(strings.TrimSpace(strings.ReplaceAll(base, "\\", "/")), "/")
+	if base == "" {
+		return false
+	}
+	if rel == base {
+		return true
+	}
+	return strings.HasPrefix(rel, base+"/")
+}
+
+// LibraryFor returns the most specific library whose prefix contains relPath.
+func (c *Config) LibraryFor(relPath string) (LibraryConfig, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	var best LibraryConfig
+	found := false
+	for _, lib := range c.Libraries {
+		if !pathWithin(relPath, lib.Prefix) {
+			continue
+		}
+		if !found || len(lib.Prefix) > len(best.Prefix) {
+			best, found = lib, true
+		}
+	}
+	return best, found
+}
+
+// ReadOnlyLibraryFor returns the read-only library that owns relPath. The most
+// specific prefix wins, so a writable prefix nested in a read-only one is
+// honoured.
+func (c *Config) ReadOnlyLibraryFor(relPath string) (LibraryConfig, bool) {
+	lib, ok := c.LibraryFor(relPath)
+	if !ok || !lib.ReadOnly {
+		return LibraryConfig{}, false
+	}
+	return lib, true
+}
+
+// RequireWritable is the single guard every WebDAV write goes through. It
+// returns an ErrReadOnlyLibrary error naming the library that refuses the path.
+func (c *Config) RequireWritable(relPath string) error {
+	lib, ok := c.ReadOnlyLibraryFor(relPath)
+	if !ok {
+		return nil
+	}
+	return fmt.Errorf("%w: library %q covers %q", ErrReadOnlyLibrary, lib.Name, relPath)
+}
+
+func (c *Config) GetInternalToken() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.secrets.InternalToken
+}
+
+func (c *Config) SaveSecrets(s Secrets) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.secrets = s
+	if c.SecretsFile == "" {
+		return nil
+	}
+	out, err := yaml.Marshal(&s)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(c.SecretsFile, out, 0o600)
+}

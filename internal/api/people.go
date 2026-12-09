@@ -1,0 +1,256 @@
+package api
+
+import (
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"chaonius/piclite/internal/store"
+)
+
+func (h *Handler) handleListPeople(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	query := r.URL.Query()
+	withHidden, _ := strconv.ParseBool(query.Get("withHidden"))
+	people, err := h.st.ListPeople(auth.User.ID, withHidden)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not list people")
+		return
+	}
+	favoriteFilter, hasFavorite := w5BoolQuery(query.Get("isFavorite"))
+	hiddenFilter, hasHidden := w5BoolQuery(query.Get("isHidden"))
+	nameFilter := strings.ToLower(strings.TrimSpace(query.Get("name")))
+
+	filtered := make([]store.Person, 0, len(people))
+	for _, person := range people {
+		if hasFavorite && person.IsFavorite != *favoriteFilter {
+			continue
+		}
+		if hasHidden && person.IsHidden != *hiddenFilter {
+			continue
+		}
+		if nameFilter != "" && !strings.Contains(strings.ToLower(person.Name), nameFilter) {
+			continue
+		}
+		filtered = append(filtered, person)
+	}
+	visible, hidden := 0, 0
+	for _, person := range filtered {
+		if person.IsHidden {
+			hidden++
+		} else {
+			visible++
+		}
+	}
+
+	page, _ := strconv.Atoi(query.Get("page"))
+	if page < 1 {
+		page = 1
+	}
+	size, _ := strconv.Atoi(query.Get("size"))
+	if size <= 0 {
+		size = 500
+	}
+	if size > 1000 {
+		size = 1000
+	}
+	start := (page - 1) * size
+	if start > len(filtered) {
+		start = len(filtered)
+	}
+	end := start + size
+	if end > len(filtered) {
+		end = len(filtered)
+	}
+
+	dtos := make([]map[string]any, 0, end-start)
+	for i := start; i < end; i++ {
+		dtos = append(dtos, personToDTO(&filtered[i]))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"people":      dtos,
+		"total":       len(dtos),
+		"visible":     visible,
+		"hidden":      hidden,
+		"hasNextPage": end < len(filtered),
+	})
+}
+
+func (h *Handler) handleGetPerson(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	id := r.PathValue("id")
+	if id == "" {
+		id = w5LastPathSegment(r)
+	}
+	person, err := h.st.GetPerson(auth.User.ID, id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "person not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, personToDTO(person))
+}
+
+type w5PersonUpdateRequest struct {
+	Name        *string `json:"name"`
+	BirthDate   *string `json:"birthDate"`
+	IsHidden    *bool   `json:"isHidden"`
+	IsFavorite  *bool   `json:"isFavorite"`
+	Color       *string `json:"color"`
+	UserID      string  `json:"userId"`
+	FeatureFace *string `json:"featureFaceAssetId"`
+}
+
+func (h *Handler) handleUpdatePerson(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	id := r.PathValue("id")
+	if id == "" {
+		id = w5LastPathSegment(r)
+	}
+	var req w5PersonUpdateRequest
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	person, err := h.w5ApplyPersonUpdate(auth.User.ID, id, &req)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "person not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, personToDTO(person))
+}
+
+func (h *Handler) w5ApplyPersonUpdate(ownerID, id string, req *w5PersonUpdateRequest) (*store.Person, error) {
+	person, err := h.st.GetPerson(ownerID, id)
+	if err != nil {
+		return nil, err
+	}
+	if req.Name != nil {
+		person.Name = strings.TrimSpace(*req.Name)
+	}
+	if req.IsHidden != nil {
+		person.IsHidden = *req.IsHidden
+	}
+	if req.IsFavorite != nil {
+		person.IsFavorite = *req.IsFavorite
+	}
+	if req.Color != nil {
+		person.Color = *req.Color
+	}
+	if req.BirthDate != nil {
+		if strings.TrimSpace(*req.BirthDate) == "" {
+			person.BirthDate = nil
+		} else if parsed := w5ParseTime(*req.BirthDate); !parsed.IsZero() {
+			person.BirthDate = &parsed
+		}
+	}
+	if req.FeatureFace != nil {
+		if strings.TrimSpace(*req.FeatureFace) == "" {
+			person.FaceAssetID = nil
+		} else {
+			person.FaceAssetID = req.FeatureFace
+		}
+	}
+	person.UpdatedAt = time.Now().UTC()
+	person.UpdateID = store.NewUpdateID()
+	if err := h.st.UpsertPerson(person); err != nil {
+		return nil, err
+	}
+	return person, nil
+}
+
+func (h *Handler) handleUpdatePeople(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	var req struct {
+		People []struct {
+			ID         string  `json:"id"`
+			Name       *string `json:"name"`
+			BirthDate  *string `json:"birthDate"`
+			IsHidden   *bool   `json:"isHidden"`
+			IsFavorite *bool   `json:"isFavorite"`
+			Color      *string `json:"color"`
+		} `json:"people"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	out := make([]map[string]any, 0, len(req.People))
+	for _, item := range req.People {
+		if item.ID == "" {
+			continue
+		}
+		update := w5PersonUpdateRequest{
+			Name:       item.Name,
+			BirthDate:  item.BirthDate,
+			IsHidden:   item.IsHidden,
+			IsFavorite: item.IsFavorite,
+			Color:      item.Color,
+		}
+		person, err := h.w5ApplyPersonUpdate(auth.User.ID, item.ID, &update)
+		if err != nil {
+			continue
+		}
+		out = append(out, personToDTO(person))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handlePersonThumbnail(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	id := r.PathValue("id")
+	if id == "" {
+		id = w5LastPathSegment(r)
+	}
+	person, err := h.st.GetPerson(auth.User.ID, id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "person not found")
+		return
+	}
+	if person.FaceAssetID == nil || *person.FaceAssetID == "" {
+		writeError(w, http.StatusNotFound, "person has no thumbnail")
+		return
+	}
+	asset, err := h.st.GetAsset(*person.FaceAssetID)
+	if err != nil || asset.OwnerID != auth.User.ID {
+		writeError(w, http.StatusNotFound, "person thumbnail not found")
+		return
+	}
+	h.w5ServeThumbnail(w, r, asset, "thumbnail")
+}
+
+func (h *Handler) handlePersonStatistics(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	id := r.PathValue("id")
+	if id == "" {
+		id = w5LastPathSegment(r)
+	}
+	if _, err := h.st.GetPerson(auth.User.ID, id); err != nil {
+		writeError(w, http.StatusNotFound, "person not found")
+		return
+	}
+	assets, err := h.st.GetPersonAssets(auth.User.ID, id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not count person assets")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"assets": len(assets)})
+}

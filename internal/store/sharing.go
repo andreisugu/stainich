@@ -1,0 +1,256 @@
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+)
+
+var sharedLinkColumns = []string{
+	"id", "key", "user_id", "type", "album_id", "description", "password",
+	"expires_at", "allow_upload", "allow_download", "show_metadata", "created_at",
+}
+
+var sharedLinkSelectColumns = withPrefix("sl.", sharedLinkColumns)
+
+func scanSharedLink(sc rowScanner) (*SharedLink, error) {
+	var (
+		sl          SharedLink
+		albumID     sql.NullString
+		expiresAt   sql.NullString
+		allowUpload int
+		allowDown   int
+		showMeta    int
+		createdAt   string
+	)
+	if err := sc.Scan(&sl.ID, &sl.Key, &sl.UserID, &sl.Type, &albumID,
+		&sl.Description, &sl.Password, &expiresAt, &allowUpload, &allowDown,
+		&showMeta, &createdAt); err != nil {
+		return nil, err
+	}
+	sl.AlbumID = strPtr(albumID)
+	sl.AllowUpload = i2b(allowUpload)
+	sl.AllowDownload = i2b(allowDown)
+	sl.ShowMetadata = i2b(showMeta)
+	var err error
+	if sl.ExpiresAt, err = nullTime(expiresAt); err != nil {
+		return nil, err
+	}
+	if sl.CreatedAt, err = parseTime(createdAt); err != nil {
+		return nil, err
+	}
+	return &sl, nil
+}
+
+// CreateSharedLink stores a public share link and its explicit asset list.
+func (s *Store) CreateSharedLink(sl *SharedLink) error {
+	if sl == nil {
+		return errors.New("store: nil shared link")
+	}
+	if sl.UserID == "" {
+		return errors.New("store: shared link requires a user")
+	}
+	now := time.Now().UTC()
+	if sl.ID == "" {
+		sl.ID = NewUUIDv4()
+	}
+	if sl.Type == "" {
+		sl.Type = "INDIVIDUAL"
+	}
+	if sl.Key == "" {
+		key, err := s.uniqueSharedLinkKey()
+		if err != nil {
+			return err
+		}
+		sl.Key = key
+	}
+	if sl.CreatedAt.IsZero() {
+		sl.CreatedAt = now
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("store: create shared link: %w", err)
+	}
+	defer tx.Rollback()
+	_, err = tx.Exec(`INSERT INTO shared_links (id, "key", user_id, type, album_id,
+			description, password, expires_at, allow_upload, allow_download,
+			show_metadata, created_at)
+		VALUES (`+placeholders(len(sharedLinkColumns))+`)`,
+		sl.ID, sl.Key, sl.UserID, sl.Type, nullStr(sl.AlbumID), sl.Description,
+		sl.Password, tsPtr(sl.ExpiresAt), b2i(sl.AllowUpload),
+		b2i(sl.AllowDownload), b2i(sl.ShowMetadata), ts(sl.CreatedAt))
+	if err != nil {
+		return fmt.Errorf("store: create shared link: %w", err)
+	}
+	for _, assetID := range sl.AssetIDs {
+		if assetID == "" {
+			continue
+		}
+		if _, err := tx.Exec(`INSERT INTO shared_link_assets (shared_link_id, asset_id)
+			VALUES(?, ?) ON CONFLICT(shared_link_id, asset_id) DO NOTHING`,
+			sl.ID, assetID); err != nil {
+			return fmt.Errorf("store: shared link asset: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: create shared link: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) uniqueSharedLinkKey() (string, error) {
+	for attempt := 0; attempt < 5; attempt++ {
+		key, err := randomToken(16)
+		if err != nil {
+			return "", err
+		}
+		var n int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM shared_links WHERE "key" = ?`, key).
+			Scan(&n); err != nil {
+			return "", fmt.Errorf("store: shared link key: %w", err)
+		}
+		if n == 0 {
+			return key, nil
+		}
+	}
+	return "", errors.New("store: could not allocate a unique shared link key")
+}
+
+// GetSharedLinkByID loads a shared link by primary key.
+func (s *Store) GetSharedLinkByID(id string) (*SharedLink, error) {
+	row := s.db.QueryRow(`SELECT `+sharedLinkSelectColumns+` FROM shared_links sl
+		WHERE sl.id = ?`, id)
+	sl, err := scanSharedLink(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get shared link %q: %w", id, err)
+	}
+	if err := s.loadSharedLinkAssets([]*SharedLink{sl}); err != nil {
+		return nil, err
+	}
+	return sl, nil
+}
+
+// GetSharedLinkByKey loads a shared link by its public key.
+func (s *Store) GetSharedLinkByKey(key string) (*SharedLink, error) {
+	if key == "" {
+		return nil, ErrNotFound
+	}
+	row := s.db.QueryRow(`SELECT `+sharedLinkSelectColumns+` FROM shared_links sl
+		WHERE sl."key" = ?`, key)
+	sl, err := scanSharedLink(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get shared link by key: %w", err)
+	}
+	if err := s.loadSharedLinkAssets([]*SharedLink{sl}); err != nil {
+		return nil, err
+	}
+	return sl, nil
+}
+
+// ListSharedLinks returns a user's links, newest first.
+func (s *Store) ListSharedLinks(userID string) ([]SharedLink, error) {
+	rows, err := s.db.Query(`SELECT `+sharedLinkSelectColumns+` FROM shared_links sl
+		WHERE sl.user_id = ? ORDER BY sl.created_at DESC, sl.id DESC`, userID)
+	if err != nil {
+		return nil, fmt.Errorf("store: list shared links: %w", err)
+	}
+	links := make([]SharedLink, 0, 8)
+	for rows.Next() {
+		sl, err := scanSharedLink(rows)
+		if err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: list shared links: %w", err)
+		}
+		links = append(links, *sl)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("store: list shared links: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("store: list shared links: %w", err)
+	}
+	ptrs := make([]*SharedLink, len(links))
+	for i := range links {
+		ptrs[i] = &links[i]
+	}
+	if err := s.loadSharedLinkAssets(ptrs); err != nil {
+		return nil, err
+	}
+	return links, nil
+}
+
+// loadSharedLinkAssets fills AssetIDs after the parent rows are closed.
+func (s *Store) loadSharedLinkAssets(links []*SharedLink) error {
+	if len(links) == 0 {
+		return nil
+	}
+	byID := make(map[string]*SharedLink, len(links))
+	ids := make([]string, 0, len(links))
+	for _, sl := range links {
+		byID[sl.ID] = sl
+		ids = append(ids, sl.ID)
+	}
+	for start := 0; start < len(ids); start += 200 {
+		end := start + 200
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		q := `SELECT shared_link_id, asset_id FROM shared_link_assets
+			WHERE shared_link_id IN (` + placeholders(len(chunk)) + `)
+			ORDER BY asset_id ASC`
+		rows, err := s.db.Query(q, stringArgs(chunk)...)
+		if err != nil {
+			return fmt.Errorf("store: shared link assets: %w", err)
+		}
+		for rows.Next() {
+			var linkID, assetID string
+			if err := rows.Scan(&linkID, &assetID); err != nil {
+				rows.Close()
+				return fmt.Errorf("store: shared link assets: %w", err)
+			}
+			if sl, ok := byID[linkID]; ok {
+				sl.AssetIDs = append(sl.AssetIDs, assetID)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return fmt.Errorf("store: shared link assets: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("store: shared link assets: %w", err)
+		}
+	}
+	return nil
+}
+
+// DeleteSharedLink removes a link and its asset list.
+func (s *Store) DeleteSharedLink(userID, id string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("store: delete shared link: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM shared_link_assets WHERE shared_link_id = ?`, id); err != nil {
+		return fmt.Errorf("store: delete shared link assets: %w", err)
+	}
+	res, err := tx.Exec(`DELETE FROM shared_links WHERE user_id = ? AND id = ?`, userID, id)
+	if err != nil {
+		return fmt.Errorf("store: delete shared link: %w", err)
+	}
+	if err := s.requireAffected(res, "shared link", id); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: delete shared link: %w", err)
+	}
+	return nil
+}

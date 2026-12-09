@@ -1,0 +1,370 @@
+package api
+
+import (
+	"fmt"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"chaonius/piclite/internal/store"
+)
+
+type w5SearchRequest struct {
+	Query            string   `json:"query"`
+	OriginalFileName string   `json:"originalFileName"`
+	City             string   `json:"city"`
+	State            string   `json:"state"`
+	Country          string   `json:"country"`
+	Make             string   `json:"make"`
+	Model            string   `json:"model"`
+	Type             string   `json:"type"`
+	IsFavorite       *bool    `json:"isFavorite"`
+	IsArchived       *bool    `json:"isArchived"`
+	IsTrashed        *bool    `json:"isTrashed"`
+	Visibility       string   `json:"visibility"`
+	PersonIDs        []string `json:"personIds"`
+	TakenAfter       string   `json:"takenAfter"`
+	TakenBefore      string   `json:"takenBefore"`
+	Page             int      `json:"page"`
+	Size             int      `json:"size"`
+	Order            string   `json:"order"`
+	WithExif         bool     `json:"withExif"`
+}
+
+func (h *Handler) w5SearchFilter(auth *AuthContext, req *w5SearchRequest) store.AssetFilter {
+	filter := store.AssetFilter{
+		OwnerID:    auth.User.ID,
+		Query:      strings.TrimSpace(req.Query),
+		Type:       strings.ToUpper(strings.TrimSpace(req.Type)),
+		Visibility: strings.TrimSpace(req.Visibility),
+		IsFavorite: req.IsFavorite,
+		City:       strings.TrimSpace(req.City),
+		Country:    strings.TrimSpace(req.Country),
+		Make:       strings.TrimSpace(req.Make),
+		Model:      strings.TrimSpace(req.Model),
+		Order:      strings.TrimSpace(req.Order),
+	}
+	if filter.Type != "IMAGE" && filter.Type != "VIDEO" {
+		filter.Type = ""
+	}
+	if name := strings.TrimSpace(req.OriginalFileName); name != "" {
+		if filter.Query == "" {
+			filter.Query = name
+		} else {
+			filter.Query += " " + name
+		}
+	}
+	if state := strings.TrimSpace(req.State); state != "" && filter.Query == "" {
+		filter.Query = state
+	}
+	if req.IsArchived != nil {
+		if *req.IsArchived {
+			filter.Visibility = "archive"
+		} else if filter.Visibility == "" {
+			filter.Visibility = "timeline"
+		}
+	}
+	if req.IsTrashed != nil {
+		filter.IsTrashed = req.IsTrashed
+	} else {
+		notTrashed := false
+		filter.IsTrashed = &notTrashed
+	}
+	if len(req.PersonIDs) > 0 {
+		filter.PersonID = req.PersonIDs[0]
+	}
+	filter.TakenAfter = w5ParseTimePtr(req.TakenAfter)
+	filter.TakenBefore = w5ParseTimePtr(req.TakenBefore)
+	filter.Page = req.Page
+	if filter.Page < 1 {
+		filter.Page = 1
+	}
+	filter.Size = req.Size
+	if filter.Size <= 0 {
+		filter.Size = 100
+	}
+	if filter.Size > 1000 {
+		filter.Size = 1000
+	}
+	return filter
+}
+
+func (h *Handler) handleSearchMetadata(w http.ResponseWriter, r *http.Request) {
+	h.w5SearchResponse(w, r)
+}
+
+func (h *Handler) handleSearchSmart(w http.ResponseWriter, r *http.Request) {
+	h.w5SearchResponse(w, r)
+}
+
+func (h *Handler) w5SearchResponse(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	var req w5SearchRequest
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	filter := h.w5SearchFilter(auth, &req)
+	assets, total, err := h.st.QueryAssets(filter)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "search failed")
+		return
+	}
+	items := make([]map[string]any, 0, len(assets))
+	for i := range assets {
+		items = append(items, assetToDTO(&assets[i], auth))
+	}
+	var nextPage any
+	if filter.Page*filter.Size < total {
+		nextPage = strconv.Itoa(filter.Page + 1)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"albums": map[string]any{
+			"total":  0,
+			"count":  0,
+			"items":  []any{},
+			"facets": []any{},
+		},
+		"assets": map[string]any{
+			"total":    total,
+			"count":    len(items),
+			"items":    items,
+			"facets":   []any{},
+			"nextPage": nextPage,
+		},
+	})
+}
+
+func (h *Handler) handleSearchExplore(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	cities, err := h.st.GetDistinctCities(auth.User.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not load places")
+		return
+	}
+	items := make([]map[string]any, 0, 12)
+	notTrashed := false
+	for i := 0; i < len(cities) && i < 12; i++ {
+		city := cities[i]
+		if city.Exif == nil {
+			continue
+		}
+		data := assetToDTO(&cities[i], auth)
+		representatives, _, queryErr := h.st.QueryAssets(store.AssetFilter{
+			OwnerID:   auth.User.ID,
+			City:      city.Exif.City,
+			Country:   city.Exif.Country,
+			IsTrashed: &notTrashed,
+			Size:      1,
+			Order:     "desc",
+		})
+		if queryErr == nil && len(representatives) > 0 {
+			data = assetToDTO(&representatives[0], auth)
+		}
+		items = append(items, map[string]any{
+			"value": city.Exif.City,
+			"data":  data,
+		})
+	}
+	writeJSON(w, http.StatusOK, []any{
+		map[string]any{
+			"fieldName": "exifInfo.city",
+			"items":     items,
+		},
+	})
+}
+
+func (h *Handler) handleSearchCities(w http.ResponseWriter, r *http.Request) {
+	h.w5WriteCities(w, r, "")
+}
+
+func (h *Handler) handleSearchPlaces(w http.ResponseWriter, r *http.Request) {
+	h.w5WriteCities(w, r, r.URL.Query().Get("name"))
+}
+
+func (h *Handler) w5WriteCities(w http.ResponseWriter, r *http.Request, nameFilter string) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	cities, err := h.st.GetDistinctCities(auth.User.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not load cities")
+		return
+	}
+	nameFilter = strings.ToLower(strings.TrimSpace(nameFilter))
+	out := make([]map[string]any, 0, len(cities))
+	for i := range cities {
+		if nameFilter != "" && cities[i].Exif != nil &&
+			!strings.Contains(strings.ToLower(cities[i].Exif.City), nameFilter) {
+			continue
+		}
+		out = append(out, assetToDTO(&cities[i], auth))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handleSearchStatistics(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	var req w5SearchRequest
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	filter := h.w5SearchFilter(auth, &req)
+	filter.Page = 0
+	filter.Size = 0
+	_, total, err := h.st.QueryAssets(filter)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not count assets")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"total": total})
+}
+
+func (h *Handler) handleSearchSuggestions(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	query := strings.TrimSpace(r.URL.Query().Get("query"))
+	if query == "" {
+		query = strings.TrimSpace(r.URL.Query().Get("q"))
+	}
+	needle := strings.ToLower(query)
+	seen := make(map[string]bool, 32)
+	out := make([]string, 0, 16)
+	add := func(value string) {
+		value = strings.TrimSpace(value)
+		if value == "" || seen[value] {
+			return
+		}
+		if needle != "" && !strings.Contains(strings.ToLower(value), needle) {
+			return
+		}
+		seen[value] = true
+		out = append(out, value)
+	}
+	cities, _ := h.st.GetDistinctCities(auth.User.ID)
+	for _, city := range cities {
+		if city.Exif != nil {
+			add(city.Exif.City)
+		}
+	}
+	notTrashed := false
+	assets, _, err := h.st.QueryAssets(store.AssetFilter{
+		OwnerID:   auth.User.ID,
+		IsTrashed: &notTrashed,
+		Size:      500,
+		Order:     "desc",
+	})
+	if err == nil {
+		for i := range assets {
+			if assets[i].Exif == nil {
+				continue
+			}
+			add(assets[i].Exif.Make)
+			add(assets[i].Exif.Model)
+			add(assets[i].Exif.City)
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handleMapMarkers(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	favorite, _ := w5BoolQuery(r.URL.Query().Get("isFavorite"))
+	markers, err := h.st.GetMapMarkers(auth.User.ID, favorite)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not load map markers")
+		return
+	}
+	out := make([]map[string]any, 0, len(markers))
+	for _, marker := range markers {
+		out = append(out, map[string]any{
+			"id":      marker.AssetID,
+			"lat":     marker.Lat,
+			"lon":     marker.Lon,
+			"city":    strOrNil(marker.City),
+			"state":   strOrNil(marker.State),
+			"country": strOrNil(marker.Country),
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handleMemories(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	now := time.Now().UTC()
+	assets, err := h.st.ListMemoriesOnThisDay(auth.User.ID, int(now.Month()), now.Day())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not load memories")
+		return
+	}
+	byYear := make(map[int][]store.Asset, 4)
+	for _, asset := range assets {
+		year := asset.FileCreatedAt.UTC().Year()
+		if year == 0 {
+			continue
+		}
+		byYear[year] = append(byYear[year], asset)
+	}
+	years := make([]int, 0, len(byYear))
+	for year := range byYear {
+		years = append(years, year)
+	}
+	sort.Sort(sort.Reverse(sort.IntSlice(years)))
+	out := make([]map[string]any, 0, len(years))
+	for _, year := range years {
+		group := byYear[year]
+		dtos := make([]map[string]any, 0, len(group))
+		for i := range group {
+			dtos = append(dtos, assetToDTO(&group[i], auth))
+		}
+		yearsAgo := now.Year() - year
+		title := fmt.Sprintf("%d years ago", yearsAgo)
+		if yearsAgo == 1 {
+			title = "1 year ago"
+		}
+		memoryAt := time.Date(year, now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+		out = append(out, map[string]any{
+			"id":        store.NewUUIDv4(),
+			"type":      "ON_THIS_DAY",
+			"data":      map[string]any{"year": year, "assets": dtos},
+			"createdAt": isoTime(now),
+			"updatedAt": isoTime(now),
+			"isSaved":   false,
+			"memoryAt":  isoTime(memoryAt),
+			"seenAt":    nil,
+			"showAt":    isoTime(now),
+			"title":     title,
+			"subtitle":  "",
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func w5ParseTimePtr(value string) *time.Time {
+	parsed := w5ParseTime(value)
+	if parsed.IsZero() {
+		return nil
+	}
+	return &parsed
+}

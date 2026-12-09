@@ -1,0 +1,655 @@
+// Command piclite runs the ultra-light Immich v3.4.2-compatible photo server.
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime/debug"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+	"time"
+
+	"gopkg.in/yaml.v3"
+
+	"chaonius/piclite/internal/api"
+	"chaonius/piclite/internal/config"
+	"chaonius/piclite/internal/importer"
+	"chaonius/piclite/internal/media"
+	"chaonius/piclite/internal/scanner"
+	"chaonius/piclite/internal/storage"
+	"chaonius/piclite/internal/store"
+	"chaonius/piclite/internal/web"
+)
+
+// version is stamped at build time with -X main.version=<value>; it falls back
+// to the release the binary was compiled from.
+var version = api.PicLiteVersion
+
+func main() {
+	log.SetFlags(log.LstdFlags)
+	if len(os.Args) < 2 {
+		usage(os.Stderr)
+		os.Exit(2)
+	}
+
+	var err error
+	switch os.Args[1] {
+	case "serve":
+		err = runServe(os.Args[2:])
+	case "scan":
+		err = runScan(os.Args[2:])
+	case "import-immich":
+		err = runImport(os.Args[2:])
+	case "user":
+		err = runUser(os.Args[2:])
+	case "apikey":
+		err = runAPIKey(os.Args[2:])
+	case "backup":
+		err = runBackup(os.Args[2:])
+	case "version", "-version", "--version":
+		fmt.Println(versionLine())
+	case "help", "-h", "--help":
+		usage(os.Stdout)
+	default:
+		fmt.Fprintf(os.Stderr, "piclite: unknown command %q\n\n", os.Args[1])
+		usage(os.Stderr)
+		os.Exit(2)
+	}
+	if err != nil {
+		log.Printf("piclite: %v", err)
+		os.Exit(1)
+	}
+}
+
+func versionLine() string {
+	return fmt.Sprintf("PicLite %s (Immich API v%d.%d.%d compatible)",
+		version, api.ImmichMajor, api.ImmichMinor, api.ImmichPatch)
+}
+
+func usage(w io.Writer) {
+	fmt.Fprintf(w, `%s
+
+Usage:
+  piclite serve          --config /etc/piclite/config.yml [--secrets /etc/piclite/secrets.yml]
+  piclite scan           --config ... [--secrets ...] [--force]
+  piclite import-immich  --config ... --file /path/to/dump.sql.gz [--database immich] [--dry-run]
+  piclite import-immich  --config ... --file -          # stream .sql/.sql.gz from stdin
+  piclite user add       --config ... --email ... --name ... --password ... [--admin] [--storage-label ...]
+  piclite user passwd    --config ... --email ... --password ...
+  piclite user list      --config ...
+  piclite apikey add     --config ... --email ... --name ...
+  piclite backup         --config ... [--secrets ...] [--out /path/or/webdav/path]
+  piclite version
+
+Notes:
+  --file accepts both a plain pg_dump of one database and a pg_dumpall cluster
+  dump; a cluster dump imports only its immich database section (fallback:
+  public, override with --database) and fails if the section is missing.
+  --out /absolute/path, ./relative or ~/path writes a local file.
+  Any other --out value (or an omitted --out) uploads to the WebDAV backup
+  path from config.yml (default: backups/piclite.db.gz).
+`, versionLine())
+}
+
+// loadConfig reads config.yml, then overlays an optional secrets.yml. The
+// override is mirrored into the live Config so config getters and the API see
+// the same credentials; clearing SecretsFile keeps SaveSecrets in-memory only.
+func loadConfig(path, secretsPath string) (*config.Config, *config.Secrets, error) {
+	cfg, err := config.Load(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	_, user, pass := cfg.GetWebDAV()
+	sec := &config.Secrets{
+		WebDAVUser:    user,
+		WebDAVPass:    pass,
+		InternalToken: cfg.GetInternalToken(),
+	}
+	if strings.TrimSpace(secretsPath) != "" {
+		raw, err := os.ReadFile(secretsPath)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read secrets %s: %w", secretsPath, err)
+		}
+		var fileSec config.Secrets
+		if err := yaml.Unmarshal(raw, &fileSec); err != nil {
+			return nil, nil, fmt.Errorf("parse secrets %s: %w", secretsPath, err)
+		}
+		if fileSec.WebDAVUser != "" {
+			sec.WebDAVUser = fileSec.WebDAVUser
+		}
+		if fileSec.WebDAVPass != "" {
+			sec.WebDAVPass = fileSec.WebDAVPass
+		}
+		if fileSec.InternalToken != "" {
+			sec.InternalToken = fileSec.InternalToken
+		}
+		cfg.SecretsFile = ""
+		if err := cfg.SaveSecrets(*sec); err != nil {
+			return nil, nil, fmt.Errorf("apply secrets: %w", err)
+		}
+	}
+	return cfg, sec, nil
+}
+
+func openStore(cfg *config.Config) (*store.Store, error) {
+	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create data dir: %w", err)
+	}
+	return store.Open(cfg.DBPath())
+}
+
+func openDAV(cfg *config.Config, sec *config.Secrets) (*storage.Client, error) {
+	ttl := time.Duration(cfg.StreamTTLSeconds) * time.Second
+	dav, err := storage.NewClient(cfg.WebDAVBaseURL, sec.WebDAVUser, sec.WebDAVPass,
+		cfg.StreamBaseURL, cfg.GetStreamSecret(), ttl)
+	if err != nil {
+		return nil, err
+	}
+	if err := dav.SetStreamSignPath(cfg.GetStreamSignPath()); err != nil {
+		return nil, err
+	}
+	return dav, nil
+}
+
+// ---------------- serve ----------------
+
+func runServe(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	configPath := fs.String("config", "/etc/piclite/config.yml", "path to config.yml")
+	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
+	fs.Parse(args)
+
+	debug.SetGCPercent(50)
+	debug.SetMemoryLimit(96 << 20)
+
+	cfg, sec, err := loadConfig(*configPath, *secretsPath)
+	if err != nil {
+		return err
+	}
+	st, err := openStore(cfg)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	dav, err := openDAV(cfg, sec)
+	if err != nil {
+		return err
+	}
+	defer dav.CloseIdleConnections()
+
+	if err := os.MkdirAll(cfg.ThumbsDir(), 0o755); err != nil {
+		return fmt.Errorf("create thumb cache: %w", err)
+	}
+	if err := os.MkdirAll(cfg.AvatarsDir(), 0o755); err != nil {
+		return fmt.Errorf("create avatar dir: %w", err)
+	}
+
+	thumbs := media.NewThumbCache(cfg.ThumbsDir())
+	sc := scanner.New(st, dav, cfg)
+	handler := api.New(api.Deps{
+		Config:  cfg,
+		Secrets: sec,
+		Store:   st,
+		Storage: dav,
+		Thumbs:  thumbs,
+		Scanner: sc,
+		WebUI:   web.Handler(),
+	})
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if cfg.ScanIntervalMin > 0 {
+		go periodicScans(ctx, sc, time.Duration(cfg.ScanIntervalMin)*time.Minute)
+	}
+
+	srv := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           handler,
+		ReadHeaderTimeout: 15 * time.Second,
+		WriteTimeout:      0, // streaming uploads, downloads and sync must not be cut off
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.ListenAndServe() }()
+	log.Printf("%s listening on %s", versionLine(), cfg.ListenAddr)
+
+	select {
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return fmt.Errorf("http server: %w", err)
+		}
+	case <-ctx.Done():
+		log.Printf("piclite: shutting down")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		shutdownErr := srv.Shutdown(shutdownCtx)
+		cancel()
+		if shutdownErr != nil {
+			_ = srv.Close()
+		}
+		serveErr := <-errCh
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			return fmt.Errorf("http server: %w", serveErr)
+		}
+		if shutdownErr != nil {
+			return fmt.Errorf("graceful shutdown: %w", shutdownErr)
+		}
+	}
+	return nil
+}
+
+func periodicScans(ctx context.Context, sc *scanner.Scanner, every time.Duration) {
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if !sc.TriggerAsync(false) {
+				log.Printf("piclite: scan skipped, previous scan still running")
+			}
+		}
+	}
+}
+
+// ---------------- scan ----------------
+
+func runScan(args []string) error {
+	fs := flag.NewFlagSet("scan", flag.ExitOnError)
+	configPath := fs.String("config", "/etc/piclite/config.yml", "path to config.yml")
+	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
+	force := fs.Bool("force", false, "re-read every file instead of skipping unchanged paths")
+	fs.Parse(args)
+
+	cfg, sec, err := loadConfig(*configPath, *secretsPath)
+	if err != nil {
+		return err
+	}
+	st, err := openStore(cfg)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	dav, err := openDAV(cfg, sec)
+	if err != nil {
+		return err
+	}
+	defer dav.CloseIdleConnections()
+
+	sc := scanner.New(st, dav, cfg)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := sc.ScanSync(ctx, *force); err != nil {
+		return err
+	}
+	return printJSON(sc.Status())
+}
+
+// ---------------- import-immich ----------------
+
+func runImport(args []string) error {
+	fs := flag.NewFlagSet("import-immich", flag.ExitOnError)
+	configPath := fs.String("config", "/etc/piclite/config.yml", "path to config.yml")
+	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
+	file := fs.String("file", "", "path to an Immich pg_dump/pg_dumpall (.sql/.sql.gz), or - to read stdin")
+	database := fs.String("database", "", "database section to import from a pg_dumpall cluster dump (default: immich, then public)")
+	dryRun := fs.Bool("dry-run", false, "parse and count without writing to SQLite")
+	fs.Parse(args)
+	if strings.TrimSpace(*file) == "" {
+		return errors.New("import-immich: --file is required (use - for stdin)")
+	}
+
+	cfg, _, err := loadConfig(*configPath, *secretsPath)
+	if err != nil {
+		return err
+	}
+	st, err := openStore(cfg)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	var src io.Reader
+	if *file == "-" {
+		src = os.Stdin
+	} else {
+		f, err := os.Open(*file)
+		if err != nil {
+			return fmt.Errorf("open dump: %w", err)
+		}
+		defer f.Close()
+		src = f
+	}
+
+	br := bufio.NewReaderSize(src, 256*1024)
+	isGzip := false
+	if magic, err := br.Peek(2); err == nil && len(magic) == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+		isGzip = true
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	summary, err := importer.ImportImmichDump(ctx, br, isGzip, st, importer.Options{
+		PathPrefixes: importPathPrefixes(cfg),
+		DryRun:       *dryRun,
+		Database:     *database,
+	})
+	if err != nil {
+		return err
+	}
+	out := map[string]any{
+		"users":         summary.Users,
+		"assets":        summary.Assets,
+		"exifs":         summary.Exifs,
+		"albums":        summary.Albums,
+		"albumUsers":    summary.AlbumUsers,
+		"albumAssets":   summary.AlbumAssets,
+		"people":        summary.People,
+		"faces":         summary.Faces,
+		"encodedMapped": summary.EncodedMapped,
+		"skippedTables": summary.SkippedTables,
+		"errors":        summary.Errors,
+	}
+	if summary.Database != "" {
+		out["database"] = summary.Database
+	}
+	if *dryRun {
+		out["dryRun"] = 1
+	}
+	return printJSON(out)
+}
+
+// importPathPrefixes merges the configured WebDAV trees with any explicit
+// path_prefixes entries from config.yml. Explicit entries win.
+func importPathPrefixes(cfg *config.Config) map[string]string {
+	prefixes := importer.DefaultPathPrefixes(cfg.UploadPrefix, cfg.EncodedPrefix)
+	for from, to := range cfg.PathPrefixes {
+		from = strings.TrimSpace(from)
+		if from == "" || to == "" {
+			continue
+		}
+		prefixes[from] = to
+	}
+	return prefixes
+}
+
+// ---------------- user ----------------
+
+func runUser(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: piclite user <add|passwd|list> [flags]")
+	}
+	switch args[0] {
+	case "add":
+		return runUserAdd(args[1:])
+	case "passwd":
+		return runUserPasswd(args[1:])
+	case "list":
+		return runUserList(args[1:])
+	default:
+		return fmt.Errorf("user: unknown subcommand %q", args[0])
+	}
+}
+
+func runUserAdd(args []string) error {
+	fs := flag.NewFlagSet("user add", flag.ExitOnError)
+	configPath := fs.String("config", "/etc/piclite/config.yml", "path to config.yml")
+	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
+	email := fs.String("email", "", "account email")
+	name := fs.String("name", "", "display name (defaults to the email local part)")
+	password := fs.String("password", "", "initial password")
+	admin := fs.Bool("admin", false, "grant administrator rights")
+	storageLabel := fs.String("storage-label", "", "optional storage label")
+	fs.Parse(args)
+
+	if strings.TrimSpace(*email) == "" || *password == "" {
+		return errors.New("user add: --email and --password are required")
+	}
+	displayName := strings.TrimSpace(*name)
+	if displayName == "" {
+		displayName = strings.SplitN(*email, "@", 2)[0]
+	}
+
+	cfg, _, err := loadConfig(*configPath, *secretsPath)
+	if err != nil {
+		return err
+	}
+	st, err := openStore(cfg)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	u, err := st.CreateUser(strings.TrimSpace(*email), displayName, *password, *admin, *storageLabel)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("created user %s <%s> (admin=%t)\n", u.ID, u.Email, u.IsAdmin)
+	return nil
+}
+
+func runUserPasswd(args []string) error {
+	fs := flag.NewFlagSet("user passwd", flag.ExitOnError)
+	configPath := fs.String("config", "/etc/piclite/config.yml", "path to config.yml")
+	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
+	email := fs.String("email", "", "account email")
+	password := fs.String("password", "", "new password")
+	fs.Parse(args)
+
+	if strings.TrimSpace(*email) == "" || *password == "" {
+		return errors.New("user passwd: --email and --password are required")
+	}
+	cfg, _, err := loadConfig(*configPath, *secretsPath)
+	if err != nil {
+		return err
+	}
+	st, err := openStore(cfg)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	u, err := st.GetUserByEmail(strings.TrimSpace(*email))
+	if err != nil {
+		return fmt.Errorf("user %s: %w", *email, err)
+	}
+	if err := st.UpdateUserPassword(u.ID, *password); err != nil {
+		return err
+	}
+	fmt.Printf("password updated for %s\n", u.Email)
+	return nil
+}
+
+func runUserList(args []string) error {
+	fs := flag.NewFlagSet("user list", flag.ExitOnError)
+	configPath := fs.String("config", "/etc/piclite/config.yml", "path to config.yml")
+	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
+	fs.Parse(args)
+
+	cfg, _, err := loadConfig(*configPath, *secretsPath)
+	if err != nil {
+		return err
+	}
+	st, err := openStore(cfg)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	users, err := st.ListUsers()
+	if err != nil {
+		return err
+	}
+	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "ID\tEMAIL\tNAME\tADMIN\tSTORAGE")
+	for _, u := range users {
+		admin := "no"
+		if u.IsAdmin {
+			admin = "yes"
+		}
+		storageLabel := u.StorageLabel
+		if storageLabel == "" {
+			storageLabel = "-"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", u.ID, u.Email, u.Name, admin, storageLabel)
+	}
+	return w.Flush()
+}
+
+// ---------------- apikey ----------------
+
+func runAPIKey(args []string) error {
+	if len(args) == 0 || args[0] != "add" {
+		return errors.New("usage: piclite apikey add --config ... --email ... --name ...")
+	}
+	fs := flag.NewFlagSet("apikey add", flag.ExitOnError)
+	configPath := fs.String("config", "/etc/piclite/config.yml", "path to config.yml")
+	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
+	email := fs.String("email", "", "account email")
+	name := fs.String("name", "", "key name")
+	fs.Parse(args[1:])
+
+	if strings.TrimSpace(*email) == "" {
+		return errors.New("apikey add: --email is required")
+	}
+	keyName := strings.TrimSpace(*name)
+	if keyName == "" {
+		keyName = "CLI key"
+	}
+
+	cfg, _, err := loadConfig(*configPath, *secretsPath)
+	if err != nil {
+		return err
+	}
+	st, err := openStore(cfg)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	u, err := st.GetUserByEmail(strings.TrimSpace(*email))
+	if err != nil {
+		return fmt.Errorf("user %s: %w", *email, err)
+	}
+	secret, ak, err := st.CreateAPIKey(u.ID, keyName, []string{"all"})
+	if err != nil {
+		return err
+	}
+	fmt.Println(secret)
+	fmt.Fprintf(os.Stderr, "API key %q created for %s — copy it now, it will not be shown again.\n", ak.Name, u.Email)
+	return nil
+}
+
+// ---------------- backup ----------------
+
+func runBackup(args []string) error {
+	fs := flag.NewFlagSet("backup", flag.ExitOnError)
+	configPath := fs.String("config", "/etc/piclite/config.yml", "path to config.yml")
+	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
+	out := fs.String("out", "", "local path, WebDAV path, or empty for the configured backup path")
+	fs.Parse(args)
+
+	cfg, sec, err := loadConfig(*configPath, *secretsPath)
+	if err != nil {
+		return err
+	}
+	st, err := openStore(cfg)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	snapshot, err := st.SnapshotGzipBytes()
+	if err != nil {
+		return err
+	}
+	dest := strings.TrimSpace(*out)
+	if dest == "" {
+		dest = cfg.BackupNASPath
+		if dest == "" {
+			return errors.New("backup: no --out given and backup_nas_path is empty")
+		}
+	}
+
+	if isLocalPath(dest) {
+		local := expandHome(dest)
+		if dir := filepath.Dir(local); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return fmt.Errorf("create backup dir: %w", err)
+			}
+		}
+		if err := os.WriteFile(local, snapshot, 0o600); err != nil {
+			return fmt.Errorf("write snapshot: %w", err)
+		}
+		fmt.Printf("wrote %s (%s)\n", local, humanSize(int64(len(snapshot))))
+		return nil
+	}
+
+	rel := strings.TrimPrefix(dest, "webdav:")
+	dav, err := openDAV(cfg, sec)
+	if err != nil {
+		return err
+	}
+	defer dav.CloseIdleConnections()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := dav.PutStream(ctx, rel, bytes.NewReader(snapshot), int64(len(snapshot)), "application/gzip"); err != nil {
+		return fmt.Errorf("upload backup: %w", err)
+	}
+	fmt.Printf("uploaded %s (%s)\n", rel, humanSize(int64(len(snapshot))))
+	return nil
+}
+
+func isLocalPath(p string) bool {
+	return strings.HasPrefix(p, "/") || strings.HasPrefix(p, "./") ||
+		strings.HasPrefix(p, "../") || strings.HasPrefix(p, "~/")
+}
+
+func expandHome(p string) string {
+	if !strings.HasPrefix(p, "~/") {
+		return p
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return p
+	}
+	return filepath.Join(home, p[2:])
+}
+
+func humanSize(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for v := n / unit; v >= unit; v /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
+}
+
+func printJSON(v any) error {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}

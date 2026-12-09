@@ -1,0 +1,284 @@
+# PicLite
+
+PicLite is a self-hosted photo and video library in a single static Go binary.
+It implements the Immich v3.4.2 HTTP API, so the official Immich mobile app can
+use it as its server, while originals stay on a WebDAV host and metadata stays
+in a local SQLite database. No Postgres, no Redis, no ML container, no ffmpeg.
+
+> **Status: pre-release.** The tree builds, vets and tests clean and the API is
+> pinned by a conformance test, but PicLite has never been tagged, has no
+> published binaries, and has not been run at scale by anyone else. Treat it as
+> software to evaluate, not to trust with the only copy of your library. No
+> upgrade or migration path is promised before the first tagged release.
+
+## What it is
+
+- A single process that owns the HTTP API, the thumbnail pipeline and the
+  scanner. The only runtime dependency is a WebDAV host you already run.
+- An Immich-compatible front door: login, API keys, timeline, albums, people,
+  shared links, search, trash, upload and the v2 sync stream.
+- A frugal server: one binary of about 11-12 MiB stripped, a self-imposed
+  memory ceiling, and SQLite in WAL mode as the only database.
+
+## Features
+
+**API surface.** 108 `/api` routes covering the Immich v3.4.2 mobile contract:
+server info and version endpoints, password login, bearer/API-key/cookie auth,
+sessions, API keys, users and admin user management, asset upload with SHA-1
+deduplication, bulk-upload check, asset get/update/delete, trash and restore,
+device assets, statistics, timeline buckets and pages, album CRUD and
+membership, people, memories ("on this day"), map markers, cities and places,
+metadata search, shared links with public access, libraries, and the v2 sync
+stream (including face records) with persisted checkpoints. A small
+`/api/piclite/*` group adds scan status/trigger, stats and backup.
+
+**Media delivery.** Originals and pre-encoded videos are served either through
+a zero-buffer proxy or as short-lived signed `302` redirects to a host of your
+choosing. Both are first class; the mode is chosen in config and can be
+overridden per request.
+
+**Thumbnails.** `250px` and `1080px` JPEGs are rendered lazily in pure Go from
+the original, cached under `data_dir`, and bounded by a soft size limit. Video
+entries get a generated placeholder, not a frame grab.
+
+**Metadata.** EXIF and ThumbHash are extracted in pure Go at scan and upload
+time, so no external image tooling is needed.
+
+**Import.** `piclite import-immich` reads a plain Immich `pg_dump` or a
+`pg_dumpall` cluster dump (importing only the Immich database section), maps
+Immich's library paths onto your WebDAV prefixes, and keeps existing bcrypt
+password hashes usable.
+
+**Storage rules.** Libraries are declared with prefixes; the most specific one
+wins, and `read_only: true` refuses every write below that prefix with a `403`.
+
+**Web UI.** A small embedded single-page UI is served at `/`, with no build step
+and no external assets.
+
+## Limits, stated plainly
+
+- **No machine learning.** Facial recognition, CLIP-style smart search,
+  duplicate detection and OCR are not implemented; `/api/server/features`
+  reports them as unavailable so the app hides them. Face and people records
+  imported from Immich are stored and served as metadata only.
+- **No transcoding.** There is no ffmpeg and no HLS. Videos play as stored; a
+  separate pre-encoded tree (`encoded_video_prefix`) is served when present.
+  Nothing is converted on demand.
+- **Search is metadata, not semantics.** `/api/search/smart` is answered from
+  the same structured filters as metadata search. There are no embeddings.
+- **Some routes are shape-compatible placeholders.** Partners, stacks, tags,
+  notifications and folder unique-paths answer with empty lists so the client
+  keeps working. Do not expect those screens to show data.
+- **One process, one writer.** SQLite runs in WAL mode on a single connection;
+  there is no horizontal scale-out and no external cache.
+- **WebDAV is required.** There is no local-disk storage backend.
+- **Version pinning.** The server reports Immich 3.4.2. An app that targets a
+  different API generation may call routes that do not exist here and get a
+  `404`, or expect fields this server does not send.
+- **No email, OAuth, reverse geocoding, sidecars or config editing** through the
+  API. Settings live in `config.yml` and the server must be restarted.
+
+## Requirements
+
+- Go 1.22.2 or newer to build (the module declares `go 1.22.2`).
+- Linux `amd64` or `arm64` for the binaries built here; other targets should
+  work with `CGO_ENABLED=0`.
+- A WebDAV host with read/write access to the trees you configure, reachable
+  over HTTP or HTTPS with Basic auth.
+- A writable data directory for `piclite.db`, thumbnails and avatars.
+
+## Five-minute quick start
+
+The example config is the reference for every key; this walks the minimum.
+
+1. **Build and install.**
+
+   ```sh
+   make build
+   sudo install -m 0755 piclite /usr/local/bin/piclite
+   sudo install -d -m 0755 /etc/piclite /var/lib/piclite
+   sudo install -m 0644 config.example.yml /etc/piclite/config.yml
+   ```
+
+2. **Edit `/etc/piclite/config.yml`.** At minimum set `public_url` and the real
+   `webdav_base_url`, and check that `data_dir` is writable by the service user
+   while `secrets_file` is readable by it. Leave `listen_addr` on loopback
+   unless a reverse proxy fronts it. The configured prefixes must already exist
+   on the WebDAV host and be writable for uploads.
+
+3. **Create the secrets file.** It holds the WebDAV credentials and is read
+   automatically through `secrets_file` in the config.
+
+   ```sh
+   sudo install -m 0600 /dev/null /etc/piclite/secrets.yml
+   sudoedit /etc/piclite/secrets.yml
+   ```
+
+   ```yaml
+   webdav_user: "piclite"
+   webdav_pass: "replace-me"
+   ```
+
+   There is no separate config-validate subcommand; an unreadable or malformed
+   file fails `serve` and the other commands at startup, with the path named.
+
+4. **Create the first administrator.** This writes to SQLite, so run it once
+   before the service starts. The password lands in shell history; use a
+   throwaway shell if that matters to you.
+
+   ```sh
+   sudo piclite user add --config /etc/piclite/config.yml \
+     --email you@example.com --name "You" --password 'a-long-password' --admin
+   ```
+
+5. **Run it.**
+
+   ```sh
+   sudo piclite serve --config /etc/piclite/config.yml
+   ```
+
+   Open `http://127.0.0.1:2283/` for the web UI, or put your TLS proxy in front
+   and use `public_url`. The first periodic scan runs after `scan_interval_min`
+   minutes; trigger one immediately with `POST /api/piclite/scan` from an
+   authenticated session. Run `piclite scan` only while `serve` is stopped,
+   never alongside it.
+
+## CLI
+
+```
+piclite serve          --config /etc/piclite/config.yml [--secrets /etc/piclite/secrets.yml]
+piclite scan           --config ... [--secrets ...] [--force]
+piclite import-immich  --config ... --file dump.sql.gz [--database immich] [--dry-run]
+piclite user add       --config ... --email ... --name ... --password ... [--admin]
+piclite user passwd    --config ... --email ... --password ...
+piclite user list      --config ...
+piclite apikey add     --config ... --email ... --name ...
+piclite backup         --config ... [--out /path/or/webdav/path]
+piclite version
+```
+
+- `serve` runs the HTTP server, the scanner loop and graceful shutdown.
+- `scan` walks the configured libraries once and prints a JSON summary.
+  `--force` re-reads files that look unchanged.
+- `import-immich` accepts a plain dump or a cluster dump, gzipped or not, or
+  `-` for stdin. `--dry-run` parses and counts without writing.
+- `user` and `apikey` manage accounts without HTTP; useful for bootstrap and
+  recovery.
+- `backup` takes a consistent SQLite snapshot (`VACUUM INTO`), gzips it, and
+  writes it locally or uploads it to the WebDAV backup path.
+
+## Pointing the official Immich app at it
+
+1. Install the official Immich mobile app at a version that targets API 3.4.2.
+2. Enter your `public_url` (for example `https://photos.example.com`) as the
+   server address. Do not append `/api`.
+3. Log in with the email and password created by `piclite user add`.
+4. The app reads `/api/server/features` and hides faces, smart search and
+   duplicate detection because PicLite reports them as off. The core flow -
+   timeline, albums, upload and backup, trash, shared links - is served by the
+   routes listed above.
+
+The contract is pinned by `TestImmichV342MobileConformance`, which drives a real
+HTTP server, a real SQLite file and an in-memory WebDAV server rather than
+calling handlers directly. That test is the compatibility claim; it is not a
+substitute for trying your app version against your deployment.
+
+## Deployment notes
+
+**One binary, no sidecars.** `CGO_ENABLED=0 go build` produces a static binary.
+The Makefile adds `-trimpath -ldflags="-s -w"`. Local builds measured 11.3 MiB
+(`linux/arm64`) and 12.2 MiB (`linux/amd64`), against the 16 MiB design budget
+in `ARCHITECTURE.md`.
+
+**Memory.** The process sets `GOGC=50` and a 96 MiB soft Go memory limit at
+startup, so it does not need `GOMEMLIMIT` in the environment. With an empty
+database and scanning disabled, RSS measured about 11 MiB on an arm64 host;
+expect more once thumbnails, uploads and sync streams are in flight. The design
+budget in `ARCHITECTURE.md` is 20-35 MiB idle, and a systemd cap of 128 MiB.
+
+A minimal unit:
+
+```ini
+[Unit]
+Description=PicLite photo server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=piclite
+Group=piclite
+ExecStart=/usr/local/bin/piclite serve --config /etc/piclite/config.yml
+Restart=on-failure
+RestartSec=3
+MemoryHigh=96M
+MemoryMax=128M
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/piclite
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`/etc/piclite` stays readable but not writable under `ProtectSystem=strict`,
+which is what the config and secrets need. The service user must own
+`data_dir`.
+
+**TLS and exposure.** PicLite does not terminate TLS and binds loopback by
+default. Put it behind a reverse proxy that terminates TLS, forwards to
+`127.0.0.1:2283`, and sets an upload body limit at least as large as your
+biggest video. `public_url` must be the origin clients actually use, because
+URLs handed to the app are built from it.
+
+**SQLite.** WAL mode, one pooled connection, explicit `rows.Close()` before
+nested queries. Do not point a second process at the same database file. Back up
+with `piclite backup`, not by copying the file under a running server; the
+snapshot path is the supported one. To restore, stop the service, decompress the
+snapshot to `data_dir/piclite.db`, remove stale `-wal`/`-shm` files, start again.
+
+**Thumbnails.** The cache is disposable: deleting `data_dir/thumbs` costs CPU to
+regenerate and nothing else. `thumb_cache_max_gb` is a soft limit, not an
+eviction policy.
+
+**Read-only libraries.** Mark imported or archival trees `read_only: true`.
+Every write path - upload, update, delete, trash purge - goes through one guard
+and answers `403` naming the library.
+
+## Signed redirects
+
+Serving bytes from a separate host is optional. The contract - HMAC-SHA256 over
+the sign path, the percent-encoded relative path and an expiry, plus what a
+verifier must reject - is in [`docs/signed-urls.md`](docs/signed-urls.md). With
+`stream_base_url` empty, PicLite proxies every byte itself. `?proxy=1` and
+`?proxy=0` override the configured mode per request. `contrib/router-lighttpd/`
+holds one reference verifier; nothing in PicLite depends on it.
+
+## Documentation map
+
+| File | Contents |
+| --- | --- |
+| `ARCHITECTURE.md` | Design, resource budgets, API compatibility details, importer mapping |
+| `config.example.yml` | Every configuration key with its default and a comment |
+| `docs/signed-urls.md` | Signed-URL message format, worked example, verifier checklist |
+| `docs/migration-neutral-defaults.md` | Neutral path defaults and how to pin the old ones |
+| `docs/immich-v3.4.2-ref/` | Vendored Immich 3.4.2 DTOs and controllers used as the API reference |
+| `docs/release-todo.md` | Deferred work and recorded decisions before a public release |
+| `CONTRIBUTING.md` | Build, test, gate commands, identifier rule, commit style |
+| `SECURITY.md` | Private vulnerability reporting and hardening checklist |
+| `contrib/router-lighttpd/` | Optional lighttpd verifier for signed URLs |
+
+## Contributing and security
+
+Contributions are accepted under AGPL-3.0. Read `CONTRIBUTING.md` before
+opening a pull request: the gate commands and the release guard are not
+optional. Report vulnerabilities privately as described in `SECURITY.md`, not in
+a public issue.
+
+## Licence
+
+PicLite is licensed under the GNU Affero General Public License v3.0
+(AGPL-3.0); the full text is in [`LICENSE`](LICENSE). The AGPL treats network
+use as distribution, so if you run a modified version as a hosted service you
+must offer the corresponding source to the people using that service.

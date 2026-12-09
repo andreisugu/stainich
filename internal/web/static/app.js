@@ -1,0 +1,2548 @@
+/* PicLite Web UI — zero-framework, zero-build, zero external requests. */
+(function () {
+  'use strict';
+
+  var API = '/api';
+  var TOKEN_KEY = 'piclite.token';
+  var DEVICE_KEY = 'piclite.device';
+  var ADMIN_KEY = 'piclite.admin';
+  var PAGE_SIZE = 100;
+  var IS_MOBILE = function () { return window.matchMedia('(max-width: 900px)').matches; };
+
+  var state = {
+    token: '',
+    user: null,
+    shellBuilt: false,
+    activeNav: null,
+    feed: [],
+    feedParams: {},
+    feedPage: 0,
+    feedNextPage: 1,
+    feedLoading: false,
+    feedDone: false,
+    feedSeq: 0,
+    feedEl: null,
+    feedSentinel: null,
+    emptyEl: null,
+    feedObserver: null,
+    feedMode: '',
+    albumContext: null,
+    people: [],
+    sharedKey: '',
+    sharedLink: null,
+    adminTimer: null,
+    searchTimer: null,
+    lightbox: { open: false, items: [], index: 0 },
+    lb: null,
+    activeModal: null,
+    uploading: false
+  };
+
+  var MONTH_FMT = new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric' });
+  var DATE_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  var thumbhashCache = new Map();
+  var lazyObserver = null;
+
+  /* ---------------- tiny DOM helpers ---------------- */
+
+  function $(sel, root) { return (root || document).querySelector(sel); }
+  function $$(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
+
+  function el(tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = text;
+    return node;
+  }
+
+  function icon(name, cls) {
+    var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('class', 'icon' + (cls ? ' ' + cls : ''));
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    var use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+    use.setAttribute('href', '#i-' + name);
+    svg.appendChild(use);
+    return svg;
+  }
+
+  function actionButton(label, iconName, onClick, variant) {
+    var b = el('button', 'btn' + (variant ? ' btn-' + variant : ''));
+    b.type = 'button';
+    if (iconName) b.appendChild(icon(iconName));
+    if (label) b.appendChild(el('span', 'btn-label', label));
+    if (label) { b.title = label; b.setAttribute('aria-label', label); }
+    if (onClick) b.addEventListener('click', onClick);
+    return b;
+  }
+
+  function iconButton(name, label, onClick, cls) {
+    var b = el('button', 'icon-btn' + (cls ? ' ' + cls : ''));
+    b.type = 'button';
+    b.title = label;
+    b.setAttribute('aria-label', label);
+    b.appendChild(icon(name));
+    if (onClick) b.addEventListener('click', onClick);
+    return b;
+  }
+
+  function loadingBlock() {
+    var wrap = el('div', 'empty');
+    wrap.appendChild(el('span', 'spinner'));
+    wrap.appendChild(el('p', '', 'Loading…'));
+    return wrap;
+  }
+
+  function updateBodyLock() {
+    var locked = state.lightbox.open || $('#modal-root').children.length > 0;
+    document.body.classList.toggle('modal-open', locked);
+  }
+
+  /* ---------------- API + session ---------------- */
+
+  function ApiError(message, status) {
+    this.name = 'ApiError';
+    this.message = message || 'Request failed';
+    this.status = status || 0;
+  }
+  ApiError.prototype = Object.create(Error.prototype);
+
+  async function api(path, options) {
+    options = options || {};
+    var headers = new Headers(options.headers || {});
+    if (!options.skipAuth && state.token) headers.set('Authorization', 'Bearer ' + state.token);
+    var body = options.body;
+    if (options.json !== undefined) {
+      headers.set('Content-Type', 'application/json');
+      body = JSON.stringify(options.json);
+    }
+    var res = await fetch(API + path, {
+      method: options.method || 'GET',
+      headers: headers,
+      body: body,
+      credentials: 'same-origin',
+      cache: 'no-store'
+    });
+    if (res.status === 401 && !options.skipAuth && state.token && state.shellBuilt) {
+      clearSession();
+      toast('Session expired — please sign in again', 'error');
+      renderLogin();
+    }
+    if (!res.ok) {
+      var msg = res.statusText || ('HTTP ' + res.status);
+      try {
+        var data = await res.json();
+        msg = data.message || data.error || msg;
+      } catch (e) { /* not JSON */ }
+      throw new ApiError(msg, res.status);
+    }
+    if (res.status === 204) return null;
+    var type = res.headers.get('content-type') || '';
+    if (type.indexOf('application/json') !== -1) return res.json();
+    return res.text();
+  }
+
+  function normalizeUser(raw) {
+    var u = raw && (raw.user || raw);
+    if (!u) return null;
+    return {
+      id: u.id || u.userId || '',
+      email: u.email || u.userEmail || '',
+      name: u.name || u.email || u.userEmail || 'User',
+      isAdmin: !!u.isAdmin,
+      storageLabel: u.storageLabel || '',
+      profileImagePath: u.profileImagePath || ''
+    };
+  }
+
+  function saveSession(token) {
+    state.token = token;
+    try { localStorage.setItem(TOKEN_KEY, token); } catch (e) { /* private mode */ }
+    var cookie = 'immich_access_token=' + token + '; Path=/; Max-Age=2592000; SameSite=Lax';
+    if (location.protocol === 'https:') cookie += '; Secure';
+    document.cookie = cookie;
+  }
+
+  function clearSession() {
+    state.token = '';
+    state.user = null;
+    try { localStorage.removeItem(TOKEN_KEY); } catch (e) { /* ignore */ }
+    try { localStorage.removeItem(ADMIN_KEY); } catch (e) { /* ignore */ }
+    document.cookie = 'immich_access_token=; Path=/; Max-Age=0; SameSite=Lax';
+  }
+
+  function adminHint() {
+    try { return localStorage.getItem(ADMIN_KEY) === '1'; } catch (e) { return false; }
+  }
+
+  function rememberAdmin(flag) {
+    try {
+      if (flag) localStorage.setItem(ADMIN_KEY, '1');
+      else localStorage.removeItem(ADMIN_KEY);
+    } catch (e) { /* ignore */ }
+  }
+
+  function deviceId() {
+    var id = '';
+    try { id = localStorage.getItem(DEVICE_KEY) || ''; } catch (e) { /* ignore */ }
+    if (!id) {
+      id = 'piclite-web-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+      try { localStorage.setItem(DEVICE_KEY, id); } catch (e) { /* ignore */ }
+    }
+    return id;
+  }
+
+  /* ---------------- toasts + modals ---------------- */
+
+  function toast(message, kind) {
+    var root = $('#toast-root');
+    if (!root) return;
+    var node = el('div', 'toast' + (kind ? ' ' + kind : ''));
+    node.appendChild(icon(kind === 'error' ? 'close' : kind === 'success' ? 'check' : 'info'));
+    node.appendChild(el('span', '', message));
+    root.appendChild(node);
+    setTimeout(function () {
+      node.classList.add('leaving');
+      setTimeout(function () { node.remove(); }, 200);
+    }, 3600);
+  }
+
+  function openModal(title, opts) {
+    opts = opts || {};
+    var backdrop = el('div', 'modal-backdrop');
+    var modal = el('div', 'modal' + (opts.wide ? ' wide' : ''));
+    var head = el('div', 'modal-head');
+    var heading = el('div', 'modal-title', title);
+    var closeBtn = iconButton('close', 'Close', function () { close(); }, 'modal-close');
+    head.appendChild(heading);
+    head.appendChild(closeBtn);
+    var body = el('div', 'modal-body');
+    var foot = el('div', 'modal-foot');
+    modal.appendChild(head);
+    modal.appendChild(body);
+    if (opts.footer !== false) modal.appendChild(foot);
+    backdrop.appendChild(modal);
+    $('#modal-root').appendChild(backdrop);
+    updateBodyLock();
+
+    function close(result) {
+      if (!backdrop.parentNode) return;
+      backdrop.remove();
+      if (state.activeModal === close) state.activeModal = null;
+      updateBodyLock();
+      if (opts.onClose) opts.onClose(result);
+    }
+    state.activeModal = close;
+    backdrop.addEventListener('click', function (e) { if (e.target === backdrop) close(); });
+    return { root: backdrop, modal: modal, body: body, foot: foot, close: close };
+  }
+
+  function confirmDialog(title, message, confirmLabel, danger) {
+    return new Promise(function (resolve) {
+      var m = openModal(title, { onClose: function () { resolve(false); } });
+      m.body.appendChild(el('p', '', message));
+      var cancel = actionButton('Cancel', null, function () { resolve(false); m.close(); }, 'ghost');
+      var ok = actionButton(confirmLabel || 'Confirm', null, function () { resolve(true); m.close(); }, danger ? 'danger' : 'primary');
+      m.foot.appendChild(cancel);
+      m.foot.appendChild(ok);
+      setTimeout(function () { ok.focus(); }, 30);
+    });
+  }
+
+  function promptDialog(title, labelText, value, confirmLabel) {
+    return new Promise(function (resolve) {
+      var m = openModal(title, { onClose: function () { resolve(null); } });
+      var field = el('div', 'field');
+      var label = el('label', '', labelText);
+      label.htmlFor = 'prompt-input';
+      var input = el('input', 'input');
+      input.id = 'prompt-input';
+      input.value = value || '';
+      input.autocomplete = 'off';
+      field.appendChild(label);
+      field.appendChild(input);
+      m.body.appendChild(field);
+      var cancel = actionButton('Cancel', null, function () { resolve(null); m.close(); }, 'ghost');
+      var ok = actionButton(confirmLabel || 'Save', null, function () {
+        var v = input.value.trim();
+        if (!v) { input.focus(); return; }
+        resolve(v);
+        m.close();
+      }, 'primary');
+      m.foot.appendChild(cancel);
+      m.foot.appendChild(ok);
+      input.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') { e.preventDefault(); ok.click(); }
+      });
+      setTimeout(function () { input.focus(); input.select(); }, 40);
+    });
+  }
+
+  function showSecret(secret) {
+    var m = openModal('API key created', { wide: true });
+    m.body.appendChild(el('p', '', 'Copy this key now. It is shown once and cannot be recovered later.'));
+    m.body.appendChild(codeBlock(secret));
+    m.foot.appendChild(actionButton('Done', null, m.close, 'primary'));
+  }
+
+  function codeBlock(text) {
+    var box = el('div', 'code-block');
+    var code = el('code', '', text);
+    var copy = iconButton('copy', 'Copy', function () { copyText(text); }, '');
+    box.appendChild(code);
+    box.appendChild(copy);
+    return box;
+  }
+
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { toast('Copied to clipboard', 'success'); }).catch(function () { toast('Could not copy', 'error'); });
+      return;
+    }
+    var input = el('input', '');
+    input.value = text;
+    document.body.appendChild(input);
+    input.select();
+    try { document.execCommand('copy'); toast('Copied to clipboard', 'success'); } catch (e) { toast('Could not copy', 'error'); }
+    input.remove();
+  }
+
+  /* ---------------- formatting ---------------- */
+
+  function parseDate(value) {
+    if (!value) return null;
+    var d = value instanceof Date ? value : new Date(value);
+    return isNaN(d.getTime()) ? null : d;
+  }
+
+  function assetDate(asset) {
+    return parseDate(asset.fileCreatedAt) || parseDate(asset.localDateTime) ||
+      parseDate(asset.exifInfo && asset.exifInfo.dateTimeOriginal) || parseDate(asset.createdAt) ||
+      new Date(0);
+  }
+
+  function monthKey(d) {
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
+  }
+
+  function monthLabel(d) {
+    try { return MONTH_FMT.format(d); } catch (e) { return 'Unknown date'; }
+  }
+
+  function formatDateTime(value) {
+    var d = parseDate(value);
+    if (!d || d.getTime() === 0) return 'Unknown';
+    try { return DATE_FMT.format(d); } catch (e) { return 'Unknown'; }
+  }
+
+  function pad2(n) { return n < 10 ? '0' + n : String(n); }
+
+  function formatDuration(ms) {
+    var total = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+    var h = Math.floor(total / 3600);
+    var m = Math.floor((total % 3600) / 60);
+    var s = total % 60;
+    return h ? h + ':' + pad2(m) + ':' + pad2(s) : m + ':' + pad2(s);
+  }
+
+  function humanBytes(n) {
+    n = Number(n) || 0;
+    if (n < 1024) return n + ' B';
+    var units = ['KB', 'MB', 'GB', 'TB', 'PB'];
+    var i = -1;
+    do { n /= 1024; i++; } while (n >= 1024 && i < units.length - 1);
+    return (n >= 10 ? n.toFixed(0) : n.toFixed(1)) + ' ' + units[i];
+  }
+
+  function assetRatio(asset) {
+    var w = Number(asset.width || (asset.exifInfo && asset.exifInfo.exifImageWidth) || 0);
+    var h = Number(asset.height || (asset.exifInfo && asset.exifInfo.exifImageHeight) || 0);
+    if (w > 0 && h > 0) return Math.min(2.6, Math.max(0.45, w / h));
+    return 1;
+  }
+
+  function filenameOf(asset) {
+    return asset.originalFileName || (asset.type === 'VIDEO' ? 'Video' : 'Photo');
+  }
+
+  function hashHue(text) {
+    var h = 0;
+    for (var i = 0; i < text.length; i++) h = ((h * 31) + text.charCodeAt(i)) | 0;
+    return Math.abs(h) % 360;
+  }
+
+  /* ---------------- thumbnails ---------------- */
+
+  function assetURL(id, kind, size, key) {
+    var url = '/api/assets/' + encodeURIComponent(id) + '/' + kind;
+    var query = [];
+    if (size) query.push('size=' + encodeURIComponent(size));
+    if (key) query.push('key=' + encodeURIComponent(key));
+    return query.length ? url + '?' + query.join('&') : url;
+  }
+
+  function shareHidesMetadata() {
+    var link = state.sharedLink;
+    return !!(state.sharedKey && link && (link.showMetadata === false || link.showExif === false));
+  }
+
+  function placeholderURL(asset) {
+    var hash = asset.thumbhash;
+    if (!hash || !window.ThumbHash) return '';
+    if (thumbhashCache.has(hash)) return thumbhashCache.get(hash);
+    try {
+      var url = window.ThumbHash.thumbHashToDataURL(window.ThumbHash.base64ToBytes(hash));
+      thumbhashCache.set(hash, url);
+      if (thumbhashCache.size > 400) {
+        var first = thumbhashCache.keys().next();
+        if (!first.done) thumbhashCache.delete(first.value);
+      }
+      return url;
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function setupLazyLoader() {
+    if (lazyObserver || !('IntersectionObserver' in window)) return;
+    lazyObserver = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        if (!entry.isIntersecting) return;
+        var img = entry.target;
+        lazyObserver.unobserve(img);
+        if (img.dataset.src) {
+          img.src = img.dataset.src;
+          delete img.dataset.src;
+        }
+      });
+    }, { rootMargin: '700px 0px' });
+  }
+
+  function lazyLoad(img) {
+    if (!lazyObserver) {
+      if (img.dataset.src) { img.src = img.dataset.src; delete img.dataset.src; }
+      return;
+    }
+    lazyObserver.observe(img);
+  }
+
+  /* ---------------- tiles + feed ---------------- */
+
+  function buildTile(asset) {
+    var tile = el('div', 'tile');
+    tile.dataset.id = asset.id;
+    tile.tabIndex = 0;
+    tile.setAttribute('role', 'button');
+    tile.setAttribute('aria-label', filenameOf(asset) + ', ' + formatDateTime(assetDate(asset)));
+    tile.style.setProperty('--h', String(hashHue(asset.id || filenameOf(asset))));
+
+    var thumb = el('div', 'tile-thumb');
+    thumb.style.aspectRatio = String(assetRatio(asset));
+
+    var phURL = placeholderURL(asset);
+    if (phURL) {
+      var ph = el('img', 'tile-ph');
+      ph.alt = '';
+      ph.decoding = 'async';
+      ph.src = phURL;
+      thumb.appendChild(ph);
+    } else {
+      var fallback = el('div', 'tile-fallback');
+      fallback.appendChild(icon(asset.type === 'VIDEO' ? 'video' : 'image'));
+      thumb.appendChild(fallback);
+    }
+
+    var img = el('img', 'tile-img');
+    img.alt = filenameOf(asset);
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.dataset.src = assetURL(asset.id, 'thumbnail', 'thumbnail', state.sharedKey);
+    img.addEventListener('load', function () {
+      img.classList.add('loaded');
+      thumb.classList.add('loaded');
+    });
+    img.addEventListener('error', function () {
+      img.remove();
+      if (!phURL) {
+        var fb = el('div', 'tile-fallback');
+        fb.appendChild(icon('image'));
+        thumb.appendChild(fb);
+      }
+    });
+    thumb.appendChild(img);
+    lazyLoad(img);
+
+    if (asset.type === 'VIDEO') {
+      var videoBadge = el('span', 'badge badge-video');
+      videoBadge.appendChild(icon('play'));
+      videoBadge.appendChild(el('span', '', formatDuration(asset.duration)));
+      thumb.appendChild(videoBadge);
+    }
+    if (asset.isFavorite) {
+      var favBadge = el('span', 'badge badge-fav');
+      favBadge.appendChild(icon('heart'));
+      thumb.appendChild(favBadge);
+    }
+
+    if (state.feedMode === 'trash') {
+      var restoreBtn = el('button', 'tile-action restore');
+      restoreBtn.type = 'button';
+      restoreBtn.title = 'Restore';
+      restoreBtn.setAttribute('aria-label', 'Restore photo');
+      restoreBtn.appendChild(icon('restore'));
+      restoreBtn.addEventListener('click', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        restoreAsset(asset);
+      });
+      thumb.appendChild(restoreBtn);
+    } else if (state.albumContext) {
+      var removeBtn = el('button', 'tile-action');
+      removeBtn.type = 'button';
+      removeBtn.title = 'Remove from album';
+      removeBtn.setAttribute('aria-label', 'Remove from album');
+      removeBtn.appendChild(icon('close'));
+      removeBtn.addEventListener('click', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        removeAssetFromAlbum(asset, removeBtn);
+      });
+      thumb.appendChild(removeBtn);
+    }
+
+    tile.appendChild(thumb);
+
+    function open() { openLightbox(asset.id); }
+    tile.addEventListener('click', open);
+    tile.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); }
+    });
+    return tile;
+  }
+
+  function appendAssetGroups(container, items) {
+    if (!items || !items.length) return;
+    var section = container.lastElementChild;
+    while (section && !section.classList.contains('month')) section = section.previousElementSibling;
+    var grid = section ? section.querySelector('.grid') : null;
+    var key = section ? section.dataset.month : '';
+
+    items.forEach(function (asset) {
+      var d = assetDate(asset);
+      var k = monthKey(d);
+      if (!section || k !== key) {
+        section = el('section', 'month');
+        section.dataset.month = k;
+        section.appendChild(el('h2', 'month-title', monthLabel(d)));
+        grid = el('div', 'grid');
+        section.appendChild(grid);
+        container.appendChild(section);
+        key = k;
+      }
+      grid.appendChild(buildTile(asset));
+    });
+  }
+
+  function startFeed(feedEl, params) {
+    state.feed = [];
+    state.feedParams = params || {};
+    state.feedPage = 0;
+    state.feedNextPage = 1;
+    state.feedLoading = false;
+    state.feedDone = false;
+    state.feedTotal = 0;
+    state.feedSeq++;
+    feedEl.replaceChildren();
+    updateFeedEmpty();
+  }
+
+  function updateFeedEmpty() {
+    if (!state.emptyEl) return;
+    state.emptyEl.hidden = !(state.feedDone && state.feed.length === 0 && !state.feedLoading);
+    if (state.feedSentinel) state.feedSentinel.hidden = state.feedDone;
+  }
+
+  async function loadFeedPage() {
+    if (state.feedLoading || state.feedDone || !state.feedEl) return;
+    var seq = state.feedSeq;
+    var feedEl = state.feedEl;
+    state.feedLoading = true;
+    if (state.feedSentinel) state.feedSentinel.hidden = false;
+    updateFeedEmpty();
+
+    var page = state.feedNextPage || (state.feedPage + 1);
+    var body = Object.assign({ page: page, size: PAGE_SIZE, order: 'desc', withExif: true }, state.feedParams);
+
+    try {
+      var res = await api('/search/metadata', { method: 'POST', json: body });
+      if (seq !== state.feedSeq) return;
+      var items = [];
+      var meta = res;
+      if (Array.isArray(res)) {
+        items = res;
+      } else if (res && res.assets) {
+        meta = res.assets;
+        items = res.assets.items || [];
+      } else if (res) {
+        items = res.items || [];
+      }
+      state.feedPage = page;
+      state.feed = state.feed.concat(items);
+      state.feedTotal = Number(meta && meta.total) || state.feed.length;
+      var next = meta && meta.nextPage;
+      if (next !== undefined && next !== null && next !== '') {
+        state.feedNextPage = Number(next);
+      } else if (items.length >= PAGE_SIZE) {
+        state.feedNextPage = page + 1;
+      } else {
+        state.feedNextPage = null;
+      }
+      if (!state.feedNextPage || !items.length) state.feedDone = true;
+      appendAssetGroups(feedEl, items);
+    } catch (err) {
+      if (seq !== state.feedSeq) return;
+      state.feedDone = true;
+      toast(err.message || 'Could not load photos', 'error');
+    } finally {
+      if (seq === state.feedSeq) {
+        state.feedLoading = false;
+        updateFeedEmpty();
+      }
+    }
+  }
+
+  function feedObserverStart() {
+    if (state.feedObserver) state.feedObserver.disconnect();
+    if (!state.feedSentinel || !('IntersectionObserver' in window)) return;
+    state.feedObserver = new IntersectionObserver(function (entries) {
+      if (entries.some(function (e) { return e.isIntersecting; })) loadFeedPage();
+    }, { rootMargin: '1000px 0px' });
+    state.feedObserver.observe(state.feedSentinel);
+  }
+
+  function renderFeedView(opts) {
+    setActiveNav(opts.nav);
+    setHeader(opts.title, opts.subtitle, opts.actions);
+    var view = $('#view');
+    view.replaceChildren();
+
+    var page = el('div', 'feed-page');
+    var feed = el('div', 'feed');
+    var sentinel = el('div', 'feed-sentinel');
+    sentinel.appendChild(el('span', 'spinner'));
+    var empty = el('div', 'empty');
+    empty.hidden = true;
+    empty.appendChild(icon(opts.emptyIcon || 'photos'));
+    empty.appendChild(el('h3', '', opts.emptyTitle || 'No photos yet'));
+    empty.appendChild(el('p', '', opts.emptyText || 'Upload your first photo or video to get started.'));
+    if (opts.emptyAction) empty.appendChild(opts.emptyAction);
+    page.appendChild(feed);
+    page.appendChild(sentinel);
+    page.appendChild(empty);
+    view.appendChild(page);
+
+    state.emptyEl = empty;
+    state.feedSentinel = sentinel;
+    state.feedEl = feed;
+    state.feedMode = opts.mode || '';
+    startFeed(feed, opts.params || {});
+    feedObserverStart();
+    loadFeedPage();
+  }
+
+  /* ---------------- feed views ---------------- */
+
+  function viewPhotos() {
+    renderFeedView({
+      nav: 'photos',
+      title: 'Photos',
+      subtitle: 'Your library, newest first',
+      mode: 'timeline',
+      params: {},
+      emptyTitle: 'Your library is empty',
+      emptyText: 'Upload photos or videos, or point PicLite at your WebDAV libraries from the Admin page.',
+      emptyAction: actionButton('Upload photos', 'upload', function () { navigate('/upload'); }, 'primary')
+    });
+  }
+
+  function viewFavorites() {
+    renderFeedView({
+      nav: 'favorites',
+      title: 'Favorites',
+      subtitle: 'The moments you love',
+      mode: 'favorites',
+      params: { isFavorite: true },
+      emptyIcon: 'heart',
+      emptyTitle: 'No favorites yet',
+      emptyText: 'Tap the heart in the full-screen viewer to keep a photo close.'
+    });
+  }
+
+  function viewTrash() {
+    renderFeedView({
+      nav: 'trash',
+      title: 'Trash',
+      subtitle: 'Deleted items stay here until you empty the trash',
+      mode: 'trash',
+      params: { isTrashed: true },
+      actions: [actionButton('Empty trash', 'trash', emptyTrash, 'danger')],
+      emptyIcon: 'trash',
+      emptyTitle: 'Trash is empty',
+      emptyText: 'Photos you delete from the timeline will appear here.'
+    });
+  }
+
+  async function emptyTrash() {
+    var ok = await confirmDialog('Empty trash?', 'Every photo and video in the trash will be permanently deleted. This cannot be undone.', 'Empty trash', true);
+    if (!ok) return;
+    try {
+      await api('/trash/empty', { method: 'POST' });
+      toast('Trash emptied', 'success');
+      viewTrash();
+    } catch (err) { toast(err.message, 'error'); }
+  }
+
+  async function restoreAsset(asset) {
+    try {
+      await api('/trash/restore/assets', { method: 'POST', json: { ids: [asset.id] } });
+      removeAssetFromFeed(asset.id);
+      toast('Restored to the timeline', 'success');
+    } catch (err) { toast(err.message, 'error'); }
+  }
+
+  function removeAssetFromFeed(id) {
+    state.feed = state.feed.filter(function (a) { return a.id !== id; });
+    var tile = document.querySelector('.tile[data-id="' + id + '"]');
+    if (tile) {
+      var month = tile.closest('.month');
+      tile.remove();
+      if (month && !month.querySelector('.tile')) month.remove();
+    }
+    updateFeedEmpty();
+  }
+
+  async function removeAssetFromAlbum(asset, btn) {
+    if (!state.albumContext) return;
+    if (btn) btn.disabled = true;
+    try {
+      await api('/albums/' + encodeURIComponent(state.albumContext.id) + '/assets', { method: 'DELETE', json: { ids: [asset.id] } });
+      removeAssetFromFeed(asset.id);
+      toast('Removed from album', 'success');
+    } catch (err) {
+      if (btn) btn.disabled = false;
+      toast(err.message, 'error');
+    }
+  }
+
+  /* ---------------- lightbox ---------------- */
+
+  function ensureLightbox() {
+    if (state.lb) return state.lb;
+
+    var root = el('div', 'lightbox');
+    root.hidden = true;
+    root.id = 'lightbox';
+    root.setAttribute('role', 'dialog');
+    root.setAttribute('aria-modal', 'true');
+    root.setAttribute('aria-label', 'Photo viewer');
+
+    var bar = el('div', 'lb-bar');
+    var close = iconButton('close', 'Close viewer', function () { closeLightbox(); });
+    var titleWrap = el('div', 'lb-title');
+    var title = el('strong', '', '');
+    var subtitle = el('span', '', '');
+    titleWrap.appendChild(title);
+    titleWrap.appendChild(subtitle);
+
+    var tools = el('div', 'lb-tools');
+    var fav = iconButton('heart', 'Toggle favorite', toggleFavorite);
+    var zoom = iconButton('zoom', 'Zoom', toggleZoom);
+    var albumBtn = iconButton('albums', 'Add to album', openAddToAlbum);
+    var shareBtn = iconButton('share', 'Create share link', openShareLink);
+    var removeBtn = iconButton('minus', 'Remove from album', removeCurrentFromAlbum);
+    var restoreBtn = iconButton('restore', 'Restore', restoreCurrent);
+    var trashBtn = iconButton('trash', 'Move to trash', trashCurrent);
+    var download = el('a', 'icon-btn');
+    download.title = 'Download original';
+    download.setAttribute('aria-label', 'Download original');
+    download.appendChild(icon('download'));
+    var infoBtn = iconButton('info', 'Info', toggleInfo);
+    tools.appendChild(fav);
+    tools.appendChild(zoom);
+    tools.appendChild(albumBtn);
+    tools.appendChild(shareBtn);
+    tools.appendChild(removeBtn);
+    tools.appendChild(restoreBtn);
+    tools.appendChild(trashBtn);
+    tools.appendChild(download);
+    tools.appendChild(infoBtn);
+
+    bar.appendChild(close);
+    bar.appendChild(titleWrap);
+    bar.appendChild(tools);
+
+    var body = el('div', 'lb-body');
+    var stage = el('div', 'lb-stage');
+    var prev = el('button', 'lb-nav lb-prev');
+    prev.type = 'button';
+    prev.title = 'Previous';
+    prev.setAttribute('aria-label', 'Previous photo');
+    prev.appendChild(icon('chevron-left'));
+    var next = el('button', 'lb-nav lb-next');
+    next.type = 'button';
+    next.title = 'Next';
+    next.setAttribute('aria-label', 'Next photo');
+    next.appendChild(icon('chevron-right'));
+    var media = el('div', 'lb-media');
+    stage.appendChild(prev);
+    stage.appendChild(media);
+    stage.appendChild(next);
+
+    var infoPanel = el('aside', 'lb-info');
+    var handle = el('div', 'lb-sheet-handle');
+    var infoHead = el('div', 'lb-info-head');
+    infoHead.appendChild(el('div', 'lb-info-title', 'Details'));
+    var infoClose = iconButton('close', 'Close details', toggleInfo);
+    infoHead.appendChild(infoClose);
+    var infoBody = el('div', 'lb-info-body');
+    infoPanel.appendChild(handle);
+    infoPanel.appendChild(infoHead);
+    infoPanel.appendChild(infoBody);
+
+    body.appendChild(stage);
+    body.appendChild(infoPanel);
+    root.appendChild(bar);
+    root.appendChild(body);
+    document.body.appendChild(root);
+
+    prev.addEventListener('click', function () { lightboxStep(-1); });
+    next.addEventListener('click', function () { lightboxStep(1); });
+
+    var touchStart = null;
+    stage.addEventListener('touchstart', function (e) {
+      if (e.touches.length !== 1 || e.target.closest('video')) { touchStart = null; return; }
+      touchStart = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+    }, { passive: true });
+    stage.addEventListener('touchend', function (e) {
+      if (!touchStart) return;
+      var t = e.changedTouches[0];
+      var dx = t.clientX - touchStart.x;
+      var dy = t.clientY - touchStart.y;
+      touchStart = null;
+      if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.3) {
+        if (dx < 0) lightboxStep(1); else lightboxStep(-1);
+      }
+    }, { passive: true });
+
+    state.lb = {
+      root: root, title: title, subtitle: subtitle, fav: fav, zoom: zoom,
+      albumBtn: albumBtn, shareBtn: shareBtn, removeBtn: removeBtn,
+      restoreBtn: restoreBtn, trashBtn: trashBtn, download: download,
+      infoBtn: infoBtn, infoPanel: infoPanel, infoBody: infoBody,
+      media: media, stage: stage, prev: prev, next: next
+    };
+    return state.lb;
+  }
+
+  function currentLightboxAsset() {
+    if (!state.lightbox.open) return null;
+    return state.lightbox.items[state.lightbox.index] || null;
+  }
+
+  function openLightbox(id) {
+    var index = state.feed.findIndex(function (a) { return a.id === id; });
+    if (index < 0) return;
+    state.lightbox.items = state.feed;
+    state.lightbox.index = index;
+    state.lightbox.open = true;
+    var lb = ensureLightbox();
+    lb.root.hidden = false;
+    lb.infoPanel.hidden = false;
+    lb.infoPanel.classList.remove('open');
+    lb.infoBtn.classList.remove('active');
+    if (shareHidesMetadata()) lb.infoPanel.hidden = true;
+    updateBodyLock();
+    showLightboxAsset();
+  }
+
+  function closeLightbox() {
+    if (!state.lb) { state.lightbox.open = false; return; }
+    state.lb.media.replaceChildren();
+    state.lb.root.hidden = true;
+    state.lb.infoPanel.classList.remove('open');
+    state.lightbox.open = false;
+    state.lightbox.items = [];
+    updateBodyLock();
+  }
+
+  function lightboxStep(delta) {
+    if (!state.lightbox.open) return;
+    var i = state.lightbox.index + delta;
+    if (i < 0 || i >= state.lightbox.items.length) return;
+    var lb = state.lb;
+    var video = lb.media.querySelector('video');
+    if (video) video.pause();
+    state.lightbox.index = i;
+    showLightboxAsset();
+  }
+
+  function showLightboxAsset() {
+    var asset = currentLightboxAsset();
+    if (!asset) { closeLightbox(); return; }
+    var lb = state.lb;
+    var shareKey = state.sharedKey || '';
+    var canManage = !shareKey;
+
+    lb.title.textContent = filenameOf(asset);
+    lb.subtitle.textContent = formatDateTime(assetDate(asset)) + ' · ' + (state.lightbox.index + 1) + ' / ' + state.lightbox.items.length;
+    lb.media.replaceChildren();
+    lb.zoom.classList.remove('active');
+
+    if (asset.type === 'VIDEO') {
+      var video = el('video', 'lb-video');
+      video.controls = true;
+      video.autoplay = true;
+      video.playsInline = true;
+      video.preload = 'metadata';
+      video.src = assetURL(asset.id, 'video/playback', '', shareKey);
+      var poster = placeholderURL(asset);
+      if (poster) video.poster = poster;
+      lb.media.appendChild(video);
+      lb.zoom.hidden = true;
+    } else {
+      var img = el('img', 'lb-img');
+      img.alt = filenameOf(asset);
+      img.src = assetURL(asset.id, 'thumbnail', 'preview', shareKey);
+      img.addEventListener('error', function () {
+        if (img.dataset.fallback) return;
+        img.dataset.fallback = '1';
+        img.src = assetURL(asset.id, 'thumbnail', 'thumbnail', shareKey);
+      });
+      img.addEventListener('click', toggleZoom);
+      lb.media.appendChild(img);
+      lb.zoom.hidden = false;
+    }
+
+    lb.fav.hidden = !canManage;
+    lb.albumBtn.hidden = !canManage;
+    lb.shareBtn.hidden = !canManage;
+    lb.trashBtn.hidden = !canManage || state.feedMode === 'trash';
+    lb.removeBtn.hidden = !canManage || !state.albumContext;
+    lb.restoreBtn.hidden = !canManage || state.feedMode !== 'trash';
+    lb.infoBtn.hidden = shareHidesMetadata();
+    lb.download.hidden = !!shareKey && state.sharedLink && state.sharedLink.allowDownload === false;
+    lb.fav.classList.toggle('active', !!asset.isFavorite);
+
+    lb.download.href = assetURL(asset.id, 'original', '', shareKey);
+    lb.download.setAttribute('download', filenameOf(asset));
+    lb.prev.disabled = state.lightbox.index <= 0;
+    lb.next.disabled = state.lightbox.index >= state.lightbox.items.length - 1;
+
+    renderLightboxInfo(asset);
+
+    for (var step = -1; step <= 1; step += 2) {
+      var neighbour = state.lightbox.items[state.lightbox.index + step];
+      if (neighbour && neighbour.type !== 'VIDEO') {
+        var preload = new Image();
+        preload.src = assetURL(neighbour.id, 'thumbnail', 'preview', shareKey);
+      }
+    }
+  }
+
+  function toggleZoom() {
+    var img = state.lb && state.lb.media.querySelector('.lb-img');
+    if (!img) return;
+    img.classList.toggle('zoomed');
+    if (state.lb) state.lb.zoom.classList.toggle('active', img.classList.contains('zoomed'));
+  }
+
+  function toggleInfo() {
+    var lb = state.lb;
+    if (!lb) return;
+    if (IS_MOBILE()) {
+      lb.infoPanel.classList.toggle('open');
+      lb.infoBtn.classList.toggle('active', lb.infoPanel.classList.contains('open'));
+    } else {
+      lb.infoPanel.hidden = !lb.infoPanel.hidden;
+      lb.infoBtn.classList.toggle('active', !lb.infoPanel.hidden);
+    }
+  }
+
+  async function toggleFavorite() {
+    var asset = currentLightboxAsset();
+    if (!asset) return;
+    var target = !asset.isFavorite;
+    try {
+      var updated = await api('/assets/' + encodeURIComponent(asset.id), { method: 'PUT', json: { isFavorite: target } });
+      asset.isFavorite = updated && typeof updated.isFavorite === 'boolean' ? updated.isFavorite : target;
+      state.lb.fav.classList.toggle('active', asset.isFavorite);
+      syncTileFavorite(asset);
+      toast(asset.isFavorite ? 'Added to favorites' : 'Removed from favorites', 'success');
+    } catch (err) { toast(err.message, 'error'); }
+  }
+
+  function syncTileFavorite(asset) {
+    var tile = document.querySelector('.tile[data-id="' + asset.id + '"]');
+    if (!tile) return;
+    var thumb = tile.querySelector('.tile-thumb');
+    if (!thumb) return;
+    var badge = thumb.querySelector('.badge-fav');
+    if (asset.isFavorite && !badge) {
+      badge = el('span', 'badge badge-fav');
+      badge.appendChild(icon('heart'));
+      thumb.appendChild(badge);
+    } else if (!asset.isFavorite && badge) {
+      badge.remove();
+    }
+  }
+
+  async function trashCurrent() {
+    var asset = currentLightboxAsset();
+    if (!asset) return;
+    var ok = await confirmDialog('Move to trash?', 'You can restore this item from the trash for a while.', 'Move to trash', true);
+    if (!ok) return;
+    try {
+      await api('/assets', { method: 'DELETE', json: { ids: [asset.id] } });
+      removeAssetFromFeed(asset.id);
+      closeLightbox();
+      toast('Moved to trash', 'success');
+    } catch (err) { toast(err.message, 'error'); }
+  }
+
+  async function restoreCurrent() {
+    var asset = currentLightboxAsset();
+    if (!asset) return;
+    try {
+      await api('/trash/restore/assets', { method: 'POST', json: { ids: [asset.id] } });
+      removeAssetFromFeed(asset.id);
+      closeLightbox();
+      toast('Restored to the timeline', 'success');
+    } catch (err) { toast(err.message, 'error'); }
+  }
+
+  async function removeCurrentFromAlbum() {
+    var asset = currentLightboxAsset();
+    if (!asset || !state.albumContext) return;
+    try {
+      await api('/albums/' + encodeURIComponent(state.albumContext.id) + '/assets', { method: 'DELETE', json: { ids: [asset.id] } });
+      removeAssetFromFeed(asset.id);
+      closeLightbox();
+      toast('Removed from album', 'success');
+    } catch (err) { toast(err.message, 'error'); }
+  }
+
+  async function openAddToAlbum() {
+    var asset = currentLightboxAsset();
+    if (!asset) return;
+    var m = openModal('Add to album');
+    m.body.appendChild(el('p', '', 'Choose an album for “' + filenameOf(asset) + '”.'));
+    var listWrap = el('div', 'modal-list');
+    listWrap.appendChild(loadingBlock());
+    m.body.appendChild(listWrap);
+    m.foot.appendChild(actionButton('New album', 'plus', async function () {
+      var name = await promptDialog('New album', 'Album name', '', 'Create');
+      if (!name) return;
+      try {
+        await api('/albums', { method: 'POST', json: { albumName: name, assetIds: [asset.id] } });
+        m.close();
+        toast('Added to ' + name, 'success');
+      } catch (err) { toast(err.message, 'error'); }
+    }, 'primary'));
+
+    try {
+      var res = await api('/albums');
+      var albums = Array.isArray(res) ? res : (res.albums || res.items || []);
+      listWrap.replaceChildren();
+      if (!albums.length) {
+        listWrap.appendChild(el('p', 'faint', 'No albums yet — create one below.'));
+        return;
+      }
+      albums.forEach(function (album) {
+        var item = el('button', 'modal-list-item');
+        item.type = 'button';
+        var cover = el('div', 'album-cover');
+        if (album.albumThumbnailAssetId) {
+          var img = el('img', '');
+          img.alt = '';
+          img.src = assetURL(album.albumThumbnailAssetId, 'thumbnail', 'thumbnail');
+          cover.appendChild(img);
+        } else {
+          cover.appendChild(icon('albums'));
+        }
+        item.appendChild(cover);
+        item.appendChild(el('strong', '', album.albumName || album.name || 'Untitled album'));
+        item.appendChild(el('span', '', (album.assetCount || 0) + ' items'));
+        item.addEventListener('click', async function () {
+          item.disabled = true;
+          try {
+            await api('/albums/' + encodeURIComponent(album.id) + '/assets', { method: 'PUT', json: { ids: [asset.id] } });
+            m.close();
+            toast('Added to ' + (album.albumName || album.name), 'success');
+          } catch (err) {
+            item.disabled = false;
+            toast(err.message, 'error');
+          }
+        });
+        listWrap.appendChild(item);
+      });
+    } catch (err) {
+      listWrap.replaceChildren(el('p', 'faint', err.message));
+    }
+  }
+
+  async function openShareLink() {
+    var asset = currentLightboxAsset();
+    if (!asset) return;
+    var payload = state.albumContext
+      ? { type: 'ALBUM', albumId: state.albumContext.id }
+      : { type: 'INDIVIDUAL', assetIds: [asset.id] };
+    payload.allowDownload = true;
+    payload.showExif = true;
+    try {
+      var link = await api('/shared-links', { method: 'POST', json: payload });
+      showShareLink(link);
+    } catch (err) { toast(err.message, 'error'); }
+  }
+
+  function showShareLink(link) {
+    var key = link && (link.key || link) || '';
+    var url = location.origin + '/share/' + encodeURIComponent(key);
+    var m = openModal('Share link', { wide: true });
+    m.body.appendChild(el('p', '', 'Anyone with this link can view the selection. It does not reveal your whole library.'));
+    var row = el('div', 'share-url');
+    var input = el('input', '');
+    input.readOnly = true;
+    input.value = url;
+    var copy = iconButton('copy', 'Copy link', function () { copyText(url); });
+    row.appendChild(input);
+    row.appendChild(copy);
+    m.body.appendChild(row);
+    m.foot.appendChild(actionButton('Done', null, m.close, 'primary'));
+  }
+
+  function infoSection(title) {
+    var section = el('div', 'info-section');
+    if (title) section.appendChild(el('h4', '', title));
+    return section;
+  }
+
+  function addInfoRows(section, rows) {
+    rows.forEach(function (row) {
+      if (row[1] === undefined || row[1] === null || row[1] === '' || row[1] === '—') return;
+      var line = el('div', 'info-row');
+      line.appendChild(el('span', 'info-key', row[0]));
+      var value = el('span', 'info-val', String(row[1]));
+      if (row[2]) value.classList.add('mono');
+      line.appendChild(value);
+      section.appendChild(line);
+    });
+  }
+
+  function renderLightboxInfo(asset) {
+    var lb = state.lb;
+    if (!lb) return;
+    var box = lb.infoBody;
+    box.replaceChildren();
+
+    var sharedHidden = shareHidesMetadata();
+    if (sharedHidden) {
+      box.appendChild(el('p', 'faint', 'The owner has hidden metadata for this shared link.'));
+      return;
+    }
+
+    var ex = asset.exifInfo || {};
+    var details = infoSection('Details');
+    addInfoRows(details, [
+      ['Type', asset.type === 'VIDEO' ? 'Video' : 'Photo'],
+      ['Taken', formatDateTime(assetDate(asset))],
+      ['Added', formatDateTime(asset.createdAt)],
+      ['Dimensions', (asset.width || ex.exifImageWidth) && (asset.height || ex.exifImageHeight) ? (asset.width || ex.exifImageWidth) + ' × ' + (asset.height || ex.exifImageHeight) : ''],
+      ['Size', ex.fileSizeInByte ? humanBytes(ex.fileSizeInByte) : ''],
+      ['Duration', asset.type === 'VIDEO' && asset.duration ? formatDuration(asset.duration) : '']
+    ]);
+    box.appendChild(details);
+
+    var cameraRows = [
+      ['Camera', [ex.make, ex.model].filter(Boolean).join(' ')],
+      ['Lens', ex.lensModel],
+      ['Aperture', ex.fNumber ? 'f/' + ex.fNumber : ''],
+      ['Shutter', ex.exposureTime ? ex.exposureTime + 's' : ''],
+      ['ISO', ex.iso ? 'ISO ' + ex.iso : ''],
+      ['Focal length', ex.focalLength ? ex.focalLength + ' mm' : '']
+    ];
+    if (cameraRows.some(function (r) { return r[1]; })) {
+      var camera = infoSection('Camera');
+      addInfoRows(camera, cameraRows);
+      box.appendChild(camera);
+    }
+
+    var place = [ex.city, ex.state, ex.country].filter(Boolean).join(', ');
+    var lat = Number(ex.latitude);
+    var lon = Number(ex.longitude);
+    var hasGPS = isFinite(lat) && isFinite(lon) && (lat !== 0 || lon !== 0);
+    if (place || hasGPS) {
+      var location = infoSection('Location');
+      addInfoRows(location, [['Place', place], ['Coordinates', hasGPS ? lat.toFixed(5) + ', ' + lon.toFixed(5) : '']]);
+      if (hasGPS) {
+        var map = el('a', 'info-link');
+        map.href = 'https://www.openstreetmap.org/?mlat=' + lat + '&mlon=' + lon + '#map=15/' + lat + '/' + lon;
+        map.target = '_blank';
+        map.rel = 'noopener noreferrer';
+        map.appendChild(icon('link', 'icon-sm'));
+        map.appendChild(el('span', '', 'Open in OpenStreetMap'));
+        location.appendChild(map);
+      }
+      box.appendChild(location);
+    }
+
+    if (ex.description) {
+      var description = infoSection('Description');
+      description.appendChild(el('p', '', ex.description));
+      box.appendChild(description);
+    }
+
+    var technical = infoSection('File');
+    addInfoRows(technical, [
+      ['Name', filenameOf(asset)],
+      ['Checksum', asset.checksum || '', true],
+      ['Asset ID', asset.id || '', true]
+    ]);
+    box.appendChild(technical);
+  }
+
+  /* ---------------- albums ---------------- */
+
+  function albumsFrom(res) {
+    if (Array.isArray(res)) return res;
+    if (!res) return [];
+    return res.albums || res.items || [];
+  }
+
+  async function viewAlbums() {
+    setActiveNav('albums');
+    setHeader('Albums', 'Collections of photos and videos', [
+      actionButton('New album', 'plus', function () { createAlbum(); }, 'primary')
+    ]);
+    var view = $('#view');
+    view.replaceChildren(loadingBlock());
+    try {
+      var albums = albumsFrom(await api('/albums'));
+      renderAlbumGrid(view, albums);
+    } catch (err) {
+      renderErrorState(view, err.message, 'Could not load albums');
+    }
+  }
+
+  function renderAlbumGrid(view, albums) {
+    view.replaceChildren();
+    if (!albums.length) {
+      var empty = el('div', 'empty');
+      empty.appendChild(icon('albums'));
+      empty.appendChild(el('h3', '', 'No albums yet'));
+      empty.appendChild(el('p', '', 'Group trips, people and moments into albums you can share.'));
+      empty.appendChild(actionButton('Create your first album', 'plus', function () { createAlbum(); }, 'primary'));
+      view.appendChild(empty);
+      return;
+    }
+    var grid = el('div', 'album-grid');
+    albums.forEach(function (album) {
+      var card = el('a', 'album-card');
+      card.href = '/albums/' + encodeURIComponent(album.id);
+      card.addEventListener('click', function (e) {
+        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+        e.preventDefault();
+        navigate('/albums/' + encodeURIComponent(album.id));
+      });
+      var cover = el('div', 'album-cover');
+      if (album.albumThumbnailAssetId) {
+        var img = el('img', '');
+        img.alt = '';
+        img.loading = 'lazy';
+        img.src = assetURL(album.albumThumbnailAssetId, 'thumbnail', 'thumbnail');
+        img.addEventListener('error', function () {
+          img.remove();
+          cover.appendChild(icon('albums'));
+        });
+        cover.appendChild(img);
+      } else {
+        cover.appendChild(icon('albums'));
+      }
+      var info = el('div', 'album-info');
+      info.appendChild(el('div', 'album-name', album.albumName || album.name || 'Untitled album'));
+      info.appendChild(el('div', 'album-count', (album.assetCount || 0) + ' items'));
+      card.appendChild(cover);
+      card.appendChild(info);
+      grid.appendChild(card);
+    });
+    view.appendChild(grid);
+  }
+
+  async function createAlbum() {
+    var name = await promptDialog('New album', 'Album name', '', 'Create');
+    if (!name) return;
+    try {
+      var album = await api('/albums', { method: 'POST', json: { albumName: name, assetIds: [] } });
+      toast('Album created', 'success');
+      if (album && album.id) navigate('/albums/' + encodeURIComponent(album.id));
+      else viewAlbums();
+    } catch (err) { toast(err.message, 'error'); }
+  }
+
+  async function viewAlbum(id) {
+    setActiveNav('albums');
+    setHeader('Album', 'Loading…');
+    var view = $('#view');
+    view.replaceChildren(loadingBlock());
+    try {
+      var album = await api('/albums/' + encodeURIComponent(id));
+      var assets = album.assets || [];
+      state.albumContext = { id: album.id || id, name: album.albumName || 'Album' };
+      setHeader(album.albumName || 'Album', assets.length + ' item' + (assets.length === 1 ? '' : 's'), [
+        actionButton('All albums', 'arrow-left', function () { navigate('/albums'); }, 'ghost')
+      ]);
+      renderAssetCollection(view, assets, {
+        emptyIcon: 'albums',
+        emptyTitle: 'This album is empty',
+        emptyText: 'Open any photo and use “Add to album” to fill it.'
+      });
+    } catch (err) {
+      renderErrorState(view, err.message, 'Could not open album');
+    }
+  }
+
+  function renderAssetCollection(view, assets, opts) {
+    opts = opts || {};
+    view.replaceChildren();
+    var page = el('div', 'feed-page');
+    var feed = el('div', 'feed');
+    var empty = el('div', 'empty');
+    empty.hidden = assets.length > 0;
+    empty.appendChild(icon(opts.emptyIcon || 'photos'));
+    empty.appendChild(el('h3', '', opts.emptyTitle || 'Nothing here'));
+    empty.appendChild(el('p', '', opts.emptyText || ''));
+    if (opts.emptyAction) empty.appendChild(opts.emptyAction);
+    page.appendChild(feed);
+    page.appendChild(empty);
+    view.appendChild(page);
+
+    state.feed = assets.slice();
+    state.feedSeq++;
+    state.feedEl = feed;
+    state.feedSentinel = null;
+    state.feedLoading = false;
+    state.feedDone = true;
+    state.emptyEl = empty;
+    state.feedMode = opts.mode || 'album';
+    appendAssetGroups(feed, state.feed);
+    updateFeedEmpty();
+  }
+
+  /* ---------------- people ---------------- */
+
+  function peopleFrom(res) {
+    if (Array.isArray(res)) return res;
+    if (!res) return [];
+    return res.people || res.items || [];
+  }
+
+  function personThumbURL(person) {
+    var raw = person.thumbnailPath || person.faceAssetId || '';
+    if (!raw) return '';
+    var m = String(raw).match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+    var id = m ? m[0] : String(raw);
+    return assetURL(id, 'thumbnail', 'thumbnail');
+  }
+
+  async function viewPeople() {
+    setActiveNav('people');
+    setHeader('People', 'Named faces imported from your library');
+    var view = $('#view');
+    view.replaceChildren(loadingBlock());
+    try {
+      var people = peopleFrom(await api('/people'));
+      state.people = people;
+      renderPeopleGrid(view, people);
+    } catch (err) {
+      renderErrorState(view, err.message, 'Could not load people');
+    }
+  }
+
+  function renderPeopleGrid(view, people) {
+    view.replaceChildren();
+    if (!people.length) {
+      var empty = el('div', 'empty');
+      empty.appendChild(icon('people'));
+      empty.appendChild(el('h3', '', 'No people yet'));
+      empty.appendChild(el('p', '', 'Named faces from your Immich backup will appear here. PicLite does not run any ML models.'));
+      view.appendChild(empty);
+      return;
+    }
+    var grid = el('div', 'people-grid');
+    people.forEach(function (person) {
+      var card = el('a', 'person-card');
+      card.href = '/people/' + encodeURIComponent(person.id);
+      card.addEventListener('click', function (e) {
+        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+        e.preventDefault();
+        navigate('/people/' + encodeURIComponent(person.id));
+      });
+      var face = el('div', 'person-face');
+      var thumb = personThumbURL(person);
+      if (thumb) {
+        var img = el('img', '');
+        img.alt = '';
+        img.loading = 'lazy';
+        img.src = thumb;
+        img.addEventListener('error', function () { img.remove(); face.appendChild(icon('people')); });
+        face.appendChild(img);
+      } else {
+        face.appendChild(icon('people'));
+      }
+      card.appendChild(face);
+      card.appendChild(el('div', 'person-name', person.name || 'Unnamed person'));
+      if (person.assetCount) card.appendChild(el('div', 'person-count', person.assetCount + ' photos'));
+      grid.appendChild(card);
+    });
+    view.appendChild(grid);
+  }
+
+  async function viewPerson(id) {
+    setActiveNav('people');
+    var person = state.people.find(function (p) { return p.id === id; });
+    if (!person) {
+      try {
+        var res = await api('/people/' + encodeURIComponent(id));
+        person = res && (res.person || res);
+      } catch (err) {
+        setHeader('Person', '');
+        renderErrorState($('#view'), err.message, 'Could not open person');
+        return;
+      }
+    }
+    var name = person && person.name ? person.name : 'Unnamed person';
+    renderFeedView({
+      nav: 'people',
+      title: name,
+      subtitle: 'Photos of this person',
+      mode: 'person',
+      params: { personIds: [id] },
+      actions: [actionButton('Rename', 'admin', function () { renamePerson(id, name); }, 'ghost')],
+      emptyIcon: 'people',
+      emptyTitle: 'No photos found',
+      emptyText: 'This person has no photos in the timeline yet.'
+    });
+  }
+
+  async function renamePerson(id, current) {
+    var name = await promptDialog('Rename person', 'Name', current === 'Unnamed person' ? '' : current, 'Save');
+    if (!name) return;
+    try {
+      await api('/people/' + encodeURIComponent(id), { method: 'PUT', json: { name: name } });
+      state.people = state.people.map(function (p) {
+        if (p.id !== id) return p;
+        var copy = Object.assign({}, p);
+        copy.name = name;
+        return copy;
+      });
+      if (location.pathname.indexOf('/people/') === 0) {
+        setHeader(name, 'Photos of this person', [actionButton('Rename', 'admin', function () { renamePerson(id, name); }, 'ghost')]);
+      }
+      toast('Person renamed', 'success');
+    } catch (err) { toast(err.message, 'error'); }
+  }
+
+  /* ---------------- search ---------------- */
+
+  function normalizeExplore(value) {
+    if (!value) return [];
+    if (Array.isArray(value)) {
+      return value.map(function (item) {
+        if (typeof item === 'string') return { value: item, count: 0 };
+        return { value: item.value || item.name || '', count: item.count || 0 };
+      }).filter(function (item) { return item.value; });
+    }
+    if (Array.isArray(value.items)) return normalizeExplore(value.items);
+    return [];
+  }
+
+  function viewSearch() {
+    setActiveNav('search');
+    setHeader('Places & Search', 'Search by place, camera, person or description');
+    var view = $('#view');
+    view.replaceChildren();
+
+    var panel = el('div', 'search-panel');
+    var field = el('div', 'search-field');
+    field.appendChild(icon('search'));
+    var input = el('input', 'input');
+    input.type = 'search';
+    input.placeholder = 'Try “Paris”, “beach”, “Sony”…';
+    input.autocomplete = 'off';
+    input.setAttribute('aria-label', 'Search your library');
+    field.appendChild(input);
+    panel.appendChild(field);
+    var chipGroups = el('div', 'chip-groups');
+    panel.appendChild(chipGroups);
+    view.appendChild(panel);
+
+    var page = el('div', 'feed-page');
+    var feed = el('div', 'feed');
+    var sentinel = el('div', 'feed-sentinel');
+    sentinel.hidden = true;
+    sentinel.appendChild(el('span', 'spinner'));
+    var empty = el('div', 'empty');
+    empty.hidden = true;
+    empty.appendChild(icon('search'));
+    empty.appendChild(el('h3', '', 'No matches'));
+    empty.appendChild(el('p', '', 'Try a city, country, camera model or a word from the description.'));
+    page.appendChild(feed);
+    page.appendChild(sentinel);
+    page.appendChild(empty);
+    view.appendChild(page);
+
+    state.feedEl = feed;
+    state.feedSentinel = sentinel;
+    state.emptyEl = empty;
+    state.feedMode = 'search';
+    state.feedDone = true;
+    feedObserverStart();
+
+    function runSearch(query) {
+      query = (query || '').trim();
+      if (state.searchTimer) { clearTimeout(state.searchTimer); state.searchTimer = null; }
+      if (!query) {
+        state.feedSeq++;
+        state.feed = [];
+        state.feedDone = true;
+        state.feedLoading = false;
+        feed.replaceChildren();
+        sentinel.hidden = true;
+        empty.hidden = true;
+        return;
+      }
+      state.feedEl = feed;
+      state.feedSentinel = sentinel;
+      state.emptyEl = empty;
+      startFeed(feed, { query: query });
+      sentinel.hidden = false;
+      empty.hidden = true;
+      loadFeedPage();
+    }
+
+    input.addEventListener('input', function () {
+      if (state.searchTimer) clearTimeout(state.searchTimer);
+      state.searchTimer = setTimeout(function () { runSearch(input.value); }, 280);
+    });
+    input.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (state.searchTimer) clearTimeout(state.searchTimer);
+        runSearch(input.value);
+      }
+    });
+
+    api('/search/explore').then(function (data) {
+      chipGroups.replaceChildren();
+      var groups = [
+        ['Cities', normalizeExplore(data && data.city)],
+        ['Countries', normalizeExplore(data && data.country)],
+        ['States', normalizeExplore(data && data.state)]
+      ];
+      groups.forEach(function (group) {
+        if (!group[1].length) return;
+        var wrap = el('div', 'chip-group');
+        wrap.appendChild(el('div', 'chip-label', group[0]));
+        var row = el('div', 'chip-row');
+        group[1].slice(0, 24).forEach(function (entry) {
+          var chip = el('button', 'chip');
+          chip.type = 'button';
+          chip.appendChild(document.createTextNode(entry.value));
+          if (entry.count) chip.appendChild(el('span', 'chip-count', String(entry.count)));
+          chip.addEventListener('click', function () {
+            input.value = entry.value;
+            runSearch(entry.value);
+          });
+          row.appendChild(chip);
+        });
+        wrap.appendChild(row);
+        chipGroups.appendChild(wrap);
+      });
+      if (!chipGroups.children.length) {
+        chipGroups.appendChild(el('p', 'faint', 'Places will appear here once your library has GPS or city metadata.'));
+      }
+    }).catch(function () {
+      chipGroups.replaceChildren(el('p', 'faint', 'Place suggestions are unavailable right now.'));
+    });
+
+    setTimeout(function () { input.focus(); }, 60);
+  }
+
+  /* ---------------- upload ---------------- */
+
+  function viewUpload() {
+    setActiveNav('upload');
+    setHeader('Upload', 'Send photos and videos straight to the WebDAV host');
+    var view = $('#view');
+    view.replaceChildren();
+
+    var page = el('div', 'upload-page');
+    var drop = el('div', 'dropzone');
+    drop.tabIndex = 0;
+    drop.setAttribute('role', 'button');
+    drop.setAttribute('aria-label', 'Choose photos or videos to upload');
+    drop.appendChild(icon('upload'));
+    drop.appendChild(el('h3', '', 'Drop photos & videos here'));
+    drop.appendChild(el('p', '', 'Originals stream directly to the WebDAV host. Deduplicated by SHA-1, with EXIF and ThumbHash extracted in pure Go.'));
+    var choose = actionButton('Choose files', 'image', function (e) { e.stopPropagation(); fileInput.click(); }, 'primary');
+    drop.appendChild(choose);
+    var fileInput = el('input', '');
+    fileInput.type = 'file';
+    fileInput.multiple = true;
+    fileInput.accept = 'image/*,video/*';
+    drop.appendChild(fileInput);
+    page.appendChild(drop);
+
+    var progressWrap = el('div', 'upload-progress');
+    progressWrap.hidden = true;
+    var progress = el('div', 'progress');
+    var bar = el('div', 'progress-bar');
+    progress.appendChild(bar);
+    var progressText = el('span', '', '0%');
+    progressWrap.appendChild(progress);
+    progressWrap.appendChild(progressText);
+    page.appendChild(progressWrap);
+
+    var list = el('div', 'upload-list');
+    page.appendChild(list);
+    view.appendChild(page);
+
+    drop.addEventListener('click', function () { if (!state.uploading) fileInput.click(); });
+    drop.addEventListener('keydown', function (e) {
+      if ((e.key === 'Enter' || e.key === ' ') && !state.uploading) { e.preventDefault(); fileInput.click(); }
+    });
+    ['dragenter', 'dragover'].forEach(function (name) {
+      drop.addEventListener(name, function (e) {
+        e.preventDefault();
+        if (!state.uploading) drop.classList.add('dragover');
+      });
+    });
+    ['dragleave', 'drop'].forEach(function (name) {
+      drop.addEventListener(name, function (e) {
+        e.preventDefault();
+        drop.classList.remove('dragover');
+      });
+    });
+    drop.addEventListener('drop', function (e) {
+      if (state.uploading) { toast('An upload is already in progress', 'info'); return; }
+      uploadFiles(e.dataTransfer && e.dataTransfer.files);
+    });
+    fileInput.addEventListener('change', function () {
+      uploadFiles(fileInput.files);
+      fileInput.value = '';
+    });
+
+    async function uploadFiles(fileList) {
+      if (!fileList || !fileList.length) return;
+      if (state.uploading) { toast('An upload is already in progress', 'info'); return; }
+      var files = Array.prototype.slice.call(fileList).filter(function (f) {
+        return /^image\//.test(f.type) || /^video\//.test(f.type) || /\.(jpe?g|png|gif|webp|heic|heif|avif|tiff?|bmp|mp4|mov|m4v|webm|mkv|avi|3gp)$/i.test(f.name);
+      });
+      if (!files.length) { toast('No supported photos or videos found', 'error'); return; }
+
+      state.uploading = true;
+      progressWrap.hidden = false;
+      list.replaceChildren();
+      var uploaded = 0;
+      var duplicates = 0;
+      var failed = 0;
+
+      for (var i = 0; i < files.length; i++) {
+        var file = files[i];
+        var row = el('div', 'upload-item');
+        row.appendChild(icon(/^video\//.test(file.type) ? 'video' : 'image'));
+        row.appendChild(el('span', 'name', file.name));
+        var status = el('span', 'status', 'Uploading…');
+        row.appendChild(status);
+        list.appendChild(row);
+
+        try {
+          await uploadOne(file, function (fraction) {
+            var overall = ((i + fraction) / files.length) * 100;
+            bar.style.width = overall.toFixed(1) + '%';
+            progressText.textContent = Math.round(overall) + '%';
+          });
+          uploaded++;
+          status.textContent = 'Uploaded';
+          row.classList.add('done');
+        } catch (err) {
+          if (err && err.duplicate) {
+            duplicates++;
+            status.textContent = 'Duplicate — already in library';
+            row.classList.add('dup');
+          } else {
+            failed++;
+            status.textContent = err && err.message ? err.message : 'Upload failed';
+            row.classList.add('fail');
+          }
+        }
+        var complete = ((i + 1) / files.length) * 100;
+        bar.style.width = complete.toFixed(1) + '%';
+        progressText.textContent = Math.round(complete) + '%';
+      }
+
+      state.uploading = false;
+      var summary = [];
+      if (uploaded) summary.push(uploaded + ' uploaded');
+      if (duplicates) summary.push(duplicates + ' duplicate' + (duplicates === 1 ? '' : 's'));
+      if (failed) summary.push(failed + ' failed');
+      if (!summary.length) summary.push('Nothing processed');
+      toast(summary.join(' · '), failed ? 'error' : 'success');
+      progressWrap.hidden = true;
+      bar.style.width = '0';
+      progressText.textContent = '0%';
+    }
+  }
+
+  function uploadOne(file, onProgress) {
+    return new Promise(function (resolve, reject) {
+      var xhr = new XMLHttpRequest();
+      xhr.open('POST', API + '/assets');
+      if (state.token) xhr.setRequestHeader('Authorization', 'Bearer ' + state.token);
+      xhr.upload.onprogress = function (e) {
+        if (e.lengthComputable && e.total) onProgress(e.loaded / e.total);
+      };
+      xhr.onload = function () {
+        var data = null;
+        try { data = xhr.responseText ? JSON.parse(xhr.responseText) : null; } catch (e) { data = null; }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          var item = Array.isArray(data) ? data[0] : (data && (data.status ? data : (data.results && data.results[0])));
+          var uploadStatus = item && item.status;
+          if (uploadStatus === 'duplicate') {
+            var dup = new Error('duplicate');
+            dup.duplicate = true;
+            reject(dup);
+            return;
+          }
+          resolve(item);
+          return;
+        }
+        var message = (data && (data.message || data.error)) || ('Upload failed (' + xhr.status + ')');
+        if (xhr.status === 409 && /duplicate/i.test(message)) {
+          var conflict = new Error('duplicate');
+          conflict.duplicate = true;
+          reject(conflict);
+          return;
+        }
+        reject(new ApiError(message, xhr.status));
+      };
+      xhr.onerror = function () { reject(new ApiError('Upload failed: network error', 0)); };
+      xhr.ontimeout = function () { reject(new ApiError('Upload timed out', 0)); };
+
+      var fd = new FormData();
+      fd.append('assetData', file, file.name);
+      fd.append('deviceAssetId', 'web-' + file.name + '-' + file.size + '-' + (file.lastModified || 0));
+      fd.append('deviceId', deviceId());
+      fd.append('fileCreatedAt', new Date(file.lastModified || Date.now()).toISOString());
+      fd.append('fileModifiedAt', new Date(file.lastModified || Date.now()).toISOString());
+      xhr.send(fd);
+    });
+  }
+
+  /* ---------------- admin ---------------- */
+
+  function pick(obj, keys, fallback) {
+    if (!obj) return fallback;
+    for (var i = 0; i < keys.length; i++) {
+      var v = obj[keys[i]];
+      if (v !== undefined && v !== null) return v;
+    }
+    return fallback;
+  }
+
+  function statCard(label) {
+    var card = el('div', 'stat-card');
+    var value = el('div', 'stat-value', '—');
+    var caption = el('div', 'stat-label', label);
+    card.appendChild(value);
+    card.appendChild(caption);
+    return { card: card, value: value };
+  }
+
+  async function viewAdmin() {
+    setActiveNav('admin');
+    if (!state.user || !state.user.isAdmin) {
+      setHeader('Admin', 'Administrator access required');
+      var denied = $('#view');
+      denied.replaceChildren();
+      var empty = el('div', 'empty');
+      empty.appendChild(icon('shield'));
+      empty.appendChild(el('h3', '', 'Admins only'));
+      empty.appendChild(el('p', '', 'Sign in with an administrator account to manage PicLite.'));
+      denied.appendChild(empty);
+      return;
+    }
+
+    setHeader('Admin', 'Library health, backups and the mobile app');
+    var view = $('#view');
+    view.replaceChildren();
+
+    var page = el('div', 'admin-page');
+    var statsGrid = el('div', 'stat-grid');
+    var photosCard = statCard('Photos');
+    var videosCard = statCard('Videos');
+    var storageCard = statCard('Library size');
+    var heapCard = statCard('Go heap');
+    var sysCard = statCard('Go sys');
+    var goroutinesCard = statCard('Goroutines');
+    statsGrid.appendChild(photosCard.card);
+    statsGrid.appendChild(videosCard.card);
+    statsGrid.appendChild(storageCard.card);
+    statsGrid.appendChild(heapCard.card);
+    statsGrid.appendChild(sysCard.card);
+    statsGrid.appendChild(goroutinesCard.card);
+    page.appendChild(statsGrid);
+
+    var grid = el('div', 'admin-grid');
+
+    /* scan */
+    var scanPanel = el('div', 'panel');
+    var scanHead = el('div', 'panel-head');
+    scanHead.appendChild(icon('refresh'));
+    scanHead.appendChild(el('div', 'panel-title', 'WebDAV libraries'));
+    scanPanel.appendChild(scanHead);
+    var scanLine = el('div', 'scan-line');
+    var scanDot = el('span', 'dot');
+    var scanLabel = el('span', '', 'Checking…');
+    scanLine.appendChild(scanDot);
+    scanLine.appendChild(scanLabel);
+    scanPanel.appendChild(scanLine);
+    var scanKv = el('div', '');
+    scanPanel.appendChild(scanKv);
+    var scanActions = el('div', 'admin-actions');
+    var scanBtn = actionButton('Scan WebDAV libraries', 'refresh', async function () {
+      scanBtn.disabled = true;
+      try {
+        await api('/piclite/scan', { method: 'POST' });
+        toast('Scan started', 'success');
+        await refreshScan();
+      } catch (err) {
+        scanBtn.disabled = false;
+        toast(err.message, 'error');
+      }
+    }, 'primary');
+    scanActions.appendChild(scanBtn);
+    scanPanel.appendChild(scanActions);
+    grid.appendChild(scanPanel);
+
+    /* backup */
+    var backupPanel = el('div', 'panel');
+    var backupHead = el('div', 'panel-head');
+    backupHead.appendChild(icon('database'));
+    backupHead.appendChild(el('div', 'panel-title', 'Backup'));
+    backupPanel.appendChild(backupHead);
+    backupPanel.appendChild(el('p', 'panel-note', 'Streams a compressed SQLite snapshot to the configured WebDAV path. Originals stay on the WebDAV host.'));
+    var backupStatus = el('div', 'kv');
+    backupStatus.appendChild(el('span', '', 'Destination'));
+    backupStatus.appendChild(el('span', '', 'backup_nas_path'));
+    backupPanel.appendChild(backupStatus);
+    var backupActions = el('div', 'admin-actions');
+    var backupBtn = actionButton('Backup SQLite to WebDAV', 'database', async function () {
+      backupBtn.disabled = true;
+      var label = backupBtn.querySelector('.btn-label');
+      var original = label ? label.textContent : 'Backup SQLite to WebDAV';
+      if (label) label.textContent = 'Backing up…';
+      var iconEl = backupBtn.querySelector('.icon');
+      if (iconEl) iconEl.replaceWith(el('span', 'spinner'));
+      try {
+        var res = await api('/piclite/backup', { method: 'POST' });
+        var text = res && (res.path || res.file || res.message) ? (res.path || res.file || res.message) : 'Backup complete';
+        if (res && res.bytes) text += ' · ' + humanBytes(res.bytes);
+        toast(text, 'success');
+      } catch (err) { toast(err.message, 'error'); }
+      backupBtn.disabled = false;
+      backupBtn.replaceChildren(icon('database'), el('span', 'btn-label', original));
+    }, '');
+    backupActions.appendChild(backupBtn);
+    backupPanel.appendChild(backupActions);
+    grid.appendChild(backupPanel);
+
+    /* api keys */
+    var keysPanel = el('div', 'panel');
+    var keysHead = el('div', 'panel-head');
+    keysHead.appendChild(icon('key'));
+    keysHead.appendChild(el('div', 'panel-title', 'API keys'));
+    keysPanel.appendChild(keysHead);
+    keysPanel.appendChild(el('p', 'panel-note', 'Use keys for scripts and integrations. Keys are hashed in SQLite.'));
+    var keyList = el('div', '');
+    keysPanel.appendChild(keyList);
+    var keyForm = el('div', 'admin-actions');
+    var keyName = el('input', 'input');
+    keyName.placeholder = 'Key name';
+    keyName.style.maxWidth = '170px';
+    keyName.style.height = '32px';
+    keyName.setAttribute('aria-label', 'New API key name');
+    var keyAdd = actionButton('Create key', 'plus', async function () {
+      var name = keyName.value.trim();
+      if (!name) { keyName.focus(); return; }
+      keyAdd.disabled = true;
+      try {
+        var res = await api('/api-keys', { method: 'POST', json: { name: name, permissions: ['all'] } });
+        var secret = res && (res.secret || res.key || (res.apiKey && res.apiKey.key));
+        keyName.value = '';
+        await loadKeys();
+        if (secret) showSecret(secret);
+        else toast('API key created', 'success');
+      } catch (err) { toast(err.message, 'error'); }
+      keyAdd.disabled = false;
+    }, 'primary');
+    keyForm.appendChild(keyName);
+    keyForm.appendChild(keyAdd);
+    keysPanel.appendChild(keyForm);
+    grid.appendChild(keysPanel);
+
+    /* mobile app */
+    var mobilePanel = el('div', 'panel');
+    var mobileHead = el('div', 'panel-head');
+    mobileHead.appendChild(icon('photos'));
+    mobileHead.appendChild(el('div', 'panel-title', 'Immich mobile app'));
+    mobileHead.appendChild(el('span', 'info-badge', 'v3.4.2'));
+    mobilePanel.appendChild(mobileHead);
+    var steps = el('ol', 'steps');
+    steps.appendChild(el('li', '', 'Install Immich v3.4.2 on iOS or Android.'));
+    var step2 = el('li', '', 'Server URL: ');
+    step2.appendChild(el('code', '', location.origin));
+    steps.appendChild(step2);
+    steps.appendChild(el('li', '', 'Sign in with your PicLite email and password. PicLite accepts Immich bcrypt hashes directly.'));
+    steps.appendChild(el('li', '', 'The first sync pulls your timeline. Uploads stream straight to the WebDAV host with zero hairpin traffic.'));
+    mobilePanel.appendChild(steps);
+    var serverRow = codeBlock(location.origin);
+    serverRow.style.marginTop = '12px';
+    mobilePanel.appendChild(serverRow);
+    grid.appendChild(mobilePanel);
+
+    page.appendChild(grid);
+    view.appendChild(page);
+
+    function renderStats(data) {
+      var db = (data && (data.db || data.library || data.stats)) || data || {};
+      var runtime = (data && (data.runtime || data.go || data.memory)) || data || {};
+      var usage = pick(db, ['usageBytes', 'totalBytes', 'storageBytes', 'usedBytes', 'usage'], null);
+      if (usage === null) {
+        var pb = Number(pick(db, ['photoBytes'], 0)) || 0;
+        var vb = Number(pick(db, ['videoBytes'], 0)) || 0;
+        usage = pb + vb;
+      }
+      photosCard.value.textContent = String(pick(db, ['photos', 'photoCount', 'images'], '—'));
+      videosCard.value.textContent = String(pick(db, ['videos', 'videoCount'], '—'));
+      storageCard.value.textContent = humanBytes(usage);
+      heapCard.value.textContent = humanBytes(pick(runtime, ['heapAllocBytes', 'heapAlloc', 'heapBytes'], 0));
+      sysCard.value.textContent = humanBytes(pick(runtime, ['sysBytes', 'heapSysBytes', 'sys'], 0));
+      goroutinesCard.value.textContent = String(pick(runtime, ['goroutines', 'numGoroutine'], '—'));
+    }
+
+    function renderScan(status) {
+      var running = !!(status && status.running);
+      scanDot.className = 'dot' + (running ? ' live' : (status && status.errors ? ' error' : ''));
+      scanLabel.textContent = running ? 'Scanning WebDAV…' : 'Idle';
+      scanBtn.disabled = running;
+      scanKv.replaceChildren();
+      if (!status) return;
+      [
+        ['Files scanned', status.scannedFiles],
+        ['Added assets', status.addedAssets],
+        ['Unchanged', status.skippedUnchanged],
+        ['Encoded mapped', status.encodedMapped],
+        ['Errors', status.errors],
+        ['Last scan', status.lastFinish ? formatDateTime(status.lastFinish) : '—']
+      ].forEach(function (row) {
+        var line = el('div', 'kv');
+        line.appendChild(el('span', '', row[0]));
+        line.appendChild(el('span', '', String(row[1] === undefined || row[1] === null ? '—' : row[1])));
+        scanKv.appendChild(line);
+      });
+      if (status.lastError) {
+        var errorLine = el('p', 'panel-note', status.lastError);
+        errorLine.style.color = '#fb7185';
+        scanKv.appendChild(errorLine);
+      }
+    }
+
+    async function refreshStats() {
+      try {
+        renderStats(await api('/piclite/stats'));
+      } catch (e) { /* keep last values */ }
+    }
+
+    async function refreshScan() {
+      try { renderScan(await api('/piclite/scan')); } catch (e) { /* keep last values */ }
+    }
+
+    async function loadKeys() {
+      try {
+        var res = await api('/api-keys');
+        var keys = Array.isArray(res) ? res : (res.apiKeys || res.items || []);
+        keyList.replaceChildren();
+        if (!keys.length) {
+          keyList.appendChild(el('p', 'faint', 'No API keys yet.'));
+          return;
+        }
+        keys.forEach(function (key) {
+          var row = el('div', 'key-row');
+          var name = el('div', 'key-name');
+          name.appendChild(el('strong', '', key.name || 'API key'));
+          name.appendChild(el('span', '', 'Created ' + formatDateTime(key.createdAt)));
+          row.appendChild(name);
+          var del = iconButton('trash', 'Delete key', async function () {
+            var ok = await confirmDialog('Delete API key?', 'Applications using “' + (key.name || 'this key') + '” will stop working immediately.', 'Delete', true);
+            if (!ok) return;
+            try {
+              await api('/api-keys/' + encodeURIComponent(key.id), { method: 'DELETE' });
+              toast('API key deleted', 'success');
+              loadKeys();
+            } catch (err) { toast(err.message, 'error'); }
+          });
+          row.appendChild(del);
+          keyList.appendChild(row);
+        });
+      } catch (err) {
+        keyList.replaceChildren(el('p', 'faint', err.message));
+      }
+    }
+
+    refreshStats();
+    refreshScan();
+    loadKeys();
+    state.adminTimer = setInterval(function () {
+      refreshStats();
+      refreshScan();
+    }, 5000);
+  }
+
+  /* ---------------- shared link ---------------- */
+
+  function isSharePath() {
+    return location.pathname === '/share' || location.pathname.indexOf('/share/') === 0;
+  }
+
+  async function renderSharePage() {
+    var parts = location.pathname.split('/').filter(Boolean);
+    var key = parts.length > 1 ? decodeURIComponent(parts[1]) : '';
+    state.sharedKey = key;
+    state.shellBuilt = false;
+
+    var app = $('#app');
+    app.className = 'share-page';
+    state.albumContext = null;
+    if (!key) {
+      renderShareError('This share link is missing its key.');
+      return;
+    }
+
+    app.replaceChildren();
+    var loading = el('div', 'share-locked');
+    loading.appendChild(el('span', 'spinner'));
+    loading.appendChild(el('p', '', 'Opening shared library…'));
+    app.appendChild(loading);
+
+    try {
+      var link = await api('/shared-links/me?key=' + encodeURIComponent(key));
+      state.sharedLink = link || {};
+      var assets = (link && link.assets) || (link && link.album && link.album.assets) || [];
+      if ((!assets || !assets.length) && link && link.albumId) {
+        try {
+          var album = await api('/albums/' + encodeURIComponent(link.albumId) + '?key=' + encodeURIComponent(key));
+          assets = (album && album.assets) || [];
+        } catch (e) { /* the link payload is authoritative */ }
+      }
+      renderShareContent(link || {}, assets || []);
+    } catch (err) {
+      renderShareError(err.message || 'This share link is not available.');
+    }
+  }
+
+  function renderShareError(message) {
+    var app = $('#app');
+    app.className = 'share-page';
+    app.replaceChildren();
+    var box = el('div', 'share-locked');
+    var mark = el('div', 'brand-mark');
+    mark.appendChild(icon('photos'));
+    box.appendChild(mark);
+    box.appendChild(el('h1', '', 'Link unavailable'));
+    box.appendChild(el('p', '', message));
+    app.appendChild(box);
+  }
+
+  function renderShareContent(link, assets) {
+    var app = $('#app');
+    app.replaceChildren();
+    state.feed = assets.slice();
+    state.feedMode = 'share';
+
+    var head = el('header', 'share-head');
+    var brand = el('div', 'share-brand');
+    var mark = el('span', 'brand-mark');
+    mark.appendChild(icon('photos'));
+    brand.appendChild(mark);
+    brand.appendChild(el('span', '', 'PicLite'));
+    head.appendChild(brand);
+    head.appendChild(el('span', 'share-tag', 'Shared album'));
+    app.appendChild(head);
+
+    var titleWrap = el('div', 'share-title-wrap');
+    var title = (link.album && link.album.albumName) || link.description || 'Shared photos';
+    titleWrap.appendChild(el('h1', 'share-title', title));
+    titleWrap.appendChild(el('p', 'share-sub', assets.length + ' item' + (assets.length === 1 ? '' : 's') + ' · Shared via PicLite'));
+    app.appendChild(titleWrap);
+    document.title = title + ' · PicLite';
+
+    var body = el('div', 'share-body');
+    if (!assets.length) {
+      var empty = el('div', 'empty');
+      empty.appendChild(icon('image'));
+      empty.appendChild(el('h3', '', 'Nothing shared yet'));
+      empty.appendChild(el('p', '', 'The owner has not added photos to this link.'));
+      body.appendChild(empty);
+    } else {
+      var feed = el('div', 'feed');
+      appendAssetGroups(feed, assets);
+      body.appendChild(feed);
+    }
+    app.appendChild(body);
+
+    var foot = el('footer', 'share-foot');
+    foot.appendChild(document.createTextNode('Shared with '));
+    foot.appendChild(el('strong', '', 'PicLite'));
+    app.appendChild(foot);
+  }
+
+  /* ---------------- auth screens ---------------- */
+
+  function authArt() {
+    var art = el('aside', 'auth-art');
+    var brand = el('div', 'auth-brand');
+    var mark = el('span', 'brand-mark');
+    mark.appendChild(icon('photos'));
+    brand.appendChild(mark);
+    brand.appendChild(el('span', 'auth-brand-name', 'PicLite'));
+    art.appendChild(brand);
+
+    var copy = el('div', 'auth-copy');
+    var h = el('h2', '');
+    h.appendChild(document.createTextNode('Your photos, '));
+    h.appendChild(el('em', '', 'home again.'));
+    copy.appendChild(h);
+    copy.appendChild(el('p', '', 'A tiny self-hosted library that keeps originals on your NAS, streams video without the hairpin, and renders instant ThumbHash previews.'));
+    var features = el('div', 'auth-features');
+    [
+      ['photos', 'Timeline, albums, people and places'],
+      ['video', 'Videos stream directly from the WebDAV host'],
+      ['shield', 'Private by default — no cloud, no analytics']
+    ].forEach(function (row) {
+      var feature = el('div', 'auth-feature');
+      feature.appendChild(icon(row[0]));
+      feature.appendChild(el('span', '', row[1]));
+      features.appendChild(feature);
+    });
+    copy.appendChild(features);
+    art.appendChild(copy);
+    art.appendChild(el('div', ''));
+    return art;
+  }
+
+  function authField(labelText, type, name, autocomplete, placeholder) {
+    var field = el('div', 'field');
+    var label = el('label', '', labelText);
+    label.htmlFor = 'auth-' + name;
+    var input = el('input', 'input');
+    input.type = type;
+    input.id = 'auth-' + name;
+    input.name = name;
+    input.autocomplete = autocomplete || 'off';
+    input.required = true;
+    if (placeholder) input.placeholder = placeholder;
+    field.appendChild(label);
+    field.appendChild(input);
+    return { field: field, input: input };
+  }
+
+  function renderAuth(mode, message) {
+    cleanupView();
+    closeLightbox();
+    state.activeModal = null;
+    var modalRoot = $('#modal-root');
+    if (modalRoot) modalRoot.replaceChildren();
+    document.body.classList.remove('modal-open');
+    state.shellBuilt = false;
+    document.body.classList.remove('ready');
+    var app = $('#app');
+    app.className = 'auth';
+    app.replaceChildren();
+    app.appendChild(authArt());
+
+    var main = el('main', 'auth-main');
+    var card = el('div', 'auth-card');
+
+    var mobileBrand = el('div', 'auth-mobile-brand');
+    var mark = el('span', 'brand-mark');
+    mark.appendChild(icon('photos'));
+    mobileBrand.appendChild(mark);
+    mobileBrand.appendChild(el('span', 'auth-brand-name', 'PicLite'));
+    card.appendChild(mobileBrand);
+
+    var setup = mode === 'setup';
+    card.appendChild(el('div', 'auth-eyebrow', setup ? 'First run' : 'Welcome back'));
+    card.appendChild(el('h1', 'auth-title', setup ? 'Set up your library' : 'Sign in to PicLite'));
+    card.appendChild(el('p', 'auth-sub', setup ? 'Create the first administrator account for this server.' : 'Your photos are waiting.'));
+
+    var error = el('div', 'error-text');
+    if (message) { error.textContent = message; error.classList.add('show'); }
+    card.appendChild(error);
+
+    var form = el('form', '');
+    form.noValidate = true;
+    var nameField = setup ? authField('Name', 'text', 'name', 'name', 'Frankie') : null;
+    var emailField = authField('Email', 'email', 'email', 'email', 'you@example.com');
+    var passwordField = authField('Password', 'password', setup ? 'new-password' : 'current-password', setup ? 'At least 8 characters' : '');
+    var confirmField = setup ? authField('Confirm password', 'password', 'confirm', 'new-password', '') : null;
+
+    if (nameField) form.appendChild(nameField.field);
+    form.appendChild(emailField.field);
+    form.appendChild(passwordField.field);
+    if (confirmField) form.appendChild(confirmField.field);
+
+    var submit = el('button', 'btn btn-primary');
+    submit.type = 'submit';
+    submit.appendChild(el('span', 'btn-label', setup ? 'Create library' : 'Sign in'));
+    form.appendChild(submit);
+    card.appendChild(form);
+
+    card.appendChild(el('p', 'auth-hint', setup
+      ? 'The same account works in the official Immich v3.4.2 mobile app.'
+      : 'Sessions are kept with a cookie and a Bearer token on this device.'));
+
+    var switchText = el('p', 'auth-switch', setup ? 'Already set up?' : 'Starting fresh?');
+    var switchBtn = el('button', '', setup ? 'Sign in instead' : 'Create the first admin');
+    switchBtn.type = 'button';
+    switchBtn.addEventListener('click', function () {
+      if (setup) renderLogin();
+      else renderSetup();
+    });
+    switchText.appendChild(switchBtn);
+    card.appendChild(switchText);
+
+    main.appendChild(card);
+    app.appendChild(main);
+
+    form.addEventListener('submit', async function (e) {
+      e.preventDefault();
+      error.classList.remove('show');
+      var email = emailField.input.value.trim();
+      var password = passwordField.input.value;
+      if (!email || !password) { showError('Enter your email and password.'); return; }
+      if (setup) {
+        if (!nameField.input.value.trim()) { showError('Enter your name.'); return; }
+        if (password.length < 8) { showError('Use at least 8 characters for the password.'); return; }
+        if (password !== confirmField.input.value) { showError('The passwords do not match.'); return; }
+      }
+      setBusy(true);
+      try {
+        var res;
+        if (setup) {
+          res = await api('/auth/admin-sign-up', { method: 'POST', skipAuth: true, json: { email: email, password: password, name: nameField.input.value.trim() } });
+          if (!(res && (res.accessToken || res.access_token))) {
+            res = await api('/auth/login', { method: 'POST', skipAuth: true, json: { email: email, password: password } });
+          }
+        } else {
+          res = await api('/auth/login', { method: 'POST', skipAuth: true, json: { email: email, password: password } });
+        }
+        await completeAuth(res);
+      } catch (err) {
+        showError(err.message || 'Sign in failed.');
+        setBusy(false);
+      }
+    });
+
+    function showError(msg) {
+      error.textContent = msg;
+      error.classList.add('show');
+    }
+    function setBusy(busy) {
+      submit.disabled = busy;
+      submit.replaceChildren();
+      if (busy) submit.appendChild(el('span', 'spinner'));
+      submit.appendChild(el('span', 'btn-label', busy ? (setup ? 'Creating…' : 'Signing in…') : (setup ? 'Create library' : 'Sign in')));
+    }
+
+    setTimeout(function () {
+      if (setup) nameField.input.focus();
+      else emailField.input.focus();
+    }, 60);
+  }
+
+  function renderLogin(message) {
+    renderAuth('login', message || '');
+  }
+
+  function renderSetup(message) {
+    renderAuth('setup', message || '');
+  }
+
+  async function completeAuth(res) {
+    var token = res && (res.accessToken || res.access_token || (res.authentication && res.authentication.accessToken));
+    if (!token) throw new Error('The server did not return an access token.');
+    saveSession(token);
+    var loginUser = normalizeUser(res);
+    var rawAdmin = res && (res.isAdmin !== undefined ? res.isAdmin : (res.user && res.user.isAdmin));
+    var user = loginUser;
+    try {
+      var me = await api('/users/me');
+      var fresh = normalizeUser(me);
+      if (fresh && fresh.id) {
+        if (!fresh.isAdmin && rawAdmin === true) fresh.isAdmin = true;
+        user = fresh;
+      }
+    } catch (e) { /* the login payload is enough */ }
+    if (!user || !user.id) throw new Error('Could not load your account.');
+    rememberAdmin(!!user.isAdmin);
+    state.user = user;
+    if (location.pathname === '/login') history.replaceState({}, '', '/');
+    renderShell();
+    route();
+    toast('Signed in', 'success');
+  }
+
+  /* ---------------- shell + routing ---------------- */
+
+  var NAV = [
+    { id: 'photos', label: 'Photos', icon: 'photos', path: '/' },
+    { id: 'favorites', label: 'Favorites', icon: 'heart', path: '/favorites' },
+    { id: 'albums', label: 'Albums', icon: 'albums', path: '/albums' },
+    { id: 'people', label: 'People', icon: 'people', path: '/people' },
+    { id: 'search', label: 'Places', icon: 'search', path: '/search' },
+    { id: 'upload', label: 'Upload', icon: 'upload', path: '/upload' },
+    { id: 'trash', label: 'Trash', icon: 'trash', path: '/trash' },
+    { id: 'admin', label: 'Admin', icon: 'admin', path: '/admin', admin: true }
+  ];
+
+  function navLink(item, mobile) {
+    var a = el('a', mobile ? 'tab-item' : 'nav-item');
+    a.href = item.path;
+    a.dataset.nav = item.id;
+    a.appendChild(icon(item.icon));
+    a.appendChild(el('span', '', item.label));
+    a.addEventListener('click', function (e) {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      e.preventDefault();
+      navigate(item.path);
+    });
+    return a;
+  }
+
+  function avatarLetter(user) {
+    var name = (user && (user.name || user.email)) || '?';
+    return name.trim().charAt(0).toUpperCase() || '?';
+  }
+
+  function renderShell() {
+    state.shellBuilt = true;
+    state.sharedKey = '';
+    state.sharedLink = null;
+    document.body.classList.add('ready');
+    var app = $('#app');
+    app.className = 'shell';
+    app.replaceChildren();
+
+    var sidebar = el('aside', 'sidebar');
+    var head = el('div', 'side-head');
+    var mark = el('span', 'brand-mark');
+    mark.appendChild(icon('photos'));
+    head.appendChild(mark);
+    var brandText = el('div', '');
+    brandText.appendChild(el('div', 'side-brand', 'PicLite'));
+    brandText.appendChild(el('div', 'side-tag', 'Photo library'));
+    head.appendChild(brandText);
+    sidebar.appendChild(head);
+
+    var nav = el('nav', 'nav');
+    NAV.filter(function (item) { return !item.admin || (state.user && state.user.isAdmin); }).forEach(function (item) {
+      nav.appendChild(navLink(item, false));
+    });
+    sidebar.appendChild(nav);
+
+    var foot = el('div', 'side-foot');
+    var userChip = el('div', 'user-chip');
+    userChip.appendChild(el('span', 'avatar', avatarLetter(state.user)));
+    var meta = el('div', 'user-meta');
+    meta.appendChild(el('div', 'user-name', (state.user && state.user.name) || 'User'));
+    meta.appendChild(el('div', 'user-mail', (state.user && state.user.email) || ''));
+    userChip.appendChild(meta);
+    var logout = iconButton('logout', 'Sign out', signOut, 'logout-btn');
+    userChip.appendChild(logout);
+    foot.appendChild(userChip);
+    sidebar.appendChild(foot);
+
+    var main = el('main', 'main');
+    var topbar = el('header', 'topbar');
+    var pageHead = el('div', 'page-head');
+    var title = el('h1', 'page-title', 'Photos');
+    title.id = 'page-title';
+    var subtitle = el('p', 'page-subtitle', '');
+    subtitle.id = 'page-subtitle';
+    pageHead.appendChild(title);
+    pageHead.appendChild(subtitle);
+    var actions = el('div', 'page-actions');
+    actions.id = 'page-actions';
+    topbar.appendChild(pageHead);
+    topbar.appendChild(actions);
+    var view = el('section', 'view');
+    view.id = 'view';
+    main.appendChild(topbar);
+    main.appendChild(view);
+
+    var tabbar = el('nav', 'tabbar');
+    NAV.filter(function (item) { return !item.admin || (state.user && state.user.isAdmin); }).forEach(function (item) {
+      tabbar.appendChild(navLink(item, true));
+    });
+
+    app.appendChild(sidebar);
+    app.appendChild(main);
+    app.appendChild(tabbar);
+
+    state.activeNav = null;
+  }
+
+  async function signOut() {
+    try { await api('/auth/logout', { method: 'POST' }); } catch (e) { /* best effort */ }
+    clearSession();
+    renderLogin();
+    toast('Signed out', 'info');
+  }
+
+  function setActiveNav(id) {
+    state.activeNav = id;
+    $$('.nav-item, .tab-item').forEach(function (a) {
+      a.classList.toggle('active', a.dataset.nav === id);
+    });
+  }
+
+  function setHeader(title, subtitle, actions) {
+    var titleEl = $('#page-title');
+    if (!titleEl) return;
+    titleEl.textContent = title || 'PicLite';
+    var subEl = $('#page-subtitle');
+    if (subEl) subEl.textContent = subtitle || '';
+    var box = $('#page-actions');
+    if (box) {
+      box.replaceChildren();
+      (actions || []).forEach(function (item) { if (item) box.appendChild(item); });
+    }
+    document.title = title ? title + ' · PicLite' : 'PicLite';
+  }
+
+  function renderErrorState(view, message, title) {
+    view.replaceChildren();
+    var empty = el('div', 'empty');
+    empty.appendChild(icon('info'));
+    empty.appendChild(el('h3', '', title || 'Something went wrong'));
+    empty.appendChild(el('p', '', message || 'Please try again.'));
+    view.appendChild(empty);
+  }
+
+  function cleanupView() {
+    if (state.adminTimer) { clearInterval(state.adminTimer); state.adminTimer = null; }
+    if (state.searchTimer) { clearTimeout(state.searchTimer); state.searchTimer = null; }
+    if (state.feedObserver) { state.feedObserver.disconnect(); state.feedObserver = null; }
+    state.feedEl = null;
+    state.feedSentinel = null;
+    state.emptyEl = null;
+    state.albumContext = null;
+    state.sharedKey = '';
+    state.feedSeq++;
+  }
+
+  function navigate(path) {
+    if (path === location.pathname) { route(); return; }
+    history.pushState({}, '', path);
+    route();
+  }
+
+  function route() {
+    if (!state.shellBuilt) return;
+    cleanupView();
+    closeLightbox();
+    var path = location.pathname.replace(/\/+$/, '') || '/';
+    var m;
+    if (path === '/') return viewPhotos();
+    if (path === '/favorites') return viewFavorites();
+    if (path === '/albums') return viewAlbums();
+    if ((m = path.match(/^\/albums\/([^/]+)$/))) return viewAlbum(decodeURIComponent(m[1]));
+    if (path === '/people') return viewPeople();
+    if ((m = path.match(/^\/people\/([^/]+)$/))) return viewPerson(decodeURIComponent(m[1]));
+    if (path === '/search') return viewSearch();
+    if (path === '/trash') return viewTrash();
+    if (path === '/upload') return viewUpload();
+    if (path === '/admin') return viewAdmin();
+    if (path === '/login') { renderLogin(); return; }
+    viewPhotos();
+  }
+
+  /* ---------------- global events ---------------- */
+
+  function bindGlobalKeys() {
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') {
+        if (state.activeModal) { state.activeModal(); e.preventDefault(); return; }
+        if (state.lightbox.open) { closeLightbox(); e.preventDefault(); return; }
+      }
+      if (!state.lightbox.open || state.activeModal) return;
+      var tag = (e.target && e.target.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || tag === 'video' || (e.target && e.target.isContentEditable)) return;
+      if (e.key === 'ArrowLeft') { lightboxStep(-1); e.preventDefault(); }
+      else if (e.key === 'ArrowRight') { lightboxStep(1); e.preventDefault(); }
+      else if (e.key === 'f' || e.key === 'F') { if (!state.sharedKey) toggleFavorite(); }
+      else if (e.key === 'i' || e.key === 'I') toggleInfo();
+    });
+    window.addEventListener('popstate', route);
+  }
+
+  async function init() {
+    setupLazyLoader();
+    bindGlobalKeys();
+    state.token = '';
+    try { state.token = localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { state.token = ''; }
+
+    if (isSharePath()) {
+      renderSharePage();
+      return;
+    }
+
+    var config = null;
+    try { config = await api('/server/config', { skipAuth: true }); } catch (e) { /* older server */ }
+    if (config && config.isInitialized === false) {
+      renderSetup();
+      return;
+    }
+    if (!state.token) {
+      renderLogin();
+      return;
+    }
+    try {
+      var me = await api('/users/me');
+      state.user = normalizeUser(me);
+      if (!state.user || !state.user.id) throw new Error('Could not load your account.');
+      if (!state.user.isAdmin && adminHint()) state.user.isAdmin = true;
+      renderShell();
+      route();
+    } catch (err) {
+      clearSession();
+      renderLogin(err && err.status === 401 ? '' : 'Could not reach PicLite: ' + (err.message || 'unknown error'));
+    }
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})();

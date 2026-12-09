@@ -1,0 +1,1201 @@
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+	"unicode"
+)
+
+// MapMarker is a lightweight GPS point for the Immich map view.
+type MapMarker struct {
+	AssetID string  `json:"id"`
+	Lat     float64 `json:"lat"`
+	Lon     float64 `json:"lon"`
+	City    string  `json:"city"`
+	State   string  `json:"state"`
+	Country string  `json:"country"`
+}
+
+// PathMeta describes an asset already known to disk so the scanner can skip
+// unchanged files.
+type PathMeta struct {
+	ID               string
+	SizeBytes        int64
+	FileModifiedAt   time.Time
+	EncodedVideoPath string
+}
+
+var assetColumns = []string{
+	"id", "owner_id", "device_asset_id", "device_id", "type",
+	"original_path", "encoded_video_path", "original_file_name",
+	"original_mime_type", "checksum", "thumbhash", "file_created_at",
+	"file_modified_at", "local_date_time", "duration_ms", "width", "height",
+	"size_bytes", "is_favorite", "is_external", "is_offline", "is_edited",
+	"visibility", "live_photo_video_id", "stack_id", "library_id",
+	"deleted_at", "created_at", "updated_at", "update_id",
+}
+
+var assetSelectColumns = withPrefix("a.", assetColumns)
+
+var assetUpsertSQL = buildUpsertSQL("assets", assetColumns, "id", "created_at")
+
+func buildUpsertSQL(table string, cols []string, skipUpdate ...string) string {
+	skip := make(map[string]bool, len(skipUpdate))
+	for _, c := range skipUpdate {
+		skip[c] = true
+	}
+	updates := make([]string, 0, len(cols))
+	for _, c := range cols {
+		if skip[c] {
+			continue
+		}
+		updates = append(updates, c+" = excluded."+c)
+	}
+	return `INSERT INTO ` + table + ` (` + strings.Join(cols, ", ") + `) VALUES (` +
+		placeholders(len(cols)) + `) ON CONFLICT(` + cols[0] + `) DO UPDATE SET ` +
+		strings.Join(updates, ", ")
+}
+
+func scanAsset(sc rowScanner) (*Asset, error) {
+	var (
+		a            Asset
+		encodedVideo sql.NullString
+		livePhoto    sql.NullString
+		stackID      sql.NullString
+		libraryID    sql.NullString
+		deletedAt    sql.NullString
+		durationMs   sql.NullInt64
+		width        sql.NullInt64
+		height       sql.NullInt64
+		isFavorite   int
+		isExternal   int
+		isOffline    int
+		isEdited     int
+		created      string
+		modified     string
+		local        string
+		createdAt    string
+		updatedAt    string
+	)
+	if err := sc.Scan(
+		&a.ID, &a.OwnerID, &a.DeviceAssetID, &a.DeviceID, &a.Type,
+		&a.OriginalPath, &encodedVideo, &a.OriginalFileName,
+		&a.OriginalMimeType, &a.Checksum, &a.Thumbhash, &created,
+		&modified, &local, &durationMs, &width, &height,
+		&a.SizeBytes, &isFavorite, &isExternal, &isOffline, &isEdited,
+		&a.Visibility, &livePhoto, &stackID, &libraryID,
+		&deletedAt, &createdAt, &updatedAt, &a.UpdateID,
+	); err != nil {
+		return nil, err
+	}
+	a.EncodedVideoPath = encodedVideo.String
+	a.IsFavorite = i2b(isFavorite)
+	a.IsExternal = i2b(isExternal)
+	a.IsOffline = i2b(isOffline)
+	a.IsEdited = i2b(isEdited)
+	if durationMs.Valid {
+		v := durationMs.Int64
+		a.DurationMs = &v
+	}
+	if width.Valid {
+		v := int(width.Int64)
+		a.Width = &v
+	}
+	if height.Valid {
+		v := int(height.Int64)
+		a.Height = &v
+	}
+	a.LivePhotoVideoID = strPtr(livePhoto)
+	a.StackID = strPtr(stackID)
+	a.LibraryID = strPtr(libraryID)
+	var err error
+	if a.FileCreatedAt, err = parseTime(created); err != nil {
+		return nil, err
+	}
+	if a.FileModifiedAt, err = parseTime(modified); err != nil {
+		return nil, err
+	}
+	if a.LocalDateTime, err = parseTime(local); err != nil {
+		return nil, err
+	}
+	if a.DeletedAt, err = nullTime(deletedAt); err != nil {
+		return nil, err
+	}
+	if a.CreatedAt, err = parseTime(createdAt); err != nil {
+		return nil, err
+	}
+	if a.UpdatedAt, err = parseTime(updatedAt); err != nil {
+		return nil, err
+	}
+	return &a, nil
+}
+
+func assetArgs(a *Asset) []any {
+	return []any{
+		a.ID, a.OwnerID, a.DeviceAssetID, a.DeviceID, a.Type,
+		a.OriginalPath, a.EncodedVideoPath, a.OriginalFileName,
+		a.OriginalMimeType, a.Checksum, a.Thumbhash, ts(a.FileCreatedAt),
+		ts(a.FileModifiedAt), ts(a.LocalDateTime), nullInt64Ptr(a.DurationMs),
+		nullIntPtr(a.Width), nullIntPtr(a.Height), a.SizeBytes,
+		b2i(a.IsFavorite), b2i(a.IsExternal), b2i(a.IsOffline),
+		b2i(a.IsEdited), a.Visibility, nullStr(a.LivePhotoVideoID),
+		nullStr(a.StackID), nullStr(a.LibraryID), tsPtr(a.DeletedAt),
+		ts(a.CreatedAt), ts(a.UpdatedAt), a.UpdateID,
+	}
+}
+
+var exifColumns = []string{
+	"asset_id", "description", "exif_image_width", "exif_image_height",
+	"file_size_in_byte", "orientation", "date_time_original", "modify_date",
+	"time_zone", "latitude", "longitude", "projection_type", "city", "state",
+	"country", "make", "model", "lens_model", "f_number", "focal_length",
+	"iso", "exposure_time", "profile_description", "rating", "fps",
+	"updated_at", "update_id",
+}
+
+var exifSelectColumns = withPrefix("e.", exifColumns)
+
+var exifUpsertSQL = buildUpsertSQL("asset_exif", exifColumns, "asset_id")
+
+func scanExif(sc rowScanner) (*AssetExif, error) {
+	var (
+		ex        AssetExif
+		imgW      sql.NullInt64
+		imgH      sql.NullInt64
+		fileSize  sql.NullInt64
+		dto       sql.NullString
+		modify    sql.NullString
+		lat       sql.NullFloat64
+		lon       sql.NullFloat64
+		fNumber   sql.NullFloat64
+		focal     sql.NullFloat64
+		iso       sql.NullInt64
+		rating    sql.NullInt64
+		fps       sql.NullFloat64
+		updatedAt string
+	)
+	if err := sc.Scan(
+		&ex.AssetID, &ex.Description, &imgW, &imgH, &fileSize,
+		&ex.Orientation, &dto, &modify, &ex.TimeZone, &lat, &lon,
+		&ex.ProjectionType, &ex.City, &ex.State, &ex.Country, &ex.Make,
+		&ex.Model, &ex.LensModel, &fNumber, &focal, &iso, &ex.ExposureTime,
+		&ex.ProfileDescription, &rating, &fps, &updatedAt, &ex.UpdateID,
+	); err != nil {
+		return nil, err
+	}
+	if imgW.Valid {
+		v := int(imgW.Int64)
+		ex.ExifImageWidth = &v
+	}
+	if imgH.Valid {
+		v := int(imgH.Int64)
+		ex.ExifImageHeight = &v
+	}
+	if fileSize.Valid {
+		v := fileSize.Int64
+		ex.FileSizeInByte = &v
+	}
+	if lat.Valid {
+		v := lat.Float64
+		ex.Latitude = &v
+	}
+	if lon.Valid {
+		v := lon.Float64
+		ex.Longitude = &v
+	}
+	if fNumber.Valid {
+		v := fNumber.Float64
+		ex.FNumber = &v
+	}
+	if focal.Valid {
+		v := focal.Float64
+		ex.FocalLength = &v
+	}
+	if iso.Valid {
+		v := int(iso.Int64)
+		ex.ISO = &v
+	}
+	if rating.Valid {
+		v := int(rating.Int64)
+		ex.Rating = &v
+	}
+	if fps.Valid {
+		v := fps.Float64
+		ex.FPS = &v
+	}
+	var err error
+	if ex.DateTimeOriginal, err = nullTime(dto); err != nil {
+		return nil, err
+	}
+	if ex.ModifyDate, err = nullTime(modify); err != nil {
+		return nil, err
+	}
+	if ex.UpdatedAt, err = parseTime(updatedAt); err != nil {
+		return nil, err
+	}
+	return &ex, nil
+}
+
+func exifArgs(ex *AssetExif) []any {
+	return []any{
+		ex.AssetID, ex.Description, nullIntPtr(ex.ExifImageWidth),
+		nullIntPtr(ex.ExifImageHeight), nullInt64Ptr(ex.FileSizeInByte),
+		ex.Orientation, tsPtr(ex.DateTimeOriginal), tsPtr(ex.ModifyDate),
+		ex.TimeZone, nullFloatPtr(ex.Latitude), nullFloatPtr(ex.Longitude),
+		ex.ProjectionType, ex.City, ex.State, ex.Country, ex.Make, ex.Model,
+		ex.LensModel, nullFloatPtr(ex.FNumber), nullFloatPtr(ex.FocalLength),
+		nullIntPtr(ex.ISO), ex.ExposureTime, ex.ProfileDescription,
+		nullIntPtr(ex.Rating), nullFloatPtr(ex.FPS), ts(ex.UpdatedAt), ex.UpdateID,
+	}
+}
+
+// UpsertAsset inserts or updates an asset, its optional EXIF record, and its
+// full-text search row. Re-upserting an unchanged asset is idempotent.
+func (s *Store) UpsertAsset(a *Asset) error {
+	if a == nil {
+		return errors.New("store: nil asset")
+	}
+	if a.OwnerID == "" {
+		return errors.New("store: asset requires an owner")
+	}
+	now := time.Now().UTC()
+	if a.ID == "" {
+		a.ID = NewUUIDv4()
+	}
+	if a.Type == "" {
+		a.Type = "IMAGE"
+	}
+	if a.Visibility == "" {
+		a.Visibility = "timeline"
+	}
+	if a.CreatedAt.IsZero() {
+		a.CreatedAt = now
+	}
+	if a.UpdatedAt.IsZero() {
+		a.UpdatedAt = now
+	}
+	if a.UpdateID == "" {
+		a.UpdateID = NewUpdateID()
+	}
+	if a.FileCreatedAt.IsZero() {
+		a.FileCreatedAt = a.CreatedAt
+	}
+	if a.FileModifiedAt.IsZero() {
+		a.FileModifiedAt = a.FileCreatedAt
+	}
+	if a.LocalDateTime.IsZero() {
+		a.LocalDateTime = a.FileCreatedAt
+	}
+	if a.OriginalFileName == "" && a.OriginalPath != "" {
+		if i := strings.LastIndexByte(a.OriginalPath, '/'); i >= 0 {
+			a.OriginalFileName = a.OriginalPath[i+1:]
+		} else {
+			a.OriginalFileName = a.OriginalPath
+		}
+	}
+	if _, err := s.db.Exec(assetUpsertSQL, assetArgs(a)...); err != nil {
+		return fmt.Errorf("store: upsert asset %q: %w", a.ID, err)
+	}
+	if a.Exif != nil {
+		ex := *a.Exif
+		ex.AssetID = a.ID
+		if ex.UpdateID == "" {
+			ex.UpdateID = NewUpdateID()
+		}
+		if ex.UpdatedAt.IsZero() {
+			ex.UpdatedAt = now
+		}
+		if _, err := s.db.Exec(exifUpsertSQL, exifArgs(&ex)...); err != nil {
+			return fmt.Errorf("store: upsert asset exif %q: %w", a.ID, err)
+		}
+		a.Exif = &ex
+	}
+	if s.bulkImport {
+		return nil
+	}
+	return s.reindexAsset(a.ID)
+}
+
+// UpsertAssetExif inserts or updates only the EXIF row and refreshes FTS.
+func (s *Store) UpsertAssetExif(ex *AssetExif) error {
+	if ex == nil || ex.AssetID == "" {
+		return errors.New("store: exif requires an asset id")
+	}
+	if ex.UpdatedAt.IsZero() {
+		ex.UpdatedAt = time.Now().UTC()
+	}
+	if ex.UpdateID == "" {
+		ex.UpdateID = NewUpdateID()
+	}
+	if _, err := s.db.Exec(exifUpsertSQL, exifArgs(ex)...); err != nil {
+		return fmt.Errorf("store: upsert exif %q: %w", ex.AssetID, err)
+	}
+	if s.bulkImport {
+		return nil
+	}
+	if ex.ExifImageWidth != nil || ex.ExifImageHeight != nil || ex.FileSizeInByte != nil {
+		_, _ = s.db.Exec(`UPDATE assets SET
+			width = COALESCE(width, ?),
+			height = COALESCE(height, ?),
+			size_bytes = CASE WHEN size_bytes <= 0 AND ? IS NOT NULL THEN ? ELSE size_bytes END
+			WHERE id = ?`,
+			nullIntPtr(ex.ExifImageWidth), nullIntPtr(ex.ExifImageHeight),
+			nullInt64Ptr(ex.FileSizeInByte), nullInt64Ptr(ex.FileSizeInByte), ex.AssetID)
+	}
+	return s.reindexAsset(ex.AssetID)
+}
+
+func (s *Store) getExif(assetID string) (*AssetExif, error) {
+	row := s.db.QueryRow(`SELECT `+exifSelectColumns+` FROM asset_exif e WHERE e.asset_id = ?`, assetID)
+	ex, err := scanExif(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get exif %q: %w", assetID, err)
+	}
+	return ex, nil
+}
+
+func (s *Store) exifByIDs(ids []string) (map[string]*AssetExif, error) {
+	out := make(map[string]*AssetExif, len(ids))
+	for start := 0; start < len(ids); start += 200 {
+		end := start + 200
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		q := `SELECT ` + exifSelectColumns + ` FROM asset_exif e WHERE e.asset_id IN (` +
+			placeholders(len(chunk)) + `)`
+		rows, err := s.db.Query(q, stringArgs(chunk)...)
+		if err != nil {
+			return nil, fmt.Errorf("store: list exif: %w", err)
+		}
+		for rows.Next() {
+			ex, err := scanExif(rows)
+			if err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("store: scan exif: %w", err)
+			}
+			out[ex.AssetID] = ex
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: list exif: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return nil, fmt.Errorf("store: list exif: %w", err)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) attachExif(assets []Asset) error {
+	if len(assets) == 0 {
+		return nil
+	}
+	ids := make([]string, len(assets))
+	for i := range assets {
+		ids[i] = assets[i].ID
+	}
+	byID, err := s.exifByIDs(ids)
+	if err != nil {
+		return err
+	}
+	for i := range assets {
+		if ex, ok := byID[assets[i].ID]; ok {
+			assets[i].Exif = ex
+		}
+	}
+	return nil
+}
+
+func ftsText(a *Asset, ex *AssetExif) string {
+	parts := []string{a.OriginalFileName, a.OriginalMimeType, a.Type}
+	if ex != nil {
+		parts = append(parts, ex.Description, ex.City, ex.State, ex.Country,
+			ex.Make, ex.Model, ex.LensModel, ex.ProfileDescription)
+	}
+	var b strings.Builder
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		b.WriteString(p)
+		b.WriteByte(' ')
+	}
+	return b.String()
+}
+
+func (s *Store) reindexAsset(assetID string) error {
+	a, err := s.GetAsset(assetID)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("store: reindex asset: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM assets_fts WHERE asset_id = ?`, assetID); err != nil {
+		return fmt.Errorf("store: reindex asset: %w", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO assets_fts(asset_id, text) VALUES(?, ?)`,
+		assetID, ftsText(a, a.Exif)); err != nil {
+		return fmt.Errorf("store: reindex asset: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: reindex asset: %w", err)
+	}
+	return nil
+}
+
+// GetAsset loads one asset together with its EXIF row.
+func (s *Store) GetAsset(id string) (*Asset, error) {
+	row := s.db.QueryRow(`SELECT `+assetSelectColumns+` FROM assets a WHERE a.id = ?`, id)
+	a, err := scanAsset(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get asset %q: %w", id, err)
+	}
+	ex, err := s.getExif(id)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return nil, err
+	}
+	a.Exif = ex
+	return a, nil
+}
+
+// GetAssetByPath loads an asset by its WebDAV-relative original path.
+func (s *Store) GetAssetByPath(origPath string) (*Asset, error) {
+	if origPath == "" {
+		return nil, ErrNotFound
+	}
+	row := s.db.QueryRow(`SELECT `+assetSelectColumns+` FROM assets a WHERE a.original_path = ?`, origPath)
+	a, err := scanAsset(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get asset by path: %w", err)
+	}
+	ex, err := s.getExif(a.ID)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return nil, err
+	}
+	a.Exif = ex
+	return a, nil
+}
+
+// GetAssetByChecksum finds an owner's non-trashed asset by base64 SHA-1.
+func (s *Store) GetAssetByChecksum(ownerID, checksum string) (*Asset, error) {
+	if checksum == "" {
+		return nil, ErrNotFound
+	}
+	row := s.db.QueryRow(`SELECT `+assetSelectColumns+` FROM assets a
+		WHERE a.owner_id = ? AND a.checksum = ? AND a.deleted_at IS NULL
+		ORDER BY a.created_at ASC LIMIT 1`, ownerID, checksum)
+	a, err := scanAsset(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get asset by checksum: %w", err)
+	}
+	ex, err := s.getExif(a.ID)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return nil, err
+	}
+	a.Exif = ex
+	return a, nil
+}
+
+// GetDeviceAssetIDs returns the ids a device already uploaded.
+func (s *Store) GetDeviceAssetIDs(ownerID, deviceID string) ([]string, error) {
+	rows, err := s.db.Query(`SELECT a.id FROM assets a
+		WHERE a.owner_id = ? AND a.device_id = ? AND a.deleted_at IS NULL`, ownerID, deviceID)
+	if err != nil {
+		return nil, fmt.Errorf("store: device asset ids: %w", err)
+	}
+	ids := make([]string, 0, 64)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: device asset ids: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("store: device asset ids: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("store: device asset ids: %w", err)
+	}
+	return ids, nil
+}
+
+// BulkCheckChecksums maps already-stored checksums to asset ids for upload
+// deduplication.
+func (s *Store) BulkCheckChecksums(ownerID string, checksums []string) (map[string]string, error) {
+	out := make(map[string]string, len(checksums))
+	if len(checksums) == 0 {
+		return out, nil
+	}
+	for start := 0; start < len(checksums); start += 200 {
+		end := start + 200
+		if end > len(checksums) {
+			end = len(checksums)
+		}
+		chunk := checksums[start:end]
+		q := `SELECT a.checksum, a.id FROM assets a
+			WHERE a.owner_id = ? AND a.deleted_at IS NULL AND a.checksum IN (` +
+			placeholders(len(chunk)) + `)`
+		args := append([]any{ownerID}, stringArgs(chunk)...)
+		rows, err := s.db.Query(q, args...)
+		if err != nil {
+			return nil, fmt.Errorf("store: bulk checksums: %w", err)
+		}
+		for rows.Next() {
+			var checksum, id string
+			if err := rows.Scan(&checksum, &id); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("store: bulk checksums: %w", err)
+			}
+			if _, seen := out[checksum]; !seen {
+				out[checksum] = id
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: bulk checksums: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return nil, fmt.Errorf("store: bulk checksums: %w", err)
+		}
+	}
+	return out, nil
+}
+
+// assetWhere translates an AssetFilter into a WHERE clause and arguments.
+func assetWhere(f AssetFilter) (string, []any) {
+	where := make([]string, 0, 12)
+	args := make([]any, 0, 12)
+	if f.OwnerID != "" {
+		where = append(where, "a.owner_id = ?")
+		args = append(args, f.OwnerID)
+	}
+	if f.AlbumID != "" {
+		where = append(where, `EXISTS (SELECT 1 FROM album_assets aa
+			WHERE aa.asset_id = a.id AND aa.album_id = ?)`)
+		args = append(args, f.AlbumID)
+	}
+	if f.PersonID != "" {
+		where = append(where, `EXISTS (SELECT 1 FROM asset_faces af
+			WHERE af.asset_id = a.id AND af.person_id = ? AND af.deleted_at IS NULL)`)
+		args = append(args, f.PersonID)
+	}
+	if f.Type != "" {
+		where = append(where, "a.type = ?")
+		args = append(args, f.Type)
+	}
+	if f.Visibility != "" {
+		where = append(where, "a.visibility = ?")
+		args = append(args, f.Visibility)
+	}
+	if f.IsFavorite != nil {
+		where = append(where, "a.is_favorite = ?")
+		args = append(args, b2i(*f.IsFavorite))
+	}
+	if f.IsTrashed != nil {
+		if *f.IsTrashed {
+			where = append(where, "a.deleted_at IS NOT NULL")
+		} else {
+			where = append(where, "a.deleted_at IS NULL")
+		}
+	}
+	for _, flt := range []struct {
+		col string
+		val string
+	}{
+		{"city", f.City},
+		{"country", f.Country},
+		{"make", f.Make},
+		{"model", f.Model},
+	} {
+		if flt.val == "" {
+			continue
+		}
+		where = append(where, `EXISTS (SELECT 1 FROM asset_exif e
+			WHERE e.asset_id = a.id AND e.`+flt.col+` = ?)`)
+		args = append(args, flt.val)
+	}
+	if f.TakenAfter != nil {
+		where = append(where, "a.file_created_at >= ?")
+		args = append(args, ts(*f.TakenAfter))
+	}
+	if f.TakenBefore != nil {
+		where = append(where, "a.file_created_at <= ?")
+		args = append(args, ts(*f.TakenBefore))
+	}
+	if q := strings.TrimSpace(f.Query); q != "" {
+		if match := ftsMatchQuery(q); match != "" {
+			where = append(where, `a.id IN (SELECT asset_id FROM assets_fts
+				WHERE assets_fts MATCH ?)`)
+			args = append(args, match)
+		} else {
+			where = append(where, "a.original_file_name LIKE ?")
+			args = append(args, "%"+q+"%")
+		}
+	}
+	if len(where) == 0 {
+		return "", nil
+	}
+	return " WHERE " + strings.Join(where, " AND "), args
+}
+
+// ftsMatchQuery turns free text into a safe FTS5 AND-of-prefixes expression.
+// Only letters and digits survive, so no FTS5 operator can leak through.
+func ftsMatchQuery(q string) string {
+	tokens := strings.FieldsFunc(q, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	parts := make([]string, 0, len(tokens))
+	for _, tok := range tokens {
+		if tok == "" {
+			continue
+		}
+		parts = append(parts, `"`+tok+`"*`)
+	}
+	return strings.Join(parts, " AND ")
+}
+
+// QueryAssets runs a filtered, paginated asset search. It returns the page and
+// the unpaginated total.
+func (s *Store) QueryAssets(f AssetFilter) ([]Asset, int, error) {
+	whereSQL, args := assetWhere(f)
+	var total int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM assets a`+whereSQL, args...).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("store: count assets: %w", err)
+	}
+	dir := orderDirection(f.Order)
+	q := `SELECT ` + assetSelectColumns + ` FROM assets a` + whereSQL +
+		` ORDER BY a.file_created_at ` + dir + `, a.id ` + dir + ` LIMIT ? OFFSET ?`
+	limit := -1
+	offset := 0
+	if f.Size > 0 {
+		limit = f.Size
+		if f.Page > 1 {
+			offset = (f.Page - 1) * f.Size
+		}
+	}
+	qargs := append(append([]any{}, args...), limit, offset)
+	rows, err := s.db.Query(q, qargs...)
+	if err != nil {
+		return nil, 0, fmt.Errorf("store: query assets: %w", err)
+	}
+	assets := make([]Asset, 0, 32)
+	for rows.Next() {
+		a, err := scanAsset(rows)
+		if err != nil {
+			rows.Close()
+			return nil, 0, fmt.Errorf("store: query assets: %w", err)
+		}
+		assets = append(assets, *a)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, 0, fmt.Errorf("store: query assets: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, 0, fmt.Errorf("store: query assets: %w", err)
+	}
+	if err := s.attachExif(assets); err != nil {
+		return nil, 0, err
+	}
+	return assets, total, nil
+}
+
+// UpdateAssetFields applies a partial asset edit. Only non-nil pointers are
+// written; any successful edit bumps update_id for sync.
+func (s *Store) UpdateAssetFields(ownerID, id string, isFav *bool, visibility *string, desc *string, lat, lon *float64, rating *int, dtOrig *time.Time) (*Asset, error) {
+	var owner string
+	err := s.db.QueryRow(`SELECT owner_id FROM assets WHERE id = ?`, id).Scan(&owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: update asset: %w", err)
+	}
+	if owner != ownerID {
+		return nil, ErrNotFound
+	}
+
+	sets := make([]string, 0, 4)
+	args := make([]any, 0, 6)
+	if isFav != nil {
+		sets = append(sets, "is_favorite = ?")
+		args = append(args, b2i(*isFav))
+	}
+	if visibility != nil {
+		sets = append(sets, "visibility = ?")
+		args = append(args, *visibility)
+	}
+	exifTouched := desc != nil || lat != nil || lon != nil || rating != nil || dtOrig != nil
+	if len(sets) > 0 {
+		sets = append(sets, "updated_at = ?", "update_id = ?")
+		args = append(args, ts(time.Now().UTC()), NewUpdateID(), ownerID, id)
+		res, err := s.db.Exec(`UPDATE assets SET `+strings.Join(sets, ", ")+
+			` WHERE owner_id = ? AND id = ?`, args...)
+		if err != nil {
+			return nil, fmt.Errorf("store: update asset: %w", err)
+		}
+		if err := s.requireAffected(res, "asset", id); err != nil {
+			return nil, err
+		}
+	}
+	if exifTouched {
+		if err := s.updateExifFields(id, desc, lat, lon, rating, dtOrig); err != nil {
+			return nil, err
+		}
+	}
+	if len(sets) == 0 && !exifTouched {
+		return s.GetAsset(id)
+	}
+	if err := s.reindexAsset(id); err != nil {
+		return nil, err
+	}
+	return s.GetAsset(id)
+}
+
+func (s *Store) updateExifFields(assetID string, desc *string, lat, lon *float64, rating *int, dtOrig *time.Time) error {
+	if _, err := s.db.Exec(`INSERT INTO asset_exif(asset_id, updated_at, update_id)
+		VALUES(?, ?, ?) ON CONFLICT(asset_id) DO NOTHING`,
+		assetID, ts(time.Now().UTC()), NewUpdateID()); err != nil {
+		return fmt.Errorf("store: ensure exif: %w", err)
+	}
+	sets := make([]string, 0, 6)
+	args := make([]any, 0, 8)
+	if desc != nil {
+		sets = append(sets, "description = ?")
+		args = append(args, *desc)
+	}
+	if lat != nil {
+		sets = append(sets, "latitude = ?")
+		args = append(args, *lat)
+	}
+	if lon != nil {
+		sets = append(sets, "longitude = ?")
+		args = append(args, *lon)
+	}
+	if rating != nil {
+		sets = append(sets, "rating = ?")
+		args = append(args, int64(*rating))
+	}
+	if dtOrig != nil {
+		sets = append(sets, "date_time_original = ?")
+		args = append(args, tsPtr(dtOrig))
+	}
+	sets = append(sets, "updated_at = ?", "update_id = ?")
+	args = append(args, ts(time.Now().UTC()), NewUpdateID(), assetID)
+	if _, err := s.db.Exec(`UPDATE asset_exif SET `+strings.Join(sets, ", ")+
+		` WHERE asset_id = ?`, args...); err != nil {
+		return fmt.Errorf("store: update exif %q: %w", assetID, err)
+	}
+	return nil
+}
+
+// TrashAssets soft-deletes assets so clients can restore them.
+func (s *Store) TrashAssets(ownerID string, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	now := time.Now().UTC()
+	for _, chunk := range chunkStrings(ids, 400) {
+		q := `UPDATE assets SET deleted_at = ?, updated_at = ?, update_id = ?
+			WHERE owner_id = ? AND deleted_at IS NULL AND id IN (` +
+			placeholders(len(chunk)) + `)`
+		args := append([]any{ts(now), ts(now), NewUpdateID(), ownerID}, stringArgs(chunk)...)
+		if _, err := s.db.Exec(q, args...); err != nil {
+			return fmt.Errorf("store: trash assets: %w", err)
+		}
+	}
+	return nil
+}
+
+// RestoreAssets clears the soft-delete marker.
+func (s *Store) RestoreAssets(ownerID string, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	now := time.Now().UTC()
+	for _, chunk := range chunkStrings(ids, 400) {
+		q := `UPDATE assets SET deleted_at = NULL, updated_at = ?, update_id = ?
+			WHERE owner_id = ? AND deleted_at IS NOT NULL AND id IN (` +
+			placeholders(len(chunk)) + `)`
+		args := append([]any{ts(now), NewUpdateID(), ownerID}, stringArgs(chunk)...)
+		if _, err := s.db.Exec(q, args...); err != nil {
+			return fmt.Errorf("store: restore assets: %w", err)
+		}
+	}
+	return nil
+}
+
+// HardDeleteAssets permanently removes assets, their derived rows, and writes
+// AssetDeleteV1 tombstones. It returns the deleted original paths.
+func (s *Store) HardDeleteAssets(ownerID string, ids []string) ([]string, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	type row struct{ id, path string }
+	found := make([]row, 0, len(ids))
+	for _, chunk := range chunkStrings(ids, 200) {
+		q := `SELECT id, original_path FROM assets WHERE owner_id = ? AND id IN (` +
+			placeholders(len(chunk)) + `)`
+		args := append([]any{ownerID}, stringArgs(chunk)...)
+		rows, err := s.db.Query(q, args...)
+		if err != nil {
+			return nil, fmt.Errorf("store: hard delete assets: %w", err)
+		}
+		for rows.Next() {
+			var r row
+			if err := rows.Scan(&r.id, &r.path); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("store: hard delete assets: %w", err)
+			}
+			found = append(found, r)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: hard delete assets: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return nil, fmt.Errorf("store: hard delete assets: %w", err)
+		}
+	}
+	if len(found) == 0 {
+		return nil, nil
+	}
+
+	now := time.Now().UTC()
+	deleted := make([]string, 0, len(found))
+	for _, chunk := range chunkRows(found, 100) {
+		idsChunk := make([]string, len(chunk))
+		paths := make([]string, len(chunk))
+		for i, r := range chunk {
+			idsChunk[i] = r.id
+			paths[i] = r.path
+		}
+		tx, err := s.db.Begin()
+		if err != nil {
+			return nil, fmt.Errorf("store: hard delete assets: %w", err)
+		}
+		in := placeholders(len(idsChunk))
+		args := stringArgs(idsChunk)
+		for _, stmt := range []string{
+			`DELETE FROM album_assets WHERE asset_id IN (` + in + `)`,
+			`DELETE FROM shared_link_assets WHERE asset_id IN (` + in + `)`,
+			`DELETE FROM asset_faces WHERE asset_id IN (` + in + `)`,
+			`DELETE FROM asset_exif WHERE asset_id IN (` + in + `)`,
+			`DELETE FROM assets_fts WHERE asset_id IN (` + in + `)`,
+			`DELETE FROM assets WHERE id IN (` + in + `)`,
+		} {
+			if _, err := tx.Exec(stmt, args...); err != nil {
+				tx.Rollback()
+				return nil, fmt.Errorf("store: hard delete assets: %w", err)
+			}
+		}
+		for _, id := range idsChunk {
+			if _, err := tx.Exec(`INSERT INTO sync_deletes
+				(entity_type, entity_id, parent_id, owner_id, deleted_at, update_id)
+				VALUES('AssetDeleteV1', ?, '', ?, ?, ?)
+				ON CONFLICT(entity_type, entity_id, parent_id) DO UPDATE SET
+					deleted_at = excluded.deleted_at, update_id = excluded.update_id`,
+				id, ownerID, ts(now), NewUpdateID()); err != nil {
+				tx.Rollback()
+				return nil, fmt.Errorf("store: asset tombstone: %w", err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, fmt.Errorf("store: hard delete assets: %w", err)
+		}
+		deleted = append(deleted, paths...)
+	}
+	return deleted, nil
+}
+
+// GetTimeBuckets groups an owner's assets into monthly timeline buckets.
+func (s *Store) GetTimeBuckets(ownerID, albumID string, isFav, isTrashed *bool, visibility, order string) ([]TimeBucket, error) {
+	filter, args := assetWhere(AssetFilter{
+		OwnerID:    ownerID,
+		AlbumID:    albumID,
+		IsFavorite: isFav,
+		IsTrashed:  isTrashed,
+		Visibility: visibility,
+	})
+	if filter == "" {
+		filter = " WHERE 1 = 1"
+	}
+	q := `SELECT COALESCE(strftime('%Y-%m-01T00:00:00.000Z', a.file_created_at), '') AS bucket,
+			COUNT(*)
+		FROM assets a` + filter + ` GROUP BY bucket ORDER BY bucket ` + orderDirection(order)
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: time buckets: %w", err)
+	}
+	buckets := make([]TimeBucket, 0, 24)
+	for rows.Next() {
+		var b TimeBucket
+		if err := rows.Scan(&b.TimeBucket, &b.Count); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: time buckets: %w", err)
+		}
+		if b.TimeBucket == "" {
+			continue
+		}
+		buckets = append(buckets, b)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("store: time buckets: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("store: time buckets: %w", err)
+	}
+	return buckets, nil
+}
+
+// GetTimeBucketAssets returns every asset of one monthly bucket.
+func (s *Store) GetTimeBucketAssets(ownerID, timeBucket, albumID string, isFav, isTrashed *bool, visibility, order string) ([]Asset, error) {
+	start, err := parseBucket(timeBucket)
+	if err != nil {
+		return nil, err
+	}
+	filter, args := assetWhere(AssetFilter{
+		OwnerID:    ownerID,
+		AlbumID:    albumID,
+		IsFavorite: isFav,
+		IsTrashed:  isTrashed,
+		Visibility: visibility,
+	})
+	and := " WHERE "
+	if filter != "" {
+		and = " AND "
+	}
+	filter += and + "a.file_created_at >= ? AND a.file_created_at < ?"
+	args = append(args, ts(start), ts(start.AddDate(0, 1, 0)))
+	dir := orderDirection(order)
+	q := `SELECT ` + assetSelectColumns + ` FROM assets a` + filter +
+		` ORDER BY a.file_created_at ` + dir + `, a.id ` + dir
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: time bucket assets: %w", err)
+	}
+	assets := make([]Asset, 0, 64)
+	for rows.Next() {
+		a, err := scanAsset(rows)
+		if err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: time bucket assets: %w", err)
+		}
+		assets = append(assets, *a)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("store: time bucket assets: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("store: time bucket assets: %w", err)
+	}
+	if err := s.attachExif(assets); err != nil {
+		return nil, err
+	}
+	return assets, nil
+}
+
+func parseBucket(bucket string) (time.Time, error) {
+	bucket = strings.TrimSpace(bucket)
+	if bucket == "" {
+		return time.Time{}, errors.New("store: empty time bucket")
+	}
+	if len(bucket) == 7 {
+		t, err := time.Parse("2006-01", bucket)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("store: parse time bucket %q: %w", bucket, err)
+		}
+		return t.UTC(), nil
+	}
+	return parseTime(bucket)
+}
+
+// GetMapMarkers returns assets with GPS coordinates.
+func (s *Store) GetMapMarkers(ownerID string, isFav *bool) ([]MapMarker, error) {
+	where := []string{"a.deleted_at IS NULL", "e.latitude IS NOT NULL", "e.longitude IS NOT NULL"}
+	args := make([]any, 0, 3)
+	if ownerID != "" {
+		where = append(where, "a.owner_id = ?")
+		args = append(args, ownerID)
+	}
+	if isFav != nil {
+		where = append(where, "a.is_favorite = ?")
+		args = append(args, b2i(*isFav))
+	}
+	rows, err := s.db.Query(`SELECT a.id, e.latitude, e.longitude, e.city, e.state, e.country
+		FROM assets a JOIN asset_exif e ON e.asset_id = a.id
+		WHERE `+strings.Join(where, " AND ")+`
+		ORDER BY a.file_created_at DESC`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: map markers: %w", err)
+	}
+	markers := make([]MapMarker, 0, 128)
+	for rows.Next() {
+		var m MapMarker
+		if err := rows.Scan(&m.AssetID, &m.Lat, &m.Lon, &m.City, &m.State, &m.Country); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: map markers: %w", err)
+		}
+		markers = append(markers, m)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("store: map markers: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("store: map markers: %w", err)
+	}
+	return markers, nil
+}
+
+// GetDistinctCities returns one synthetic asset per city grouping. Its ID is
+// empty, Exif carries the location and SizeBytes carries the asset count, which
+// is all /api/search/cities needs without a dedicated model.
+func (s *Store) GetDistinctCities(ownerID string) ([]Asset, error) {
+	rows, err := s.db.Query(`SELECT e.city, e.state, e.country, COUNT(*)
+		FROM assets a JOIN asset_exif e ON e.asset_id = a.id
+		WHERE a.owner_id = ? AND a.deleted_at IS NULL AND e.city <> ''
+		GROUP BY e.city, e.state, e.country
+		ORDER BY COUNT(*) DESC, e.city ASC`, ownerID)
+	if err != nil {
+		return nil, fmt.Errorf("store: distinct cities: %w", err)
+	}
+	cities := make([]Asset, 0, 16)
+	for rows.Next() {
+		var (
+			city, state, country string
+			count                int64
+		)
+		if err := rows.Scan(&city, &state, &country, &count); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: distinct cities: %w", err)
+		}
+		cities = append(cities, Asset{
+			OwnerID:   ownerID,
+			SizeBytes: count,
+			Exif:      &AssetExif{City: city, State: state, Country: country},
+		})
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("store: distinct cities: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("store: distinct cities: %w", err)
+	}
+	return cities, nil
+}
+
+// GetExistingPathMap indexes stored assets by original path for the scanner.
+func (s *Store) GetExistingPathMap() (map[string]PathMeta, error) {
+	rows, err := s.db.Query(`SELECT id, original_path, size_bytes, file_modified_at,
+			encoded_video_path
+		FROM assets WHERE original_path <> ''`)
+	if err != nil {
+		return nil, fmt.Errorf("store: existing path map: %w", err)
+	}
+	out := make(map[string]PathMeta, 1024)
+	for rows.Next() {
+		var (
+			id, path, encoded, modified string
+			size                        int64
+		)
+		if err := rows.Scan(&id, &path, &size, &modified, &encoded); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: existing path map: %w", err)
+		}
+		at, err := parseTime(modified)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		out[path] = PathMeta{ID: id, SizeBytes: size, FileModifiedAt: at, EncodedVideoPath: encoded}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("store: existing path map: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("store: existing path map: %w", err)
+	}
+	return out, nil
+}
+
+// UpdateEncodedVideoPath records a pre-encoded video location.
+func (s *Store) UpdateEncodedVideoPath(assetID, encPath string) error {
+	res, err := s.db.Exec(`UPDATE assets SET encoded_video_path = ?, updated_at = ?, update_id = ?
+		WHERE id = ?`, encPath, ts(time.Now().UTC()), NewUpdateID(), assetID)
+	if err != nil {
+		return fmt.Errorf("store: update encoded video path: %w", err)
+	}
+	return s.requireAffected(res, "asset", assetID)
+}
+
+// UpdateThumbhashAndDims stores a freshly computed ThumbHash and dimensions.
+func (s *Store) UpdateThumbhashAndDims(assetID, thumbhash string, w, h int) error {
+	res, err := s.db.Exec(`UPDATE assets SET thumbhash = ?, width = ?, height = ?,
+		updated_at = ?, update_id = ? WHERE id = ?`,
+		thumbhash, w, h, ts(time.Now().UTC()), NewUpdateID(), assetID)
+	if err != nil {
+		return fmt.Errorf("store: update thumbhash: %w", err)
+	}
+	return s.requireAffected(res, "asset", assetID)
+}
+
+func chunkStrings(vals []string, size int) [][]string {
+	if size <= 0 {
+		size = 100
+	}
+	out := make([][]string, 0, len(vals)/size+1)
+	for start := 0; start < len(vals); start += size {
+		end := start + size
+		if end > len(vals) {
+			end = len(vals)
+		}
+		out = append(out, vals[start:end])
+	}
+	return out
+}
+
+func chunkRows[T any](rows []T, size int) [][]T {
+	if size <= 0 {
+		size = 100
+	}
+	out := make([][]T, 0, len(rows)/size+1)
+	for start := 0; start < len(rows); start += size {
+		end := start + size
+		if end > len(rows) {
+			end = len(rows)
+		}
+		out = append(out, rows[start:end])
+	}
+	return out
+}

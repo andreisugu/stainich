@@ -1,0 +1,260 @@
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+var personColumns = []string{
+	"id", "owner_id", "name", "birth_date", "is_hidden", "is_favorite",
+	"color", "face_asset_id", "created_at", "updated_at", "update_id",
+}
+
+var personSelectColumns = withPrefix("p.", personColumns)
+
+var personUpsertSQL = buildUpsertSQL("people", personColumns, "id", "created_at")
+
+var faceColumns = []string{
+	"id", "asset_id", "person_id", "owner_id", "image_width", "image_height",
+	"bounding_box_x1", "bounding_box_y1", "bounding_box_x2", "bounding_box_y2",
+	"source_type", "is_visible", "deleted_at", "updated_at", "update_id",
+}
+
+var faceSelectColumns = withPrefix("f.", faceColumns)
+
+var faceUpsertSQL = buildUpsertSQL("asset_faces", faceColumns, "id")
+
+func scanPerson(sc rowScanner) (*Person, error) {
+	var (
+		p         Person
+		birth     sql.NullString
+		hidden    int
+		favorite  int
+		faceAsset sql.NullString
+		createdAt string
+		updatedAt string
+	)
+	if err := sc.Scan(&p.ID, &p.OwnerID, &p.Name, &birth, &hidden, &favorite,
+		&p.Color, &faceAsset, &createdAt, &updatedAt, &p.UpdateID); err != nil {
+		return nil, err
+	}
+	p.IsHidden = i2b(hidden)
+	p.IsFavorite = i2b(favorite)
+	p.FaceAssetID = strPtr(faceAsset)
+	var err error
+	if p.BirthDate, err = nullTime(birth); err != nil {
+		return nil, err
+	}
+	if p.CreatedAt, err = parseTime(createdAt); err != nil {
+		return nil, err
+	}
+	if p.UpdatedAt, err = parseTime(updatedAt); err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+func personArgs(p *Person) []any {
+	return []any{
+		p.ID, p.OwnerID, p.Name, tsPtr(p.BirthDate), b2i(p.IsHidden),
+		b2i(p.IsFavorite), p.Color, nullStr(p.FaceAssetID), ts(p.CreatedAt),
+		ts(p.UpdatedAt), p.UpdateID,
+	}
+}
+
+func scanFace(sc rowScanner) (*AssetFace, error) {
+	var (
+		f         AssetFace
+		personID  sql.NullString
+		visible   int
+		deletedAt sql.NullString
+		updatedAt string
+	)
+	if err := sc.Scan(&f.ID, &f.AssetID, &personID, &f.OwnerID, &f.ImageWidth,
+		&f.ImageHeight, &f.BoundingBoxX1, &f.BoundingBoxY1, &f.BoundingBoxX2,
+		&f.BoundingBoxY2, &f.SourceType, &visible, &deletedAt, &updatedAt,
+		&f.UpdateID); err != nil {
+		return nil, err
+	}
+	f.PersonID = strPtr(personID)
+	f.IsVisible = i2b(visible)
+	var err error
+	if f.DeletedAt, err = nullTime(deletedAt); err != nil {
+		return nil, err
+	}
+	if f.UpdatedAt, err = parseTime(updatedAt); err != nil {
+		return nil, err
+	}
+	return &f, nil
+}
+
+func faceArgs(f *AssetFace) []any {
+	return []any{
+		f.ID, f.AssetID, nullStr(f.PersonID), f.OwnerID, f.ImageWidth,
+		f.ImageHeight, f.BoundingBoxX1, f.BoundingBoxY1, f.BoundingBoxX2,
+		f.BoundingBoxY2, f.SourceType, b2i(f.IsVisible), tsPtr(f.DeletedAt),
+		ts(f.UpdatedAt), f.UpdateID,
+	}
+}
+
+// UpsertPerson inserts or updates an imported or manually created person.
+func (s *Store) UpsertPerson(p *Person) error {
+	if p == nil {
+		return errors.New("store: nil person")
+	}
+	if p.ID == "" {
+		p.ID = NewUUIDv4()
+	}
+	if p.OwnerID == "" {
+		return errors.New("store: person requires an owner")
+	}
+	now := time.Now().UTC()
+	if p.CreatedAt.IsZero() {
+		p.CreatedAt = now
+	}
+	if p.UpdatedAt.IsZero() {
+		p.UpdatedAt = now
+	}
+	if p.UpdateID == "" {
+		p.UpdateID = NewUpdateID()
+	}
+	if _, err := s.db.Exec(personUpsertSQL, personArgs(p)...); err != nil {
+		return fmt.Errorf("store: upsert person %q: %w", p.ID, err)
+	}
+	return nil
+}
+
+// UpsertAssetFace inserts or updates a face bounding box.
+func (s *Store) UpsertAssetFace(f *AssetFace) error {
+	if f == nil {
+		return errors.New("store: nil face")
+	}
+	if f.ID == "" {
+		f.ID = NewUUIDv4()
+	}
+	if f.AssetID == "" || f.OwnerID == "" {
+		return errors.New("store: face requires asset and owner ids")
+	}
+	if f.UpdatedAt.IsZero() {
+		f.UpdatedAt = time.Now().UTC()
+	}
+	if f.UpdateID == "" {
+		f.UpdateID = NewUpdateID()
+	}
+	if _, err := s.db.Exec(faceUpsertSQL, faceArgs(f)...); err != nil {
+		return fmt.Errorf("store: upsert face %q: %w", f.ID, err)
+	}
+	return nil
+}
+
+// ListPeople returns an owner's people, optionally including hidden ones.
+func (s *Store) ListPeople(ownerID string, withHidden bool) ([]Person, error) {
+	where := "p.owner_id = ?"
+	args := []any{ownerID}
+	if !withHidden {
+		where += " AND p.is_hidden = 0"
+	}
+	rows, err := s.db.Query(`SELECT `+personSelectColumns+` FROM people p
+		WHERE `+where+` ORDER BY p.name ASC, p.id ASC`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: list people: %w", err)
+	}
+	people := make([]Person, 0, 16)
+	for rows.Next() {
+		p, err := scanPerson(rows)
+		if err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: list people: %w", err)
+		}
+		people = append(people, *p)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("store: list people: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("store: list people: %w", err)
+	}
+	return people, nil
+}
+
+// GetPerson loads one person.
+func (s *Store) GetPerson(ownerID, id string) (*Person, error) {
+	row := s.db.QueryRow(`SELECT `+personSelectColumns+` FROM people p
+		WHERE p.owner_id = ? AND p.id = ?`, ownerID, id)
+	p, err := scanPerson(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get person %q: %w", id, err)
+	}
+	return p, nil
+}
+
+// UpdatePerson edits a person's name, hidden flag, or favorite flag.
+func (s *Store) UpdatePerson(ownerID, id string, name *string, isHidden, isFav *bool) (*Person, error) {
+	sets := make([]string, 0, 5)
+	args := make([]any, 0, 6)
+	if name != nil {
+		sets = append(sets, "name = ?")
+		args = append(args, *name)
+	}
+	if isHidden != nil {
+		sets = append(sets, "is_hidden = ?")
+		args = append(args, b2i(*isHidden))
+	}
+	if isFav != nil {
+		sets = append(sets, "is_favorite = ?")
+		args = append(args, b2i(*isFav))
+	}
+	if len(sets) == 0 {
+		return s.GetPerson(ownerID, id)
+	}
+	sets = append(sets, "updated_at = ?", "update_id = ?")
+	args = append(args, ts(time.Now().UTC()), NewUpdateID(), ownerID, id)
+	res, err := s.db.Exec(`UPDATE people SET `+strings.Join(sets, ", ")+
+		` WHERE owner_id = ? AND id = ?`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: update person: %w", err)
+	}
+	if err := s.requireAffected(res, "person", id); err != nil {
+		return nil, err
+	}
+	return s.GetPerson(ownerID, id)
+}
+
+// GetPersonAssets returns the non-trashed assets a person appears in.
+func (s *Store) GetPersonAssets(ownerID, personID string) ([]Asset, error) {
+	rows, err := s.db.Query(`SELECT DISTINCT `+assetSelectColumns+`
+		FROM assets a JOIN asset_faces f ON f.asset_id = a.id
+		WHERE f.person_id = ? AND f.deleted_at IS NULL
+		  AND a.owner_id = ? AND a.deleted_at IS NULL
+		ORDER BY a.file_created_at ASC, a.id ASC`, personID, ownerID)
+	if err != nil {
+		return nil, fmt.Errorf("store: person assets: %w", err)
+	}
+	assets := make([]Asset, 0, 32)
+	for rows.Next() {
+		a, err := scanAsset(rows)
+		if err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: person assets: %w", err)
+		}
+		assets = append(assets, *a)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("store: person assets: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("store: person assets: %w", err)
+	}
+	if err := s.attachExif(assets); err != nil {
+		return nil, err
+	}
+	return assets, nil
+}
