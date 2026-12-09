@@ -418,7 +418,7 @@ func formatDiskSize(n uint64) string {
 	}
 	units := []string{"KiB", "MiB", "GiB", "TiB", "PiB"}
 	value := float64(n)
-	i := 0
+	i := -1
 	for value >= unit && i < len(units)-1 {
 		value /= unit
 		i++
