@@ -13,7 +13,8 @@
 
 ## Official Immich v3.4.2 Mobile App Contract
 Reference official Immich v3.4.2 TypeScript DTOs & controllers live in `docs/immich-v3.4.2-ref/`.
-- **Version:** `GET /api/server/version` -> `{"major":3,"minor":4,"patch":2,"prerelease":null,"featureLevel":2}`
+- **Version:** `GET /api/server/version` -> `{"major":3,"minor":4,"patch":2,"prerelease":null,"featureLevel":1}`. The level is Immich's `ServerFeatureLevel`, not the release version: `1` is password login, `2` is passkeys. PicLite has no `/.well-known/webauthn` or passkey routes, so it advertises `1`; `TestAdvertisedCapabilitiesHaveRoutes` fails if the level and the registered passkey routes disagree.
+- **Capability advert:** `GET /api/server/features` reports `duplicateDetection: true` because `POST /api/assets/bulk-upload-check` answers `accept`/`reject` with `reason: duplicate` per asset, and the mobile app uses that flag to run the check before uploading. It does not mean near-duplicate grouping exists; there is no `/api/duplicates` endpoint. Faces, smart search, OCR, OAuth, email and sidecars stay `false`.
 - **Auth:** `POST /api/auth/login` (accepts bcrypt hashes imported directly from Immich Postgres OR bcrypt hashes created by PicLite!), Bearer `Authorization: Bearer <token>`, `x-api-key`, AND `immich_access_token` cookie!
 - **Sync Stream v2 (`POST /api/sync/stream`):**
   - Response header: `Content-Type: application/jsonlines+json`

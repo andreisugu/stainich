@@ -90,6 +90,12 @@ func (h *Handler) handleServerConfig(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleServerFeatures advertises what the routes behind each flag implement.
+// duplicateDetection is the SHA-1 upload check, not near-duplicate grouping:
+// the mobile app reads it to decide whether to call
+// POST /api/assets/bulk-upload-check before sending bytes, which is exactly
+// what PicLite answers. With it false a re-backup uploads every file in full
+// only for the server to discard the duplicate.
 func (h *Handler) handleServerFeatures(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"passwordLogin":       true,
@@ -99,7 +105,7 @@ func (h *Handler) handleServerFeatures(w http.ResponseWriter, r *http.Request) {
 		"backups":             true,
 		"facialRecognition":   false,
 		"smartSearch":         false,
-		"duplicateDetection":  false,
+		"duplicateDetection":  true,
 		"configFile":          false,
 		"reverseGeocoding":    false,
 		"importFaces":         false,

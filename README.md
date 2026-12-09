@@ -57,10 +57,17 @@ and no external assets.
 
 ## Limits, stated plainly
 
-- **No machine learning.** Facial recognition, CLIP-style smart search,
-  duplicate detection and OCR are not implemented; `/api/server/features`
-  reports them as unavailable so the app hides them. Face and people records
-  imported from Immich are stored and served as metadata only.
+- **No machine learning.** Facial recognition, CLIP-style smart search, OCR and
+  near-duplicate grouping are not implemented; `/api/server/features` reports
+  them as unavailable so the app hides them. Face and people records imported
+  from Immich are stored and served as metadata only. Upload deduplication is
+  exact and checksum-based: the same bytes are never stored or transferred
+  twice, and `duplicateDetection` is advertised so the app checks before
+  sending a re-backup. There is no `/api/duplicates` grouping endpoint.
+- **Password login only.** The version endpoint advertises feature level 1
+  (`ServerFeatureLevel.Password` in Immich's terms). Passkeys are not
+  implemented, so level 2 is never claimed; a regression test fails the build if
+  the level and the registered passkey routes disagree.
 - **No transcoding.** There is no ffmpeg and no HLS. Videos play as stored; a
   separate pre-encoded tree (`encoded_video_prefix`) is served when present.
   Nothing is converted on demand.
@@ -173,10 +180,11 @@ piclite version
 2. Enter your `public_url` (for example `https://photos.example.com`) as the
    server address. Do not append `/api`.
 3. Log in with the email and password created by `piclite user add`.
-4. The app reads `/api/server/features` and hides faces, smart search and
-   duplicate detection because PicLite reports them as off. The core flow -
-   timeline, albums, upload and backup, trash, shared links - is served by the
-   routes listed above.
+4. The app reads `/api/server/features`: faces and smart search stay hidden
+   because PicLite reports them as off, while duplicate detection is on, so the
+   app runs its pre-upload check and a re-backup only sends checksums for files
+   the server already has. The core flow - timeline, albums, upload and backup,
+   trash, shared links - is served by the routes listed above.
 
 The contract is pinned by `TestImmichV342MobileConformance`, which drives a real
 HTTP server, a real SQLite file and an in-memory WebDAV server rather than

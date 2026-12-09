@@ -384,8 +384,8 @@ func TestImmichV342MobileConformance(t *testing.T) {
 		if version["major"] != float64(3) || version["minor"] != float64(4) || version["patch"] != float64(2) {
 			t.Fatalf("version = %#v", version)
 		}
-		if version["featureLevel"] != float64(2) {
-			t.Fatalf("featureLevel = %#v", version["featureLevel"])
+		if version["featureLevel"] != float64(ServerFeatureLevelPassword) {
+			t.Fatalf("featureLevel = %#v, want %d (no passkey routes)", version["featureLevel"], ServerFeatureLevelPassword)
 		}
 		resp, _ = w5Do(t, http.MethodGet, server.URL+"/api/server/features", "", nil, nil)
 		w5RequireStatus(t, "features", resp, http.StatusOK)
@@ -447,6 +447,11 @@ func TestImmichV342MobileConformance(t *testing.T) {
 		if duplicate["status"] != "duplicate" || duplicate["id"] != assetID {
 			t.Fatalf("duplicate response = %#v", duplicate)
 		}
+		// The point of the pre-upload check: the second payload is discarded
+		// without another WebDAV write or asset row.
+		if got := mock.countSuffix("photo.jpg"); got != 1 {
+			t.Fatalf("duplicate upload wrote the file again: %d copies", got)
+		}
 	})
 
 	t.Run("bulk upload check", func(t *testing.T) {
@@ -458,12 +463,19 @@ func TestImmichV342MobileConformance(t *testing.T) {
 				{"id": "fresh-item", "checksum": base64.StdEncoding.EncodeToString(otherSum[:])},
 			}}, nil)
 		w5RequireStatus(t, "bulk check", resp, http.StatusOK)
+		// AssetBulkUploadCheckResponseDto: one result per input, in order,
+		// echoing id. A reject carries reason + assetId; an accept carries
+		// neither, which is what the client's optional fields expect.
 		results := w5DecodeMap(t, body)["results"].([]any)
 		if len(results) != 3 {
 			t.Fatalf("bulk check results = %#v", results)
 		}
-		for _, raw := range results {
+		wantIDs := []string{"base64-item", "hex-item", "fresh-item"}
+		for i, raw := range results {
 			item := raw.(map[string]any)
+			if item["id"] != wantIDs[i] {
+				t.Fatalf("result %d id = %#v, want %q", i, item["id"], wantIDs[i])
+			}
 			switch item["id"] {
 			case "base64-item", "hex-item":
 				if item["action"] != "reject" || item["assetId"] != assetID || item["reason"] != "duplicate" {
@@ -472,6 +484,12 @@ func TestImmichV342MobileConformance(t *testing.T) {
 			case "fresh-item":
 				if item["action"] != "accept" {
 					t.Fatalf("fresh result = %#v", item)
+				}
+				if _, ok := item["reason"]; ok {
+					t.Fatalf("accept result carries a reason: %#v", item)
+				}
+				if _, ok := item["assetId"]; ok {
+					t.Fatalf("accept result carries an assetId: %#v", item)
 				}
 			}
 		}

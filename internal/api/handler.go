@@ -7,6 +7,42 @@ import (
 	"strings"
 )
 
+// routeMux records every pattern registered on the API mux. The capability
+// tests use the inventory to prove that each advertised feature has a route
+// behind it, instead of trusting a constant that can drift.
+type routeMux struct {
+	*http.ServeMux
+	patterns []string
+}
+
+func newRouteMux() *routeMux {
+	return &routeMux{ServeMux: http.NewServeMux()}
+}
+
+func (m *routeMux) HandleFunc(pattern string, handler func(http.ResponseWriter, *http.Request)) {
+	m.patterns = append(m.patterns, pattern)
+	m.ServeMux.HandleFunc(pattern, handler)
+}
+
+func (m *routeMux) hasPattern(pattern string) bool {
+	for _, registered := range m.patterns {
+		if registered == pattern {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *routeMux) patternContains(substr string) []string {
+	var out []string
+	for _, registered := range m.patterns {
+		if strings.Contains(registered, substr) {
+			out = append(out, registered)
+		}
+	}
+	return out
+}
+
 // New constructs the PicLite HTTP handler and registers every Immich v3.4.2
 // compatible route plus the PicLite admin endpoints.
 func New(deps Deps) *Handler {
@@ -18,7 +54,7 @@ func New(deps Deps) *Handler {
 		thumbs:  deps.Thumbs,
 		scan:    deps.Scanner,
 		webUI:   deps.WebUI,
-		mux:     http.NewServeMux(),
+		mux:     newRouteMux(),
 	}
 	h.registerRoutes()
 	return h

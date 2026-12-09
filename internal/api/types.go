@@ -20,11 +20,24 @@ import (
 
 // ServerVersion is the Immich API compatibility target.
 const (
-	ImmichMajor        = 3
-	ImmichMinor        = 4
-	ImmichPatch        = 2
-	ImmichFeatureLevel = 2
+	ImmichMajor = 3
+	ImmichMinor = 4
+	ImmichPatch = 2
+	// ImmichFeatureLevel is what /server/version advertises. It is not the
+	// release version: clients use it to decide which optional endpoint
+	// families exist. PicLite has no passkey/WebAuthn routes, so the honest
+	// value is the password-login level. Raising it to
+	// ServerFeatureLevelPasskeys without registering those routes makes the
+	// app offer a login method the server cannot answer; the guard in
+	// capabilities_test.go fails in that case.
+	ImmichFeatureLevel = ServerFeatureLevelPassword
 	PicLiteVersion     = "1.0.0"
+)
+
+// Server feature levels from docs/immich-v3.4.2-ref/enum.ts (ServerFeatureLevel).
+const (
+	ServerFeatureLevelPassword = 1
+	ServerFeatureLevelPasskeys = 2
 )
 
 // Deps wires the concrete services into Handler.
@@ -48,7 +61,7 @@ type Handler struct {
 	thumbs  *media.ThumbCache
 	scan    *scanner.Scanner
 	webUI   http.Handler
-	mux     *http.ServeMux
+	mux     *routeMux
 }
 
 // AuthContext represents an authenticated caller (session, API key, or shared link).
