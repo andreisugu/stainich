@@ -55,9 +55,15 @@ type syncEnvelope struct {
 	Ack  string `json:"ack"`
 }
 
+// syncFlushEvery is the number of streamed entities between network flushes.
+// Flushing every line costs one write syscall per asset and turns a 221k-row
+// sync into minutes of syscall and packet overhead.
+const syncFlushEvery = 64
+
 type syncStream struct {
-	enc *json.Encoder
-	fl  http.Flusher
+	enc    *json.Encoder
+	fl     http.Flusher
+	unsent int
 }
 
 func newSyncStream(w http.ResponseWriter) *syncStream {
@@ -73,10 +79,20 @@ func (s *syncStream) emit(entityType, updateID string, data any) error {
 	}); err != nil {
 		return err
 	}
+	s.unsent++
+	if s.unsent >= syncFlushEvery {
+		s.flush()
+	}
+	return nil
+}
+
+// flush hands buffered lines to the network. emit calls it on a cadence and
+// the handler calls it once more before the stream ends.
+func (s *syncStream) flush() {
+	s.unsent = 0
 	if s.fl != nil {
 		s.fl.Flush()
 	}
-	return nil
 }
 
 // ---- Sync ack endpoints ----
@@ -228,6 +244,7 @@ func (h *Handler) handleSyncStream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = out.emit("SyncCompleteV1", store.NewUpdateID(), struct{}{})
+		out.flush()
 		return
 	}
 
@@ -247,6 +264,7 @@ func (h *Handler) handleSyncStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_ = out.emit("SyncCompleteV1", store.NewUpdateID(), struct{}{})
+	out.flush()
 }
 
 func (h *Handler) streamSyncType(out *syncStream, ownerID, reqType string, acks map[string]string) error {

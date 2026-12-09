@@ -172,12 +172,17 @@ func (s *Store) ListAssetsAfter(ownerID, afterUpdateID string, limit int) ([]Ass
 	return assets, nil
 }
 
+// listAssetExifsAfterSQL pages the EXIF stream. It is a package variable so the
+// plan test can pin the join order SQLite must use.
+var listAssetExifsAfterSQL = `SELECT ` + exifSelectColumns + `
+	FROM asset_exif e INDEXED BY idx_asset_exif_update
+	JOIN assets a ON a.id = e.asset_id
+	WHERE a.owner_id = ? AND e.update_id > ?
+	ORDER BY e.update_id ASC LIMIT ?`
+
 // ListAssetExifsAfter streams an owner's changed EXIF rows.
 func (s *Store) ListAssetExifsAfter(ownerID, afterUpdateID string, limit int) ([]AssetExif, error) {
-	rows, err := s.reader().Query(`SELECT `+exifSelectColumns+`
-		FROM asset_exif e JOIN assets a ON a.id = e.asset_id
-		WHERE a.owner_id = ? AND e.update_id > ?
-		ORDER BY e.update_id ASC LIMIT ?`, ownerID, afterUpdateID, limitOrAll(limit))
+	rows, err := s.reader().Query(listAssetExifsAfterSQL, ownerID, afterUpdateID, limitOrAll(limit))
 	if err != nil {
 		return nil, fmt.Errorf("store: list exifs after: %w", err)
 	}

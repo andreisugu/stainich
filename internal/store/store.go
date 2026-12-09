@@ -349,6 +349,7 @@ var schemaStatements = []string{
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_assets_owner ON assets(owner_id, file_created_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_assets_owner_update ON assets(owner_id, update_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_assets_owner_usage ON assets(owner_id, deleted_at, type, size_bytes)`,
 	`CREATE INDEX IF NOT EXISTS idx_assets_checksum ON assets(owner_id, checksum)`,
 	`CREATE INDEX IF NOT EXISTS idx_assets_device ON assets(owner_id, device_id)`,
 	`DROP INDEX IF EXISTS idx_assets_timeline_bucket`,
@@ -801,15 +802,19 @@ func (s *Store) GetStats(ownerID string) (Stats, error) {
 	return st, nil
 }
 
-// GetUserUsage returns the non-trashed photo/video counts and byte totals of a
-// single user.
-func (s *Store) GetUserUsage(userID string) (photos, videos, photoBytes, videoBytes int64, err error) {
-	err = s.reader().QueryRow(`SELECT
+// userUsageSQL feeds the storage widgets and the auth-user sync entity. It is
+// a package variable so the plan test can pin the covering index.
+var userUsageSQL = `SELECT
 			COALESCE(SUM(CASE WHEN type = 'IMAGE' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN type = 'VIDEO' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN type = 'IMAGE' THEN size_bytes ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN type = 'VIDEO' THEN size_bytes ELSE 0 END), 0)
-		FROM assets WHERE owner_id = ? AND deleted_at IS NULL`, userID).
+		FROM assets WHERE owner_id = ? AND deleted_at IS NULL`
+
+// GetUserUsage returns the non-trashed photo/video counts and byte totals of a
+// single user.
+func (s *Store) GetUserUsage(userID string) (photos, videos, photoBytes, videoBytes int64, err error) {
+	err = s.reader().QueryRow(userUsageSQL, userID).
 		Scan(&photos, &videos, &photoBytes, &videoBytes)
 	if err != nil {
 		return 0, 0, 0, 0, fmt.Errorf("store: user usage: %w", err)
