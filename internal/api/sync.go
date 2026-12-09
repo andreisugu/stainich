@@ -252,9 +252,9 @@ func (h *Handler) handleSyncStream(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) streamSyncType(out *syncStream, ownerID, reqType string, acks map[string]string) error {
 	switch reqType {
 	case "AuthUsersV1":
-		return h.streamAuthUsers(out, false, acks)
+		return h.streamAuthUsers(out, ownerID, false, acks)
 	case "AuthUsersV2":
-		return h.streamAuthUsers(out, true, acks)
+		return h.streamAuthUsers(out, ownerID, true, acks)
 	case "UsersV1":
 		return h.streamUsers(out, acks)
 	case "AssetsV2":
@@ -282,12 +282,12 @@ func (h *Handler) streamSyncType(out *syncStream, ownerID, reqType string, acks 
 	}
 }
 
-func (h *Handler) streamAuthUsers(out *syncStream, v2 bool, acks map[string]string) error {
+func (h *Handler) streamAuthUsers(out *syncStream, userID string, v2 bool, acks map[string]string) error {
 	entityType := "AuthUserV1"
 	if v2 {
 		entityType = "AuthUserV2"
 	}
-	users, err := h.st.ListUsersAfter(checkpointUpdateID(acks, entityType))
+	users, err := h.st.ListUserAfter(userID, checkpointUpdateID(acks, entityType))
 	if err != nil {
 		return err
 	}

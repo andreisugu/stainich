@@ -118,6 +118,33 @@ func (s *Store) ListUsersAfter(afterUpdateID string) ([]User, error) {
 	return users, nil
 }
 
+// ListUserAfter streams one user's changes after the cursor. Immich scopes
+// AuthUserV1/V2 to the authenticated user, never to the whole user table.
+func (s *Store) ListUserAfter(userID, afterUpdateID string) ([]User, error) {
+	rows, err := s.reader().Query(`SELECT `+userSelectColumns+` FROM users u
+		WHERE u.id = ? AND u.update_id > ? ORDER BY u.update_id ASC`, userID, afterUpdateID)
+	if err != nil {
+		return nil, fmt.Errorf("store: list user after: %w", err)
+	}
+	users := make([]User, 0, 1)
+	for rows.Next() {
+		u, err := scanUser(rows)
+		if err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: list user after: %w", err)
+		}
+		users = append(users, *u)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("store: list user after: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("store: list user after: %w", err)
+	}
+	return users, nil
+}
+
 // ListAssetsAfter streams an owner's changed assets, tombstones included.
 func (s *Store) ListAssetsAfter(ownerID, afterUpdateID string, limit int) ([]Asset, error) {
 	rows, err := s.reader().Query(`SELECT `+assetSelectColumns+` FROM assets a

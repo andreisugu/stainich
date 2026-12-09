@@ -727,7 +727,12 @@ func TestImmichV342MobileConformance(t *testing.T) {
 
 	// ---- sync stream ------------------------------------------------------
 	t.Run("sync", func(t *testing.T) {
-		resp, body := w5DoJSON(t, http.MethodPost, server.URL+"/api/sync/stream", token,
+		// A second account must not leak into the caller's auth-user stream.
+		resp, body := w5DoJSON(t, http.MethodPost, server.URL+"/api/admin/users", token,
+			map[string]any{"email": "other@example.com", "password": "password123", "name": "Other"}, nil)
+		w5RequireStatus(t, "create other user", resp, http.StatusCreated, http.StatusOK)
+
+		resp, body = w5DoJSON(t, http.MethodPost, server.URL+"/api/sync/stream", token,
 			map[string]any{
 				"reset": true,
 				"types": []string{"AuthUsersV2", "AssetsV2", "AssetExifsV1", "AlbumsV2", "PeopleV1"},
@@ -744,6 +749,19 @@ func TestImmichV342MobileConformance(t *testing.T) {
 			if w5FindSync(lines, required, "") == nil {
 				t.Fatalf("sync stream missing %s: %s", required, string(body))
 			}
+		}
+		authUsers := 0
+		for _, line := range lines {
+			if line.Type != "AuthUserV2" {
+				continue
+			}
+			authUsers++
+			if got, _ := line.Data["id"].(string); got != userID {
+				t.Fatalf("AuthUserV2 leaked user %s: %s", got, string(body))
+			}
+		}
+		if authUsers != 1 {
+			t.Fatalf("AuthUserV2 count = %d, want only the caller: %s", authUsers, string(body))
 		}
 		assetLine := w5FindSync(lines, "AssetV2", assetID)
 		if assetLine == nil {
