@@ -168,3 +168,114 @@ func TestBackfillJobsSkipsFinishedWork(t *testing.T) {
 		t.Fatalf("unknown backfill type accepted")
 	}
 }
+
+// TestCompleteClipJobStoresEmbedding: a clip job whose result carries an
+// embedding must land in asset_embeddings. Without this, a worker can report
+// "done" and smart search still has nothing to rank (seen on a live GPU run:
+// the job said done, applied=1, and asset_embeddings stayed empty).
+func TestCompleteClipJobStoresEmbedding(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+	u := mustUser(t, s, "clip-embed@example.com")
+	a := mustAsset(t, s, u.ID, "dog.jpg", time.Now().UTC(), "checksum-clip-embed")
+
+	if err := s.EnqueueJob("clip", a.ID); err != nil {
+		t.Fatalf("enqueue clip: %v", err)
+	}
+	jobs, err := s.ClaimJobs("clip-worker", []string{"clip"}, 1, 60)
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("claim clip: %v (%d jobs)", err, len(jobs))
+	}
+
+	vec := make([]float32, 512)
+	vec[3] = 1
+	body, _ := json.Marshal(map[string]any{"embedding": vec})
+	if err := s.CompleteJob(jobs[0].ID, "clip-worker", jobs[0].ClaimToken, string(body)); err != nil {
+		t.Fatalf("complete clip: %v", err)
+	}
+
+	var blob []byte
+	if err := s.reader().QueryRow(
+		`SELECT embedding FROM asset_embeddings WHERE asset_id = ?`, a.ID).Scan(&blob); err != nil {
+		t.Fatalf("clip embedding not stored: %v", err)
+	}
+	got, err := decodeVector(blob)
+	if err != nil || len(got) != 512 || got[3] == 0 {
+		t.Fatalf("stored embedding = %d dims (%v), want 512 with the seeded axis", len(got), err)
+	}
+}
+
+// TestRequeuedClipJobReappliesEmbedding: re-queueing a job that already applied
+// once must clear the `applied` marker, otherwise a second run reports done and
+// writes nothing. That silently breaks any backfill re-run (re-scan, restored
+// DB, lost embedding): the queue drains and smart search still has no vectors.
+func TestRequeuedClipJobReappliesEmbedding(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+	u := mustUser(t, s, "clip-requeue@example.com")
+	a := mustAsset(t, s, u.ID, "bus.jpg", time.Now().UTC(), "checksum-clip-requeue")
+
+	complete := func(axis int) {
+		t.Helper()
+		jobs, err := s.ClaimJobs("w", []string{"clip"}, 1, 60)
+		if err != nil || len(jobs) != 1 {
+			t.Fatalf("claim: %v (%d jobs)", err, len(jobs))
+		}
+		vec := make([]float32, 512)
+		vec[axis] = 1
+		body, _ := json.Marshal(map[string]any{"embedding": vec})
+		if err := s.CompleteJob(jobs[0].ID, "w", jobs[0].ClaimToken, string(body)); err != nil {
+			t.Fatalf("complete: %v", err)
+		}
+	}
+
+	if err := s.EnqueueJob("clip", a.ID); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	complete(3)
+
+	// The embedding is lost (restore, migration, manual repair) and the operator
+	// re-runs the backfill.
+	if _, err := s.db.Exec(`DELETE FROM asset_embeddings WHERE asset_id = ?`, a.ID); err != nil {
+		t.Fatalf("drop embedding: %v", err)
+	}
+	if err := s.EnqueueJob("clip", a.ID); err != nil {
+		t.Fatalf("re-enqueue: %v", err)
+	}
+	complete(5)
+
+	var blob []byte
+	if err := s.reader().QueryRow(
+		`SELECT embedding FROM asset_embeddings WHERE asset_id = ?`, a.ID).Scan(&blob); err != nil {
+		t.Fatalf("re-run did not restore the embedding: %v", err)
+	}
+	got, err := decodeVector(blob)
+	if err != nil || len(got) != 512 || got[5] == 0 {
+		t.Fatalf("restored embedding = %d dims (%v), want the second run's vector", len(got), err)
+	}
+
+	// A job stranded as claimed by a dead worker can also carry a stale applied
+	// marker; re-queueing must still force a recompute once the lease is reclaimed.
+	if _, err := s.db.Exec(`UPDATE jobs SET status = 'claimed', claimed_by = 'dead',
+		lease_until = '2000-01-01T00:00:00Z' WHERE type = 'clip' AND asset_id = ?`, a.ID); err != nil {
+		t.Fatalf("strand job: %v", err)
+	}
+	if _, err := s.db.Exec(`UPDATE jobs SET applied = 1, result = '{}' WHERE type = 'clip' AND asset_id = ?`, a.ID); err != nil {
+		t.Fatalf("stale marker: %v", err)
+	}
+	if _, err := s.db.Exec(`DELETE FROM asset_embeddings WHERE asset_id = ?`, a.ID); err != nil {
+		t.Fatalf("drop embedding: %v", err)
+	}
+	if err := s.EnqueueJob("clip", a.ID); err != nil {
+		t.Fatalf("re-enqueue stranded: %v", err)
+	}
+	complete(7)
+	if err := s.reader().QueryRow(
+		`SELECT embedding FROM asset_embeddings WHERE asset_id = ?`, a.ID).Scan(&blob); err != nil {
+		t.Fatalf("stranded re-run did not restore the embedding: %v", err)
+	}
+	got, err = decodeVector(blob)
+	if err != nil || len(got) != 512 || got[7] == 0 {
+		t.Fatalf("restored embedding = %d dims (%v), want the third run's vector", len(got), err)
+	}
+}

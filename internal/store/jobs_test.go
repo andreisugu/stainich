@@ -250,3 +250,43 @@ func TestApplyFaceEmbeddingsClustersFaces(t *testing.T) {
 		t.Fatalf("people after re-apply = %d, want 2", len(persons))
 	}
 }
+
+// TestJobDepthCountsExpiredLeaseAsAvailable: a worker that dies mid-batch leaves
+// jobs claimed until the lease expires. Those jobs are claimable, so the depth an
+// on-demand trigger polls must report them as available instead of hiding them
+// behind "claimed" — otherwise the queue looks empty and nothing wakes up.
+func TestJobDepthCountsExpiredLeaseAsAvailable(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+	u := mustUser(t, s, "depth@example.com")
+	a := mustAsset(t, s, u.ID, "depth.jpg", time.Now().UTC(), "checksum-depth")
+
+	if err := s.EnqueueJob("clip", a.ID); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	jobs, err := s.ClaimJobs("dying-worker", []string{"clip"}, 1, 60)
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("claim: %v (%d jobs)", err, len(jobs))
+	}
+
+	depths, err := s.JobDepths("clip")
+	if err != nil || len(depths) != 1 {
+		t.Fatalf("depths: %v (%d rows)", err, len(depths))
+	}
+	if depths[0].Queued != 0 || depths[0].Claimed != 1 {
+		t.Fatalf("live lease: queued=%d claimed=%d, want 0/1", depths[0].Queued, depths[0].Claimed)
+	}
+
+	// The worker dies; its lease lapses.
+	if _, err := s.db.Exec(`UPDATE jobs SET lease_until = '2000-01-01T00:00:00Z'
+		WHERE type = 'clip' AND asset_id = ?`, a.ID); err != nil {
+		t.Fatalf("expire lease: %v", err)
+	}
+	depths, err = s.JobDepths("clip")
+	if err != nil || len(depths) != 1 {
+		t.Fatalf("depths after expiry: %v (%d rows)", err, len(depths))
+	}
+	if depths[0].Queued != 1 || depths[0].Claimed != 0 {
+		t.Fatalf("expired lease: queued=%d claimed=%d, want 1/0", depths[0].Queued, depths[0].Claimed)
+	}
+}

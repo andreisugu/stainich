@@ -51,6 +51,13 @@ func (s *Store) enqueueJobTx(ex execer, jobType, assetID, payload string) error 
 		VALUES (?, ?, ?, 'queued', ?, ?, ?)
 		ON CONFLICT(type, asset_id) DO UPDATE SET
 			status = CASE WHEN jobs.status IN ('queued', 'claimed') THEN jobs.status ELSE 'queued' END,
+			-- Re-queueing always clears the applied marker and the old result: an
+			-- enqueue means "compute this again", and a stale marker (left on a job
+			-- whose earlier run applied before being re-queued or stranded claimed)
+			-- made the next worker's result get ignored, so a backfill re-run would
+			-- drain the queue and write nothing.
+			applied = 0,
+			result = '',
 			payload = CASE WHEN excluded.payload <> '' THEN excluded.payload ELSE jobs.payload END,
 			error = '', updated_at = excluded.updated_at`,
 		NewUUIDv4(), jobType, assetID, payload, now, now)
@@ -417,11 +424,17 @@ func (s *Store) JobDepths(only string) ([]JobDepth, error) {
 		filter = " WHERE type = ?"
 		args = append(args, only)
 	}
+	// A job whose lease expired is claimable again, and ClaimJobs will hand it to
+	// the next worker. Counting it as "claimed" made an on-demand trigger see an
+	// empty queue while work was in fact waiting, so a worker that died mid-batch
+	// could stall the queue until someone noticed.
+	nowArg := ts(time.Now().UTC())
+	queryArgs := append([]any{nowArg, nowArg}, args...)
 	rows, err := s.reader().Query(`SELECT type,
-			SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END),
-			SUM(CASE WHEN status = 'claimed' THEN 1 ELSE 0 END),
+			SUM(CASE WHEN status = 'queued' OR (status = 'claimed' AND lease_until <= ?) THEN 1 ELSE 0 END),
+			SUM(CASE WHEN status = 'claimed' AND lease_until > ? THEN 1 ELSE 0 END),
 			MIN(CASE WHEN status = 'queued' THEN created_at END)
-		FROM jobs`+filter+` GROUP BY type ORDER BY type`, args...)
+		FROM jobs`+filter+` GROUP BY type ORDER BY type`, queryArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("store: job depths: %w", err)
 	}

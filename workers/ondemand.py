@@ -92,9 +92,13 @@ def colab_vpn_command(prefix, args, session):
     ]
     pipeline = " && ".join(shlex.join(step) for step in steps)
     release = shlex.join([*prefix, "stop", "-s", session])
-    # A crashed earlier run can leave the session behind, which makes `new` fail;
-    # clear it first (best effort) and always release afterwards.
-    return f"{release} >/dev/null 2>&1; {pipeline}; rc=$?; {release}; exit $rc"
+    # A crashed earlier run can leave the session behind, which breaks the next
+    # `new`, so clear it first (best effort) and always release afterwards. The
+    # caller runs this through shlex.split + Popen without a shell, so it has to be
+    # wrapped in `bash -lc` instead of emitting raw `&&` (which would otherwise
+    # arrive as arguments to the first command).
+    script = f"{release} >/dev/null 2>&1; {pipeline}; rc=$?; {release}; exit $rc"
+    return shlex.join(["bash", "-lc", script])
 
 
 def main():
@@ -135,7 +139,9 @@ def main():
                     help="network join secret, uploaded to the VM as a file (never argv)")
     ap.add_argument("--colab-session", default=os.getenv("COLAB_SESSION", ""),
                     help="Colab session name to create and reuse (default: piclite-<type>)")
-    ap.add_argument("--once", action="store_true", help="single evaluation, then exit (for cron)")
+    ap.add_argument("--once", action="store_true",
+                    help="single evaluation then exit; a woken worker is still run to "
+                         "completion first (for systemd timers/cron)")
     ap.add_argument("--dry-run", action="store_true", help="never start/stop, only log decisions")
     args = ap.parse_args()
 
@@ -289,6 +295,15 @@ def main():
             stop_worker(f"queue drained ({queued} <= {args.low})")
 
         if args.once:
+            # A timer runs this unit as a oneshot: returning here would kill the
+            # worker with the unit's cgroup, so a woken worker must be supervised
+            # to completion — that single evaluation *is* the whole GPU session.
+            if worker is not None:
+                log("waiting for the woken worker to finish (--once)")
+                try:
+                    worker.wait()
+                finally:
+                    stop_worker("once finished")
             return 0
         time.sleep(max(5, args.cooldown))
 
