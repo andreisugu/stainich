@@ -23,16 +23,58 @@ import argparse
 import json
 import os
 import socket
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+
+# YuNet is the OpenCV-zoo detector (small CNN, made for cv2.dnn); ArcFace needs
+# onnxruntime because its export does not survive OpenCV's ONNX importer.
+YUNET_URL = ("https://github.com/opencv/opencv_zoo/raw/main/models/"
+             "face_detection_yunet/face_detection_yunet_2023mar.onnx")
+
+
+def _ensure_runtime():
+    """Self-bootstrap so `colab run .../face/worker.py` works on a fresh VM."""
+    try:
+        import cv2  # noqa: F401
+        import numpy  # noqa: F401
+        return
+    except ImportError:
+        pass
+    if os.getenv("PICLITE_FACE_BOOTSTRAPPED"):
+        raise SystemExit("opencv/numpy missing even after bootstrap")
+    # log() is defined further down; this runs before it exists.
+    print("[face-worker] installing numpy + opencv-python-headless", file=sys.stderr, flush=True)
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q",
+                           "numpy", "opencv-python-headless", "onnxruntime"])
+    os.environ["PICLITE_FACE_BOOTSTRAPPED"] = "1"
+    os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
+
+
+_ensure_runtime()
 
 import cv2
 
 
 def log(msg):
     print(f"[face-worker {time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
+
+
+def _fetch(url, dest):
+    """Download a model once (used on Colab, where nothing is pre-staged)."""
+    if not url or (os.path.isfile(dest) and os.path.getsize(dest) > 0):
+        return dest
+    log(f"downloading {url} -> {dest}")
+    os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+    with urllib.request.urlopen(url, timeout=600) as resp, open(dest, "wb") as out:
+        while True:
+            chunk = resp.read(1 << 20)
+            if not chunk:
+                break
+            out.write(chunk)
+    return dest
 
 
 class HTTPStatusError(RuntimeError):
@@ -117,9 +159,16 @@ class Detector:
             ny2 = (y2 - yoff) / nh
             landmarks = []
             for i in range(5):
-                # YuNet landmarks are offsets from the box origin (x, y).
-                lx = (x + float(f[4 + i * 2]) - xoff) / nw
-                ly = (y + float(f[5 + i * 2]) - yoff) / nh
+                # YuNet landmarks are ABSOLUTE canvas coordinates in this OpenCV
+                # build, not offsets from the box origin: verified on a real photo
+                # where the box spanned normalized x 0.717-0.823 and its five
+                # landmarks were 0.757-0.803 raw, but 1.474-1.520 once the box
+                # origin was (wrongly) added. The old maths pushed every landmark
+                # past 1.0, so they clamped to the image edge, alignment failed and
+                # the ArcFace embeddings were either skipped or computed from a
+                # bogus crop.
+                lx = (float(f[4 + i * 2]) - xoff) / nw
+                ly = (float(f[5 + i * 2]) - yoff) / nh
                 landmarks.append([round(min(max(lx, 0.0), 1.0), 6), round(min(max(ly, 0.0), 1.0), 6)])
             out.append(
                 {
@@ -166,7 +215,13 @@ class Embedder:
             ],
             dtype=np.float32,
         )
-        self.net = cv2.dnn.readNetFromONNX(model_path)
+        import onnxruntime as ort
+
+        available = ort.get_available_providers()
+        self.providers = [p for p in ("CUDAExecutionProvider", "CPUExecutionProvider")
+                          if p in available]
+        self.sess = ort.InferenceSession(model_path, providers=self.providers)
+        self.input_name = self.sess.get_inputs()[0].name
 
     def align(self, img, landmarks):
         np = self.np
@@ -188,8 +243,8 @@ class Embedder:
         blob = cv2.dnn.blobFromImage(
             aligned, 1.0 / 127.5, (self.size, self.size), (127.5, 127.5, 127.5), swapRB=True
         )
-        self.net.setInput(blob)
-        vec = self.net.forward().ravel().astype("float32")
+        out = self.sess.run(None, {self.input_name: blob.astype("float32")})[0]
+        vec = np.asarray(out, dtype="float32").ravel()
         if vec.size == 0:
             return None
         norm = float(np.linalg.norm(vec))
@@ -217,6 +272,11 @@ def main():
                     help="detect: face boxes; embed: 512-d embeddings for detected faces")
     ap.add_argument("--embed-model", default=os.getenv("EMBED_MODEL", os.path.join(os.path.dirname(__file__), "arcface.onnx")),
                     help="ArcFace 512-d ONNX model for --mode embed")
+    ap.add_argument("--model-url", default=os.getenv("MODEL_URL", YUNET_URL),
+                    help="where to fetch the detector when --model is missing (Colab)")
+    ap.add_argument("--embed-model-url", default=os.getenv("EMBED_MODEL_URL", ""),
+                    help="where to fetch the ArcFace model when --embed-model is missing; "
+                         "unset by default because those weights are not redistributable")
     ap.add_argument("--once", action="store_true", help="process one batch then exit")
     ap.add_argument("--drain", action="store_true",
                     help="exit once the queue stays empty (for on-demand/Colab sessions)")
@@ -231,10 +291,12 @@ def main():
         return 2
 
     if args.mode == "embed":
+        args.embed_model = _fetch(args.embed_model_url, args.embed_model)
         embedder = Embedder(args.embed_model)
         job_type = "face-embed"
         log(f"ready embed (worker={args.worker_id}, batch={args.batch}, model={os.path.basename(args.embed_model)})")
     else:
+        args.model = _fetch(args.model_url, args.model)
         detector = Detector(args.model, args.min_score, args.nms, args.input_size)
         job_type = "face"
         log(f"ready detect (worker={args.worker_id}, batch={args.batch}, size={args.size}, input={args.input_size}, model={os.path.basename(args.model)})")

@@ -22,11 +22,36 @@ import json
 import os
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+
+
+def _ensure_runtime():
+    """Self-bootstrap so `colab run .../ocr/worker.py` works on a fresh VM.
+
+    rapidocr-onnxruntime ships its own ~15 MB models, so there is nothing to stage
+    beyond the package itself.
+    """
+    try:
+        import rapidocr_onnxruntime  # noqa: F401
+        return
+    except ImportError:
+        pass
+    if os.getenv("PICLITE_OCR_BOOTSTRAPPED"):
+        raise SystemExit("rapidocr-onnxruntime missing even after bootstrap")
+    # log() is defined further down; this runs before it exists.
+    print("[ocr-worker] installing rapidocr-onnxruntime", file=sys.stderr, flush=True)
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q",
+                           "rapidocr-onnxruntime"])
+    os.environ["PICLITE_OCR_BOOTSTRAPPED"] = "1"
+    os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
+
+
+_ensure_runtime()
 
 from rapidocr_onnxruntime import RapidOCR
 
