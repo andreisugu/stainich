@@ -110,10 +110,18 @@ func (h *Handler) handlePutMyOnboarding(w http.ResponseWriter, r *http.Request) 
 }
 
 func (h *Handler) handleGetMyLicense(w http.ResponseWriter, r *http.Request) {
-	if auth := h.requireUser(w, r); auth == nil {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
 		return
 	}
-	writeError(w, http.StatusNotFound, "No license is set")
+	// Same answer as GET /server/license: 404 until a key was stored, then the
+	// stored key echoed. This server does not validate licences.
+	licence, ok := h.w5License(auth.User.ID)
+	if !ok {
+		writeError(w, http.StatusNotFound, "No license is set")
+		return
+	}
+	writeJSON(w, http.StatusOK, licence)
 }
 
 // ---- Users ----

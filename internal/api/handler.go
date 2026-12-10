@@ -91,6 +91,12 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("POST /api/auth/admin-sign-up", h.handleAdminSignUp)
 	mux.HandleFunc("POST /api/auth/validateToken", h.handleValidateToken)
 	mux.HandleFunc("GET /api/auth/status", h.handleAuthStatus)
+	mux.HandleFunc("GET /api/server/license", h.handleGetLicense)
+	mux.HandleFunc("PUT /api/server/license", h.handleSetLicense)
+	mux.HandleFunc("DELETE /api/server/license", h.handleDeleteLicense)
+	mux.HandleFunc("PUT /api/users/me/license", h.handleSetLicense)
+	mux.HandleFunc("DELETE /api/users/me/license", h.handleDeleteLicense)
+	mux.HandleFunc("DELETE /api/users/me/onboarding", h.handleDismissOnboarding)
 	mux.HandleFunc("POST /api/auth/change-password", h.handleChangePassword)
 	mux.HandleFunc("POST /api/auth/session/lock", h.handleSessionLock)
 	mux.HandleFunc("POST /api/auth/session/unlock", h.handleSessionUnlock)
@@ -240,6 +246,9 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("GET /api/jobs/status", h.handleJobStatus)
 	mux.HandleFunc("GET /api/jobs/depth", h.handleJobDepth)
 	mux.HandleFunc("GET /api/jobs/stats", h.handleJobStats)
+	mux.HandleFunc("GET /api/jobs", h.handleListJobsLegacy)
+	mux.HandleFunc("POST /api/jobs", h.handleCreateJob)
+	mux.HandleFunc("PUT /api/jobs/{name}", h.handleQueueCommandLegacy)
 
 	// ---- Queues and download estimates ----
 	mux.HandleFunc("GET /api/queues", h.handleListQueues)
