@@ -105,6 +105,11 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("DELETE /api/auth/pin-code", h.handlePinReset)
 	mux.HandleFunc("POST /api/oauth/authorize", h.handleOAuthAuthorize)
 	mux.HandleFunc("POST /api/oauth/mobile-redirect", h.handleOAuthMobileRedirect)
+	mux.HandleFunc("GET /api/oauth/mobile-redirect", h.handleOAuthMobileRedirectGet)
+	mux.HandleFunc("POST /api/oauth/callback", h.handleOAuthNotEnabled)
+	mux.HandleFunc("POST /api/oauth/link", h.handleOAuthNotEnabled)
+	mux.HandleFunc("POST /api/oauth/unlink", h.handleOAuthUnlink)
+	mux.HandleFunc("POST /api/oauth/backchannel-logout", h.handleOAuthBackchannelLogout)
 
 	// ---- Sessions & API keys ----
 	mux.HandleFunc("GET /api/sessions", h.handleListSessions)
@@ -237,6 +242,7 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("DELETE /api/albums/{id}/assets", h.handleRemoveAlbumAssets)
 	mux.HandleFunc("PUT /api/albums/{id}/users", h.handleAddAlbumUsers)
 	mux.HandleFunc("DELETE /api/albums/{id}/user/{userId}", h.handleRemoveAlbumUser)
+	mux.HandleFunc("PUT /api/albums/{id}/user/{userId}", h.handleAlbumUserRole)
 
 	// ---- Offloaded worker jobs (face detection, OCR, embeddings, ...) ----
 	mux.HandleFunc("POST /api/jobs/claim", h.handleClaimJobs)

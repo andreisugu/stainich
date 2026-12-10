@@ -666,3 +666,24 @@ func (s *Store) syncAlbumMembershipForLock(ownerID, assetID string, locked bool)
 	}
 	return nil
 }
+
+// UpdateAlbumUserRole changes a collaborator's role. Only the album owner may do
+// it, and only for somebody already on the album.
+func (s *Store) UpdateAlbumUserRole(ownerID, albumID, userID, role string) error {
+	album, _, _, err := s.GetAlbum(albumID, false)
+	if err != nil {
+		return err
+	}
+	if album.OwnerID != ownerID {
+		return ErrNotFound
+	}
+	if album.OwnerID == userID {
+		return ErrNotFound
+	}
+	res, err := s.db.Exec(`UPDATE album_users SET role = ?, updated_at = ?, update_id = ?
+		WHERE album_id = ? AND user_id = ?`, role, ts(time.Now().UTC()), NewUpdateID(), albumID, userID)
+	if err != nil {
+		return fmt.Errorf("store: update album user role: %w", err)
+	}
+	return s.requireAffected(res, "album user", userID)
+}
