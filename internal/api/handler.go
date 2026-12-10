@@ -167,6 +167,9 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("PUT /api/admin/config", h.handleAdminPutConfig)
 	mux.HandleFunc("POST /api/admin/notifications/templates/{name}", h.handleAdminNotificationTemplate)
 	mux.HandleFunc("POST /api/admin/users/{id}/restore", h.handleAdminRestoreUser)
+	mux.HandleFunc("GET /api/admin/database-backups", h.handleListDatabaseBackups)
+	mux.HandleFunc("DELETE /api/admin/database-backups", h.handleDeleteDatabaseBackups)
+	mux.HandleFunc("GET /api/admin/database-backups/{filename}", h.handleDownloadDatabaseBackup)
 	mux.HandleFunc("POST /api/admin/users", h.handleAdminCreateUser)
 	mux.HandleFunc("PUT /api/admin/users/{id}", h.handleAdminUpdateUser)
 	mux.HandleFunc("DELETE /api/admin/users/{id}", h.handleAdminDeleteUser)
@@ -248,6 +251,9 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("PUT /api/assets/{id}", h.handleUpdateAsset)
 	mux.HandleFunc("PUT /api/assets", h.handleUpdateAssets)
 	mux.HandleFunc("PUT /api/assets/copy", h.handleCopyAsset)
+	mux.HandleFunc("GET /api/asset-files", h.handleListAssetFiles)
+	mux.HandleFunc("GET /api/asset-files/{id}", h.handleGetAssetFile)
+	mux.HandleFunc("GET /api/asset-files/{id}/download", h.handleDownloadAssetFile)
 	mux.HandleFunc("DELETE /api/assets", h.handleDeleteAssets)
 	// The three asset sub-resources share one wildcard pattern: registering
 	// them individually would collide with the literal /api/assets/device/{id}

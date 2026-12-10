@@ -61,6 +61,10 @@ type Store struct {
 	bulkImport bool
 }
 
+// Path returns the database path this store was opened with. Tests use it to
+// place fixtures beside the database; nothing else needs it.
+func (s *Store) Path() string { return s.path }
+
 // reader returns the bounded read pool. Read-only queries must use it so a long
 // listing cannot hold the writer and stall the API.
 func (s *Store) reader() *sql.DB { return s.rdb }
