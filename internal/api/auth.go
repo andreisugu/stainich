@@ -220,7 +220,7 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		"userId":               user.ID,
 		"userEmail":            user.Email,
 		"name":                 user.Name,
-		"profileImagePath":     user.ProfileImagePath,
+		"profileImagePath":     publicProfilePath(user),
 		"isAdmin":              user.IsAdmin,
 		"shouldChangePassword": user.ShouldChangePassword,
 		"isOnboarded":          true,

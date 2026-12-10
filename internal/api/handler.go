@@ -119,6 +119,8 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("GET /api/users", h.handleListUsers)
 	mux.HandleFunc("GET /api/users/{id}", h.handleGetUser)
 	mux.HandleFunc("GET /api/users/{id}/profile-image", h.handleGetUserProfileImage)
+	mux.HandleFunc("POST /api/users/profile-image", h.handleUploadUserProfileImage)
+	mux.HandleFunc("DELETE /api/users/profile-image", h.handleDeleteUserProfileImage)
 	mux.HandleFunc("GET /api/admin/users", h.handleAdminListUsers)
 	mux.HandleFunc("POST /api/admin/users", h.handleAdminCreateUser)
 	mux.HandleFunc("PUT /api/admin/users/{id}", h.handleAdminUpdateUser)

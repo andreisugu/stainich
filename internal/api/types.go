@@ -187,12 +187,21 @@ func isLANRequest(r *http.Request) bool {
 
 // ---- Shared Immich v3.4.2 DTO converters ----
 
+// publicProfilePath hides stale imported paths once the profile image has been
+// removed; the mobile app treats any non-empty profileImagePath as "has image".
+func publicProfilePath(u *store.User) string {
+	if u == nil || !u.HasProfileImage {
+		return ""
+	}
+	return u.ProfileImagePath
+}
+
 func userToDTO(u *store.User) map[string]any {
 	return map[string]any{
 		"id":               u.ID,
 		"email":            u.Email,
 		"name":             u.Name,
-		"profileImagePath": u.ProfileImagePath,
+		"profileImagePath": publicProfilePath(u),
 		"avatarColor":      avatarColorOrDefault(u.AvatarColor),
 		"profileChangedAt": isoTime(u.ProfileChangedAt),
 	}
@@ -207,7 +216,7 @@ func userAdminToDTO(u *store.User, usageBytes int64) map[string]any {
 		"id":                   u.ID,
 		"email":                u.Email,
 		"name":                 u.Name,
-		"profileImagePath":     u.ProfileImagePath,
+		"profileImagePath":     publicProfilePath(u),
 		"avatarColor":          avatarColorOrDefault(u.AvatarColor),
 		"profileChangedAt":     isoTime(u.ProfileChangedAt),
 		"clusterGroupId":       u.ID,

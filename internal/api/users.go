@@ -2,7 +2,11 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -147,11 +151,148 @@ func (h *Handler) handleGetUserProfileImage(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	user, err := h.st.GetUserByID(r.PathValue("id"))
-	if err != nil || !user.HasProfileImage {
+	if err != nil || !user.HasProfileImage || strings.TrimSpace(user.ProfileImagePath) == "" {
 		writeError(w, http.StatusNotFound, "Profile image not found")
 		return
 	}
-	writeError(w, http.StatusNotFound, "Profile image not found")
+	file, err := os.Open(user.ProfileImagePath)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "Profile image not found")
+		return
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || info.IsDir() {
+		writeError(w, http.StatusNotFound, "Profile image not found")
+		return
+	}
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	http.ServeContent(w, r, filepath.Base(user.ProfileImagePath), info.ModTime(), file)
+}
+
+func (h *Handler) handleUploadUserProfileImage(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil {
+		return
+	}
+	if h.cfg == nil || strings.TrimSpace(h.cfg.DataDir) == "" {
+		writeError(w, http.StatusServiceUnavailable, "storage is not configured")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<20)
+	reader, err := r.MultipartReader()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "expected multipart/form-data")
+		return
+	}
+	var imagePath string
+	defer func() {
+		if imagePath != "" {
+			_ = os.Remove(imagePath)
+		}
+	}()
+	for {
+		part, err := reader.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid multipart body")
+			return
+		}
+		if part.FormName() != "file" {
+			_, _ = io.Copy(io.Discard, part)
+			_ = part.Close()
+			continue
+		}
+		if imagePath != "" {
+			_ = part.Close()
+			writeError(w, http.StatusBadRequest, "multiple profile image parts")
+			return
+		}
+		head := make([]byte, 512)
+		n, readErr := io.ReadFull(part, head)
+		if readErr != nil && !errors.Is(readErr, io.ErrUnexpectedEOF) && !errors.Is(readErr, io.EOF) {
+			_ = part.Close()
+			writeError(w, http.StatusBadRequest, "could not read profile image")
+			return
+		}
+		var ext string
+		switch http.DetectContentType(head[:n]) {
+		case "image/png":
+			ext = ".png"
+		case "image/jpeg":
+			ext = ".jpg"
+		case "image/webp":
+			ext = ".webp"
+		default:
+			_ = part.Close()
+			writeError(w, http.StatusBadRequest, "unsupported profile image type")
+			return
+		}
+		dir := filepath.Join(h.cfg.AvatarsDir(), auth.User.ID)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			_ = part.Close()
+			writeError(w, http.StatusInternalServerError, "could not create profile image directory")
+			return
+		}
+		file, err := os.CreateTemp(dir, "profile-*"+ext)
+		if err != nil {
+			_ = part.Close()
+			writeError(w, http.StatusInternalServerError, "could not store profile image")
+			return
+		}
+		imagePath = file.Name()
+		_, writeErr := file.Write(head[:n])
+		if writeErr == nil {
+			_, writeErr = io.Copy(file, part)
+		}
+		closeErr := file.Close()
+		_ = part.Close()
+		if writeErr != nil || closeErr != nil {
+			writeError(w, http.StatusBadRequest, "could not read profile image")
+			return
+		}
+	}
+	if imagePath == "" {
+		writeError(w, http.StatusBadRequest, "file is required")
+		return
+	}
+	hasProfileImage := true
+	updated, err := h.st.UpdateUserProfile(auth.User.ID, "", "", &hasProfileImage, &imagePath)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not save profile image")
+		return
+	}
+	oldPath := auth.User.ProfileImagePath
+	if auth.User.HasProfileImage && oldPath != "" && oldPath != imagePath &&
+		strings.HasPrefix(oldPath, filepath.Join(h.cfg.AvatarsDir(), auth.User.ID)+string(os.PathSeparator)) {
+		_ = os.Remove(oldPath)
+	}
+	imagePath = ""
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"userId":           updated.ID,
+		"profileImagePath": updated.ProfileImagePath,
+		"profileChangedAt": isoTime(updated.ProfileChangedAt),
+	})
+}
+
+func (h *Handler) handleDeleteUserProfileImage(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil {
+		return
+	}
+	hasProfileImage := false
+	emptyPath := ""
+	if _, err := h.st.UpdateUserProfile(auth.User.ID, "", "", &hasProfileImage, &emptyPath); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not delete profile image")
+		return
+	}
+	if oldPath := auth.User.ProfileImagePath; oldPath != "" && h.cfg != nil &&
+		strings.HasPrefix(oldPath, filepath.Join(h.cfg.AvatarsDir(), auth.User.ID)+string(os.PathSeparator)) {
+		_ = os.Remove(oldPath)
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // ---- Admin users ----
