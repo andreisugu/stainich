@@ -222,3 +222,49 @@ func (h *Handler) handleDownloadAssetFile(w http.ResponseWriter, r *http.Request
 	// resolve to the same stored object.
 	h.w5ServeStream(w, r, asset.OriginalPath, asset.OriginalMimeType)
 }
+
+// handleDeleteAssetFile removes an asset's file from storage. It refuses unless
+// the asset is already in the trash: this endpoint exists to reclaim space for
+// pictures the user discarded, not to delete originals behind their back.
+func (h *Handler) handleDeleteAssetFile(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	id := r.PathValue("id")
+	asset, err := h.w5ResolveAssetFile(id)
+	if err != nil || asset.OwnerID != auth.User.ID {
+		writeError(w, http.StatusNotFound, "asset file not found")
+		return
+	}
+	if asset.DeletedAt == nil {
+		writeError(w, http.StatusConflict, "only an asset in the trash can have its file deleted")
+		return
+	}
+	if h.dav == nil {
+		writeError(w, http.StatusInternalServerError, "storage is not configured")
+		return
+	}
+	if err := h.dav.DeleteFile(r.Context(), asset.OriginalPath); err != nil {
+		// A file that is already gone is the state the caller wanted.
+		if !isStorageNotFound(err) {
+			writeError(w, http.StatusInternalServerError, "could not delete the file")
+			return
+		}
+	}
+	if err := h.st.MarkAssetOffline(asset.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not record the deletion")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// isStorageNotFound reports whether a delete failed because the object was
+// already absent.
+func isStorageNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "404") || strings.Contains(message, "not found")
+}

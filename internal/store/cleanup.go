@@ -3,6 +3,7 @@ package store
 import (
 	"fmt"
 	"strings"
+	"time"
 )
 
 // Named cleanup jobs the app can trigger. These are bounded deletes, not scans,
@@ -38,4 +39,15 @@ func (s *Store) RunNamedJob(ownerID, name string) (int, error) {
 		return 0, nil
 	}
 	return 0, fmt.Errorf("store: unsupported job %q", strings.TrimSpace(name))
+}
+
+// MarkAssetOffline records that an asset no longer has a file on storage. The row
+// stays so the trash, albums and faces that reference it remain coherent.
+func (s *Store) MarkAssetOffline(id string) error {
+	res, err := s.db.Exec(`UPDATE assets SET is_offline = 1, updated_at = ? WHERE id = ?`,
+		ts(time.Now().UTC()), id)
+	if err != nil {
+		return fmt.Errorf("store: mark asset offline: %w", err)
+	}
+	return s.requireAffected(res, "asset", id)
 }

@@ -255,6 +255,7 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("GET /api/asset-files", h.handleListAssetFiles)
 	mux.HandleFunc("GET /api/asset-files/{id}", h.handleGetAssetFile)
 	mux.HandleFunc("GET /api/asset-files/{id}/download", h.handleDownloadAssetFile)
+	mux.HandleFunc("DELETE /api/asset-files/{id}", h.handleDeleteAssetFile)
 	mux.HandleFunc("DELETE /api/assets", h.handleDeleteAssets)
 	// The three asset sub-resources share one wildcard pattern: registering
 	// them individually would collide with the literal /api/assets/device/{id}
