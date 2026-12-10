@@ -59,3 +59,56 @@ Every worker takes `PICLITE_URL`, `PICLITE_KEY`/`PICLITE_KEY_FILE`, `--lease`,
 `--batch`, `--poll` and `--once`. The CLIP worker polls fast (0.3 s) so a smart
 search can be answered inside the API's ~0.9 s budget; the server caches each
 query embedding, so repeat searches never touch the model again.
+
+## On-demand waking (don't burn compute on an idle queue)
+
+`workers/ondemand.py` polls `/api/jobs/depth` and only lets a worker run when
+enough work has piled up. Hysteresis (`--high` > `--low`) keeps it from
+flapping, and `--drain` makes a woken worker exit by itself once the queue is
+empty, so a rented GPU is released without a second decision.
+
+```sh
+# PC/laptop: run nothing until 25 OCR jobs are waiting, stop at 3
+python workers/ondemand.py --key-file ~/.config/piclite/worker.key \
+  --type ocr --high 25 --low 3 --cooldown 120 \
+  --local ".venv/bin/python workers/ocr/worker.py --drain --poll 2"
+
+# Colab: provision a T4 on demand, run the CLIP worker until drained, release
+python workers/ondemand.py --key-file ~/.config/piclite/worker.key \
+  --type clip --high 100 --low 10 --cooldown 300 \
+  --colab-gpu T4 --colab-script workers/clip/worker.py \
+  --colab-args "--poll 2 --batch 4 --lease 900" --min-ccu 40
+```
+
+What the trigger guarantees:
+
+| Situation | Behaviour |
+|---|---|
+| `queued < high` | nothing runs (no VM, no GPU spend) |
+| `queued >= high`, balance ok | wakes once (`colab run` = provision → run → tear down) |
+| run finished, queue still deep | wakes again only after that run ends (serialized, `--cooldown`) |
+| `queued <= low` and nothing claimed | stops the worker / releases the VM |
+| `colab usage` balance `< --min-ccu` | skips the wake and logs why |
+
+### Credentials
+
+There is no key to paste: the Colab CLI authenticates with **OAuth2** on first
+use (browser, cached in your user profile), and `--auth adc` accepts
+Application Default Credentials for headless boxes:
+
+```sh
+gcloud auth application-default login \
+  --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory
+```
+
+The worker's own credential stays the scoped `worker.jobs` PicLite API key —
+the Colab VM only ever sees that key (pass it with `--key`/`PICLITE_KEY` in the
+forwarded args), never your Google credentials.
+
+### Model staging on Colab
+
+Nothing is pre-staged on a fresh VM, so `workers/clip/worker.py` bootstraps
+itself: missing `onnxruntime`/OpenCV are pip-installed and the script re-execs,
+then it downloads the CLIP encoders from the `--*-url` flags
+(`CLIP_IMAGE_MODEL_URL`, `CLIP_TEXT_MODEL_URL`, `CLIP_VOCAB_URL`,
+`CLIP_MERGES_URL`) into `--model-dir` (default `/content/models`).

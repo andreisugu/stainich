@@ -208,6 +208,20 @@ func (h *Handler) handleJobBackfill(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"queued": queued, "remaining": remaining})
 }
 
+// handleJobDepth reports per-type queue depth. It is the polling endpoint an
+// on-demand trigger uses to decide whether waking a GPU worker is worth it.
+func (h *Handler) handleJobDepth(w http.ResponseWriter, r *http.Request) {
+	if h.requireWorker(w, r) == nil {
+		return
+	}
+	depths, err := h.st.JobDepths(strings.TrimSpace(r.URL.Query().Get("type")))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not read queue depth")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"types": depths})
+}
+
 func (h *Handler) handleJobStatus(w http.ResponseWriter, r *http.Request) {
 	if h.requireAdmin(w, r) == nil {
 		return

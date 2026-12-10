@@ -115,6 +115,8 @@ def main():
     ap.add_argument("--lease", type=int, default=int(os.getenv("LEASE", "180")))
     ap.add_argument("--min-score", type=float, default=float(os.getenv("MIN_SCORE", "0.5")))
     ap.add_argument("--once", action="store_true", help="process one batch then exit")
+    ap.add_argument("--drain", action="store_true",
+                    help="exit once the queue stays empty (for on-demand/Colab sessions)")
     args = ap.parse_args()
 
     key = os.getenv("PICLITE_KEY", "")
@@ -166,6 +168,7 @@ def main():
             return False
 
     total = 0
+    idle_polls = 0
     while running:
         try:
             claimed = http_json(
@@ -181,11 +184,16 @@ def main():
             continue
 
         if not claimed:
+            idle_polls += 1
+            if args.drain and idle_polls >= 2:
+                log("queue drained; exiting on-demand session")
+                break
             if args.once:
                 return 0
             time.sleep(args.poll)
             continue
 
+        idle_polls = 0
         for job in claimed:
             if not running:
                 break

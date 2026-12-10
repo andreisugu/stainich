@@ -126,3 +126,75 @@ func TestWorkerFacesEndpoint(t *testing.T) {
 		t.Fatalf("face has no normalized box: %#v", face)
 	}
 }
+
+// TestJobDepthEndpoint covers the polling endpoint an on-demand trigger uses:
+// worker key required, per-type counts, oldest-wait age present.
+func TestJobDepthEndpoint(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "piclite.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	cfg := &config.Config{DataDir: dir, UploadPrefix: "immich/library",
+		StreamBaseURL: "https://media.example.com/stream", StreamTTLSeconds: 21600}
+	secrets := config.Secrets{WebDAVUser: "piclite", WebDAVPass: "secret"}
+	if err := cfg.SaveSecrets(secrets); err != nil {
+		t.Fatalf("save secrets: %v", err)
+	}
+	mock := w5NewMockDAV()
+	defer mock.close()
+	dav, err := storage.NewClient(mock.srv.URL, secrets.WebDAVUser, secrets.WebDAVPass,
+		cfg.StreamBaseURL, "test-stream-secret", 6*3600)
+	if err != nil {
+		t.Fatalf("webdav client: %v", err)
+	}
+	handler := New(Deps{Config: cfg, Secrets: &secrets, Store: st, Storage: dav,
+		Thumbs: media.NewThumbCache(filepath.Join(dir, "thumbs"))})
+	server := httptest.NewServer(handler)
+	defer server.Close()
+
+	u, err := st.CreateUser("depth@example.com", "Depth", "password123", true, "")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	workerKey, _, err := st.CreateAPIKey(u.ID, "on-demand", []string{"worker.jobs"})
+	if err != nil {
+		t.Fatalf("api key: %v", err)
+	}
+	w, h := 100, 100
+	asset := &store.Asset{ID: store.NewUUIDv4(), OwnerID: u.ID, Type: "IMAGE",
+		OriginalPath: "immich/library/d.jpg", OriginalFileName: "d.jpg",
+		OriginalMimeType: "image/jpeg", Checksum: "s", SizeBytes: 1,
+		FileCreatedAt: time.Now(), LocalDateTime: time.Now(),
+		CreatedAt: time.Now(), UpdatedAt: time.Now(), UpdateID: store.NewUpdateID(),
+		Width: &w, Height: &h, Visibility: "timeline"}
+	if err := st.UpsertAsset(asset); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	for i := 0; i < 3; i++ {
+		if err := st.EnqueueJob("ocr", asset.ID); err != nil {
+			t.Fatalf("enqueue ocr: %v", err)
+		}
+	}
+
+	// No key: refused (the trigger must hold a worker key).
+	resp, _ := w5Do(t, http.MethodGet, server.URL+"/api/jobs/depth?type=ocr", "", nil, nil)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated depth status = %d, want 401", resp.StatusCode)
+	}
+
+	resp, body := w5Do(t, http.MethodGet, server.URL+"/api/jobs/depth?type=ocr", workerKey, nil, nil)
+	w5RequireStatus(t, "depth", resp, http.StatusOK)
+	types, _ := w5DecodeMap(t, body)["types"].([]any)
+	if len(types) != 1 {
+		t.Fatalf("depth types = %d, want 1 (%s)", len(types), string(body))
+	}
+	row := types[0].(map[string]any)
+	if row["type"] != "ocr" || row["queued"] != float64(1) {
+		t.Fatalf("depth row = %#v, want type=ocr queued=1 (enqueue dedupes per asset)", row)
+	}
+	if _, ok := row["oldestQueuedSeconds"]; !ok {
+		t.Fatalf("depth row missing oldestQueuedSeconds: %#v", row)
+	}
+}

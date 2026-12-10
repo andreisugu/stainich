@@ -396,3 +396,53 @@ func decodeFaceBoxes(result string) ([]faceBox, error) {
 	}
 	return boxes, nil
 }
+
+// JobDepth is a per-type snapshot used to decide whether a worker is worth
+// waking: how much work is waiting, how long the oldest item has waited, and
+// how many claims are active right now.
+type JobDepth struct {
+	Type          string `json:"type"`
+	Queued        int    `json:"queued"`
+	Claimed       int    `json:"claimed"`
+	OldestQueuedS int64  `json:"oldestQueuedSeconds"`
+}
+
+// JobDepths reports the queue depth for every job type, optionally limited to
+// one type. It is a single grouped scan, cheap enough to poll every few seconds
+// from an on-demand trigger.
+func (s *Store) JobDepths(only string) ([]JobDepth, error) {
+	args := []any{}
+	filter := ""
+	if only != "" {
+		filter = " WHERE type = ?"
+		args = append(args, only)
+	}
+	rows, err := s.reader().Query(`SELECT type,
+			SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END),
+			SUM(CASE WHEN status = 'claimed' THEN 1 ELSE 0 END),
+			MIN(CASE WHEN status = 'queued' THEN created_at END)
+		FROM jobs`+filter+` GROUP BY type ORDER BY type`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: job depths: %w", err)
+	}
+	defer rows.Close()
+	now := time.Now().UTC()
+	out := make([]JobDepth, 0, 8)
+	for rows.Next() {
+		var d JobDepth
+		var oldest sql.NullString
+		if err := rows.Scan(&d.Type, &d.Queued, &d.Claimed, &oldest); err != nil {
+			return nil, fmt.Errorf("store: job depth scan: %w", err)
+		}
+		if oldest.Valid {
+			if t, err := parseTime(oldest.String); err == nil {
+				d.OldestQueuedS = int64(now.Sub(t).Seconds())
+				if d.OldestQueuedS < 0 {
+					d.OldestQueuedS = 0
+				}
+			}
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}

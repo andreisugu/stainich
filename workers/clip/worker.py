@@ -32,6 +32,28 @@ import time
 import urllib.error
 import urllib.request
 
+import subprocess
+
+
+def _ensure_runtime():
+    """Make the script self-bootstrapping so `colab run --gpu T4 worker.py` works.
+
+    On a fresh Colab VM the ONNX runtime and OpenCV are missing: install them,
+    then re-exec this same file so the real imports below succeed.
+    """
+    try:
+        import cv2  # noqa: F401
+        import numpy  # noqa: F401
+        return
+    except ImportError:
+        pass
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q",
+                           "onnxruntime", "numpy", "opencv-python-headless", "pillow"])
+    os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
+
+
+_ensure_runtime()
+
 import cv2
 import numpy as np
 
@@ -136,6 +158,23 @@ class Tokenizer:
         return ids
 
 
+def _fetch(url, dest):
+    """Download a model once (used on Colab where nothing is pre-staged)."""
+    if not url:
+        return dest
+    if os.path.isfile(dest) and os.path.getsize(dest) > 0:
+        return dest
+    os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+    log(f"downloading {url} -> {dest}")
+    with urllib.request.urlopen(url, timeout=600) as resp, open(dest, "wb") as out:
+        while True:
+            chunk = resp.read(1 << 20)
+            if not chunk:
+                break
+            out.write(chunk)
+    return dest
+
+
 class Encoders:
     def __init__(self, image_model, text_model, tokenizer):
         self.image_net = cv2.dnn.readNetFromONNX(image_model)
@@ -183,6 +222,13 @@ def main():
     ap.add_argument("--key-file", default=os.getenv("PICLITE_KEY_FILE", ""))
     default_id = os.getenv("WORKER_ID") or f"{socket.gethostname()}-{os.getpid()}"
     ap.add_argument("--worker-id", default=default_id)
+    # On Colab nothing is pre-staged: point these at model URLs and the worker
+    # downloads them into /content/models before starting.
+    ap.add_argument("--model-dir", default=os.getenv("CLIP_MODEL_DIR", "/content/models"))
+    ap.add_argument("--image-model-url", default=os.getenv("CLIP_IMAGE_MODEL_URL", ""))
+    ap.add_argument("--text-model-url", default=os.getenv("CLIP_TEXT_MODEL_URL", ""))
+    ap.add_argument("--vocab-url", default=os.getenv("CLIP_VOCAB_URL", ""))
+    ap.add_argument("--merges-url", default=os.getenv("CLIP_MERGES_URL", ""))
     ap.add_argument("--image-model", default=os.getenv("CLIP_IMAGE_MODEL", ""))
     ap.add_argument("--text-model", default=os.getenv("CLIP_TEXT_MODEL", ""))
     ap.add_argument("--vocab", default=os.getenv("CLIP_VOCAB", ""))
@@ -193,7 +239,15 @@ def main():
                     help="idle sleep seconds; keep small so smart search finds a worker")
     ap.add_argument("--lease", type=int, default=int(os.getenv("LEASE", "180")))
     ap.add_argument("--once", action="store_true")
+    ap.add_argument("--drain", action="store_true",
+                    help="exit once the queue stays empty (for on-demand/Colab sessions)")
     args = ap.parse_args()
+
+    if args.model_dir:
+        args.image_model = args.image_model or _fetch(args.image_model_url, os.path.join(args.model_dir, "visual.onnx"))
+        args.text_model = args.text_model or _fetch(args.text_model_url, os.path.join(args.model_dir, "textual.onnx"))
+        args.vocab = args.vocab or _fetch(args.vocab_url, os.path.join(args.model_dir, "vocab.json"))
+        args.merges = args.merges or _fetch(args.merges_url, os.path.join(args.model_dir, "merges.txt"))
 
     for label, path in (("image model", args.image_model), ("text model", args.text_model),
                         ("vocab", args.vocab), ("merges", args.merges)):
@@ -235,6 +289,7 @@ def main():
     threading.Thread(target=heartbeat, daemon=True).start()
 
     total = 0
+    idle_polls = 0
     while running:
         try:
             claimed = http_json(
@@ -250,11 +305,16 @@ def main():
             continue
 
         if not claimed:
+            idle_polls += 1
+            if args.drain and idle_polls >= 2:
+                log("queue drained; exiting on-demand session")
+                break
             if args.once:
                 return 0
             time.sleep(args.poll)
             continue
 
+        idle_polls = 0
         for job in claimed:
             if not running:
                 break

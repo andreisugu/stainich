@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""On-demand worker trigger with hysteresis.
+
+Polls the PicLite queue and only lets a worker run while there is enough work to
+justify it:
+
+    queued >= --high   -> start the worker (or fire the wake notification)
+    queued <= --low    -> stop it (only once the worker has nothing claimed)
+
+Hysteresis (high > low) is what keeps a GPU/Colab session from flapping on and
+off around a single threshold.
+
+Two modes:
+  --local   runs the worker as a child process and stops it when the queue drains
+  notify    (default) never starts anything; POSTs to --notify-url (ntfy, Slack,
+            Telegram bot, or any webhook) so YOU open the Colab notebook. Google
+            Colab has no API to start a runtime, so a push is the honest trigger.
+
+Examples
+  # PC/laptop: keep nothing running until 25 worth of work piles up
+  python ondemand.py --url http://100.64.0.10:2283 --key-file ~/.config/piclite/worker.key \
+      --type ocr --high 25 --low 3 --cooldown 120 \
+      --local ".venv/bin/python ocr/worker.py --drain --poll 2"
+
+  # Colab: ping my phone with the notebook link instead of waking anything
+  python ondemand.py --type clip --high 100 --low 10 \
+      --notify-url https://ntfy.sh/my-piclite-topic \
+      --message "CLIP queue has {queued} items: https://colab.research.google.com/drive/..."
+
+Exit codes: 0 normal, 2 usage/config error.
+"""
+
+import argparse
+import json
+import os
+import shlex
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+
+def log(msg):
+    print(f"[ondemand {time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
+
+
+def queue_depth(base, key, job_type):
+    req = urllib.request.Request(
+        f"{base.rstrip('/')}/api/jobs/depth?type={job_type}", headers={"x-api-key": key}
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        payload = json.loads(resp.read() or b"{}")
+    for row in payload.get("types", []):
+        if row.get("type") == job_type:
+            return int(row.get("queued", 0)), int(row.get("claimed", 0))
+    return 0, 0
+
+
+def notify(url, message):
+    data = message.encode("utf-8")
+    req = urllib.request.Request(url, data=data, method="POST",
+                                 headers={"Title": "PicLite worker", "Content-Type": "text/plain"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            log(f"notified ({resp.status})")
+    except urllib.error.HTTPError as e:
+        log(f"notify failed: HTTP {e.code}")
+    except Exception as e:
+        log(f"notify failed: {e}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--url", default=os.getenv("PICLITE_URL", "http://100.64.0.10:2283"))
+    ap.add_argument("--key", default=os.getenv("PICLITE_KEY", ""))
+    ap.add_argument("--key-file", default=os.getenv("PICLITE_KEY_FILE", ""))
+    ap.add_argument("--type", required=True, help="job type to watch: face, face-embed, ocr, clip")
+    ap.add_argument("--high", type=int, default=25, help="queued jobs needed before waking")
+    ap.add_argument("--low", type=int, default=3, help="queued jobs at which to stop (must be < high)")
+    ap.add_argument("--cooldown", type=int, default=60, help="seconds between queue polls")
+    ap.add_argument("--local", default="", help="command to run as the worker (empty = notify mode)")
+    ap.add_argument("--notify-url", default=os.getenv("NOTIFY_URL", ""),
+                    help="webhook to POST when waking (ntfy/Slack/Telegram/any)")
+    ap.add_argument("--message", default="PicLite {type} queue has {queued} items — time to wake the worker",
+                    help="notification text; {type} and {queued} are substituted")
+    ap.add_argument("--max-run", type=int, default=0,
+                    help="hard stop for a local worker after N seconds (0 = no limit)")
+    ap.add_argument("--colab-gpu", default="",
+                    help="wake a Colab runtime with `colab run --gpu <this>` (e.g. T4, A100)")
+    ap.add_argument("--colab-script", default="workers/clip/worker.py",
+                    help="script `colab run` executes on the GPU VM (must accept the worker flags)")
+    ap.add_argument("--colab-args", default="--poll 2 --batch 4 --lease 900",
+                    help="extra args forwarded to the script on the VM")
+    ap.add_argument("--min-ccu", type=float, default=0.0,
+                    help="skip waking when the Colab compute-unit balance is below this")
+    ap.add_argument("--once", action="store_true", help="single evaluation, then exit (for cron)")
+    ap.add_argument("--dry-run", action="store_true", help="never start/stop, only log decisions")
+    args = ap.parse_args()
+
+    if args.high <= args.low:
+        log("--high must be greater than --low (hysteresis)")
+        return 2
+    key = args.key
+    if args.key_file:
+        with open(args.key_file, encoding="utf-8") as f:
+            key = f.read().strip()
+    if not key:
+        log("no API key: set PICLITE_KEY or PICLITE_KEY_FILE")
+        return 2
+    if args.colab_gpu and not args.local:
+        # `colab run` provisions a fresh VM, runs the local script, then releases
+        # the VM — exactly the on-demand pattern (it blocks until the script
+        # exits, and the script exits when the queue drains via --drain).
+        script = os.path.abspath(args.colab_script)
+        colab_cmd = (f"colab run --gpu {args.colab_gpu} {shlex.quote(script)} "
+                     f"--url {shlex.quote(args.url)} --drain {args.colab_args}")
+        args.local = colab_cmd
+        log(f"colab backend armed: {colab_cmd}")
+
+    if not args.local and not args.notify_url:
+        log("nothing to do: pass --local CMD or --notify-url URL")
+        return 2
+
+    running = True
+
+    def stop(_signum, _frame):
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+
+    worker = None
+    worker_started = 0.0
+    last_notify = 0.0
+
+    def ccu_balance():
+        """Best-effort compute-unit balance from `colab usage` (None when unknown)."""
+        if args.min_ccu <= 0:
+            return None
+        try:
+            out = subprocess.run(["colab", "usage"], capture_output=True, text=True, timeout=60).stdout
+        except Exception as e:
+            log(f"colab usage failed: {e}")
+            return None
+        nums = [float(n.replace(",", "")) for n in __import__("re").findall(r"\d[\d,]*\.?\d*", out)]
+        return max(nums) if nums else None
+
+    def stop_worker(reason):
+        nonlocal worker
+        if worker is None:
+            return
+        log(f"stopping worker ({reason})")
+        if args.dry_run:
+            worker = None
+            return
+        worker.terminate()
+        try:
+            worker.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            worker.kill()
+        worker = None
+
+    while running:
+        try:
+            queued, claimed = queue_depth(args.url, key, args.type)
+        except Exception as e:
+            log(f"depth poll failed: {e}")
+            queued, claimed = 0, 0
+
+        alive = worker is not None and worker.poll() is None
+        if worker is not None and not alive:
+            log("worker exited on its own")
+            worker = None
+
+        if alive and args.max_run and time.time() - worker_started > args.max_run:
+            stop_worker(f"max-run {args.max_run}s")
+
+        log(f"queue {args.type}: queued={queued} claimed={claimed} worker={'on' if alive else 'off'}")
+
+        if not alive and queued >= args.high:
+            if args.colab_gpu:
+                balance = ccu_balance()
+                if balance is not None and balance < args.min_ccu:
+                    log(f"skipping wake: compute-unit balance {balance} < {args.min_ccu}")
+                    if args.once:
+                        return 0
+                    time.sleep(max(5, args.cooldown))
+                    continue
+            if args.local:
+                log(f"waking worker: {queued} >= {args.high}")
+                if not args.dry_run:
+                    worker = subprocess.Popen(shlex.split(args.local))
+                worker_started = time.time()
+            elif args.notify_url and (time.time() - last_notify) > max(60, args.cooldown * 5):
+                notify(args.notify_url, args.message.format(type=args.type, queued=queued))
+                last_notify = time.time()
+
+        if alive and queued <= args.low and claimed == 0:
+            stop_worker(f"queue drained ({queued} <= {args.low})")
+
+        if args.once:
+            return 0
+        time.sleep(max(5, args.cooldown))
+
+    stop_worker("shutdown")
+    if args.colab_gpu and not args.dry_run:
+        # Terminating `colab run` may leave the VM to be reaped by the backend;
+        # an explicit stop releases it immediately when a session lingers.
+        try:
+            subprocess.run(["colab", "stop"], capture_output=True, timeout=120)
+        except Exception:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
