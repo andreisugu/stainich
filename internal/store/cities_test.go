@@ -1,0 +1,66 @@
+package store
+
+import (
+	"testing"
+	"time"
+)
+
+// TestGetDistinctCitiesGroupsByOwner pins the place browser's source query: it
+// counts live assets per (city, state, country) for one owner, skips rows with
+// no city, and never blends another user's library into the counts.
+func TestGetDistinctCitiesGroupsByOwner(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+	owner := mustUser(t, s, "cities@example.com")
+	other := mustUser(t, s, "cities-other@example.com")
+	now := time.Now().UTC()
+
+	lisbonA := mustAsset(t, s, owner.ID, "lisbon-a.jpg", now, "sum-lisbon-a")
+	lisbonB := mustAsset(t, s, owner.ID, "lisbon-b.jpg", now.Add(time.Minute), "sum-lisbon-b")
+	porto := mustAsset(t, s, owner.ID, "porto.jpg", now.Add(2*time.Minute), "sum-porto")
+	noCity := mustAsset(t, s, owner.ID, "nowhere.jpg", now.Add(3*time.Minute), "sum-nowhere")
+	trashed := mustAsset(t, s, owner.ID, "lisbon-trashed.jpg", now.Add(4*time.Minute), "sum-lisbon-tr")
+	foreign := mustAsset(t, s, other.ID, "lisbon-foreign.jpg", now.Add(5*time.Minute), "sum-lisbon-fo")
+
+	putExif := func(assetID, city, state, country string) {
+		t.Helper()
+		if err := s.UpsertAssetExif(&AssetExif{
+			AssetID: assetID, City: city, State: state, Country: country,
+		}); err != nil {
+			t.Fatalf("UpsertAssetExif(%q): %v", city, err)
+		}
+	}
+	putExif(lisbonA.ID, "Lisbon", "Lisboa", "Portugal")
+	putExif(lisbonB.ID, "Lisbon", "Lisboa", "Portugal")
+	putExif(porto.ID, "Porto", "Porto", "Portugal")
+	putExif(noCity.ID, "", "", "")
+	putExif(trashed.ID, "Lisbon", "Lisboa", "Portugal")
+	putExif(foreign.ID, "Lisbon", "Lisboa", "Portugal")
+	if err := s.TrashAssets(owner.ID, []string{trashed.ID}); err != nil {
+		t.Fatalf("TrashAssets: %v", err)
+	}
+
+	cities, err := s.GetDistinctCities(owner.ID)
+	if err != nil {
+		t.Fatalf("GetDistinctCities: %v", err)
+	}
+	counts := map[string]int64{}
+	for _, city := range cities {
+		if city.Exif == nil {
+			t.Fatalf("city row without exif: %+v", city)
+		}
+		if city.Exif.City == "" {
+			t.Fatalf("empty city was reported: %+v", city)
+		}
+		counts[city.Exif.City] = city.SizeBytes
+	}
+	if len(counts) != 2 {
+		t.Fatalf("cities = %+v, want Lisbon and Porto only", counts)
+	}
+	if counts["Lisbon"] != 2 {
+		t.Fatalf("Lisbon count = %d, want 2 (trashed and foreign excluded)", counts["Lisbon"])
+	}
+	if counts["Porto"] != 1 {
+		t.Fatalf("Porto count = %d, want 1", counts["Porto"])
+	}
+}

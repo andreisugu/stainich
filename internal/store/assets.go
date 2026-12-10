@@ -1294,10 +1294,17 @@ func (s *Store) GetMapMarkers(ownerID string, isFav *bool) ([]MapMarker, error) 
 // GetDistinctCities returns one synthetic asset per city grouping. Its ID is
 // empty, Exif carries the location and SizeBytes carries the asset count, which
 // is all /api/search/cities needs without a dedicated model.
+//
+// Only about 6% of a library carries a city, so the scan starts from the city
+// entries in asset_exif (idx_asset_exif_city) and probes assets for ownership.
+// The CROSS JOIN pins that loop order: left to itself the planner walks all
+// 221k assets and probes exif per row, which measured 10 s against 0.3 s here.
+// idx_assets_id_owner_live keeps the ownership probe index-only.
 func (s *Store) GetDistinctCities(ownerID string) ([]Asset, error) {
 	rows, err := s.reader().Query(`SELECT e.city, e.state, e.country, COUNT(*)
-		FROM assets a JOIN asset_exif e ON e.asset_id = a.id
-		WHERE a.owner_id = ? AND a.deleted_at IS NULL AND e.city <> ''
+		FROM asset_exif e CROSS JOIN assets a
+		WHERE a.id = e.asset_id AND e.city <> ''
+		  AND a.owner_id = ? AND a.deleted_at IS NULL
 		GROUP BY e.city, e.state, e.country
 		ORDER BY COUNT(*) DESC, e.city ASC`, ownerID)
 	if err != nil {

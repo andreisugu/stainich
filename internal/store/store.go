@@ -369,6 +369,10 @@ var schemaStatements = []string{
 	`DROP INDEX IF EXISTS idx_assets_timeline_bucket`,
 	`CREATE INDEX IF NOT EXISTS idx_assets_timeline_month ON assets(owner_id, visibility, deleted_at, substr(file_created_at, 1, 7))`,
 	`CREATE INDEX IF NOT EXISTS idx_assets_path_size ON assets(original_path, size_bytes)`,
+	// Place browsing starts from the handful of rows that carry a city and asks
+	// only for ownership, so the probe from asset_exif never has to open a
+	// 590 MB table page. See GetDistinctCities.
+	`CREATE INDEX IF NOT EXISTS idx_assets_id_owner_live ON assets(id, owner_id, deleted_at)`,
 	// Stacks are rare: a partial index keeps GET /stacks an index scan instead of a
 	// 221k-row table scan, and it only carries rows that are actually stacked.
 	`CREATE INDEX IF NOT EXISTS idx_assets_stack ON assets(owner_id, stack_id)
