@@ -614,3 +614,55 @@ func (s *Store) GetAlbumAssets(albumID string) ([]Asset, error) {
 	}
 	return assets, nil
 }
+
+// syncAlbumMembershipForLock keeps the mobile app's album views in step with
+// the locked folder. Immich's app filters album assets by deletedAt only, not
+// visibility, so locked assets keep showing there. The actual album_assets rows
+// stay intact; we emit sync tombstones on lock and fresh add events on unlock.
+func (s *Store) syncAlbumMembershipForLock(ownerID, assetID string, locked bool) error {
+	rows, err := s.reader().Query(`SELECT album_id FROM album_assets WHERE asset_id = ?`, assetID)
+	if err != nil {
+		return fmt.Errorf("store: locked album memberships: %w", err)
+	}
+	albums := make([]string, 0, 4)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return fmt.Errorf("store: locked album memberships: %w", err)
+		}
+		albums = append(albums, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("store: locked album memberships: %w", err)
+	}
+	rows.Close()
+	if len(albums) == 0 {
+		return nil
+	}
+	now := ts(time.Now().UTC())
+	for _, albumID := range albums {
+		if locked {
+			if _, err := s.db.Exec(`INSERT INTO sync_deletes
+				(entity_type, entity_id, parent_id, owner_id, deleted_at, update_id)
+				VALUES('AlbumToAssetDeleteV1', ?, ?, ?, ?, ?)
+				ON CONFLICT(entity_type, entity_id, parent_id) DO UPDATE SET
+					deleted_at = excluded.deleted_at, update_id = excluded.update_id`,
+				assetID, albumID, ownerID, now, NewUpdateID()); err != nil {
+				return fmt.Errorf("store: lock album tombstone: %w", err)
+			}
+		} else {
+			if _, err := s.db.Exec(`DELETE FROM sync_deletes
+				WHERE entity_type = 'AlbumToAssetDeleteV1' AND entity_id = ? AND parent_id = ?`,
+				assetID, albumID); err != nil {
+				return fmt.Errorf("store: unlock album tombstone: %w", err)
+			}
+			if _, err := s.db.Exec(`UPDATE album_assets SET updated_at = ?, update_id = ?
+				WHERE album_id = ? AND asset_id = ?`, now, NewUpdateID(), albumID, assetID); err != nil {
+				return fmt.Errorf("store: unlock album membership: %w", err)
+			}
+		}
+	}
+	return nil
+}

@@ -801,8 +801,8 @@ func (s *Store) QueryAssets(f AssetFilter) ([]Asset, int, error) {
 // UpdateAssetFields applies a partial asset edit. Only non-nil pointers are
 // written; any successful edit bumps update_id for sync.
 func (s *Store) UpdateAssetFields(ownerID, id string, isFav *bool, visibility *string, desc *string, lat, lon *float64, rating *int, dtOrig *time.Time) (*Asset, error) {
-	var owner string
-	err := s.reader().QueryRow(`SELECT owner_id FROM assets WHERE id = ?`, id).Scan(&owner)
+	var owner, oldVisibility string
+	err := s.reader().QueryRow(`SELECT owner_id, visibility FROM assets WHERE id = ?`, id).Scan(&owner, &oldVisibility)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -849,6 +849,11 @@ func (s *Store) UpdateAssetFields(ownerID, id string, isFav *bool, visibility *s
 	// assets_fts.asset_id is UNINDEXED, so each reindex scans 221k rows (~0.5s).
 	if desc != nil {
 		if err := s.reindexAsset(id); err != nil {
+			return nil, err
+		}
+	}
+	if visibility != nil && *visibility != oldVisibility && (*visibility == "locked" || oldVisibility == "locked") {
+		if err := s.syncAlbumMembershipForLock(ownerID, id, *visibility == "locked"); err != nil {
 			return nil, err
 		}
 	}
