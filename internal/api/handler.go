@@ -156,6 +156,11 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("GET /api/libraries", h.handleLibraries)
 	mux.HandleFunc("GET /api/notifications", h.handleNotifications)
 	mux.HandleFunc("GET /api/view/folder/unique-paths", h.handleFolderUniquePaths)
+	mux.HandleFunc("GET /api/view/folder", h.handleFolderAssets)
+	mux.HandleFunc("GET /api/duplicates", h.handleDuplicates)
+	mux.HandleFunc("DELETE /api/duplicates", h.handleDeleteDuplicates)
+	mux.HandleFunc("POST /api/duplicates/resolve", h.handleResolveDuplicates)
+	mux.HandleFunc("DELETE /api/duplicates/{id}", h.handleDeleteDuplicateGroup)
 
 	// ---- Socket.IO graceful stub ----
 	mux.HandleFunc("GET /api/socket.io/", h.handleSocketIOGet)
