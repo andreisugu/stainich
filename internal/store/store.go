@@ -36,9 +36,12 @@ import (
 const monthCountsMarker = "asset_month_counts_v1"
 
 // readPoolSize bounds the reader connections that share the WAL with the single
-// writer. Two would cover "one long scan read plus one API read"; three leaves
-// room for a second API request and costs about 1 MiB of page cache each.
-const readPoolSize = 3
+// writer. The mobile client keeps a long sync stream open while it renders
+// thumbnails, uploads assets, and refreshes /users/me; three connections let
+// those queue behind each other (observed 8.5s /users/me on a 0.5s query), so
+// keep enough headroom for the sync stream plus concurrent API reads. Each
+// connection costs about 1 MiB of page cache.
+const readPoolSize = 8
 
 var (
 	// ErrNotFound is returned when a requested record does not exist.
