@@ -605,15 +605,133 @@ func (h *Handler) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	writeError(w, http.StatusNotFound, "Session not found")
 }
 
+// w5UserSession returns one of the caller's own sessions, or (nil, nil) when the
+// id is not theirs. A user keeps a handful of sessions, so the list is the
+// lookup; anything else would need a new query for the same answer.
+func (h *Handler) w5UserSession(userID, id string) (*store.Session, error) {
+	sessions, err := h.st.ListSessions(userID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range sessions {
+		if sessions[i].ID == id {
+			return &sessions[i], nil
+		}
+	}
+	return nil, nil
+}
+
+type w5SessionCreateRequest struct {
+	// Duration is part of the casting DTO. PicLite sessions do not expire, so it
+	// is accepted and ignored rather than stored and misreported as an expiry.
+	Duration   *int   `json:"duration"`
+	DeviceType string `json:"deviceType"`
+	DeviceOS   string `json:"deviceOS"`
+}
+
+type w5SessionUpdateRequest struct {
+	IsPendingSyncReset *bool `json:"isPendingSyncReset"`
+}
+
+// handleCreateSession answers POST /api/sessions: a child session, used by the
+// app to hand a television its own credential. Immich refuses this for API-key
+// callers and so do we, because the answer is a bearer token.
+func (h *Handler) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	if auth.Session == nil {
+		writeError(w, http.StatusBadRequest, "This endpoint can only be used with a session token")
+		return
+	}
+	var req w5SessionCreateRequest
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	token, session, err := h.st.CreateSession(auth.User.ID, req.DeviceType, req.DeviceOS, "")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Could not create session")
+		return
+	}
+	dto := sessionToDTO(session, auth.Session.ID)
+	dto["token"] = token
+	writeJSON(w, http.StatusCreated, dto)
+}
+
+// handleUpdateSession answers PUT /api/sessions/{id}. The only field the spec
+// allows is isPendingSyncReset, which is stored as sent: true marks the session
+// so its next sync is a full re-send, false clears the mark.
+func (h *Handler) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	var req w5SessionUpdateRequest
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if req.IsPendingSyncReset == nil {
+		writeError(w, http.StatusBadRequest, "No fields to update")
+		return
+	}
+	session, err := h.w5UserSession(auth.User.ID, r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Could not list sessions")
+		return
+	}
+	if session == nil {
+		writeError(w, http.StatusNotFound, "Session not found")
+		return
+	}
+	if err := h.st.SetSessionPendingSyncReset(session.ID, *req.IsPendingSyncReset); err != nil {
+		writeError(w, http.StatusInternalServerError, "Could not update session")
+		return
+	}
+	session.IsPendingSync = *req.IsPendingSyncReset
+	current := ""
+	if auth.Session != nil {
+		current = auth.Session.ID
+	}
+	writeJSON(w, http.StatusOK, sessionToDTO(session, current))
+}
+
+// handleLockSession answers POST /api/sessions/{id}/lock. Immich clears the PIN
+// expiry on that session; PicLite has no expiry column, and the equivalent act
+// is dropping the elevation that /auth/session/unlock granted.
+func (h *Handler) handleLockSession(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	session, err := h.w5UserSession(auth.User.ID, r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Could not list sessions")
+		return
+	}
+	if session == nil {
+		writeError(w, http.StatusNotFound, "Session not found")
+		return
+	}
+	if err := h.st.SetSessionElevated(session.ID, false); err != nil {
+		writeError(w, http.StatusInternalServerError, "Could not lock session")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func sessionToDTO(s *store.Session, currentID string) map[string]any {
 	return map[string]any{
-		"id":         s.ID,
-		"current":    s.ID == currentID,
-		"deviceType": s.DeviceType,
-		"deviceOS":   s.DeviceOS,
-		"appVersion": s.AppVersion,
-		"createdAt":  isoTime(s.CreatedAt),
-		"updatedAt":  isoTime(s.UpdatedAt),
+		"id":                 s.ID,
+		"current":            s.ID == currentID,
+		"deviceType":         s.DeviceType,
+		"deviceOS":           s.DeviceOS,
+		"appVersion":         s.AppVersion,
+		"isPendingSyncReset": s.IsPendingSync,
+		"createdAt":          isoTime(s.CreatedAt),
+		"updatedAt":          isoTime(s.UpdatedAt),
 	}
 }
 

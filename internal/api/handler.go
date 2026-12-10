@@ -102,8 +102,11 @@ func (h *Handler) registerRoutes() {
 
 	// ---- Sessions & API keys ----
 	mux.HandleFunc("GET /api/sessions", h.handleListSessions)
+	mux.HandleFunc("POST /api/sessions", h.handleCreateSession)
 	mux.HandleFunc("DELETE /api/sessions", h.handleDeleteAllSessions)
+	mux.HandleFunc("PUT /api/sessions/{id}", h.handleUpdateSession)
 	mux.HandleFunc("DELETE /api/sessions/{id}", h.handleDeleteSession)
+	mux.HandleFunc("POST /api/sessions/{id}/lock", h.handleLockSession)
 	mux.HandleFunc("GET /api/api-keys", h.handleListAPIKeys)
 	mux.HandleFunc("POST /api/api-keys", h.handleCreateAPIKey)
 	mux.HandleFunc("DELETE /api/api-keys/{id}", h.handleDeleteAPIKey)
@@ -249,6 +252,7 @@ func (h *Handler) registerRoutes() {
 
 	// ---- People ----
 	mux.HandleFunc("GET /api/people", h.handleListPeople)
+	mux.HandleFunc("POST /api/people", h.handleCreatePerson)
 	mux.HandleFunc("PUT /api/people", h.handleUpdatePeople)
 	mux.HandleFunc("GET /api/people/{id}", h.handleGetPerson)
 	mux.HandleFunc("PUT /api/people/{id}", h.handleUpdatePerson)

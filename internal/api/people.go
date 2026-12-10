@@ -114,6 +114,53 @@ type w5PersonUpdateRequest struct {
 	FeatureFace *string `json:"featureFaceAssetId"`
 }
 
+// handleCreatePerson answers POST /api/people. Every field of the create schema
+// is optional, so an empty body is a valid nameless person: the app makes one
+// and renames it later, exactly as it would with a scanned person.
+func (h *Handler) handleCreatePerson(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	var req w5PersonUpdateRequest
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	person := &store.Person{OwnerID: auth.User.ID}
+	if req.Name != nil {
+		person.Name = strings.TrimSpace(*req.Name)
+	}
+	if req.IsHidden != nil {
+		person.IsHidden = *req.IsHidden
+	}
+	if req.IsFavorite != nil {
+		person.IsFavorite = *req.IsFavorite
+	}
+	if req.Color != nil {
+		person.Color = *req.Color
+	}
+	if req.BirthDate != nil {
+		if value := strings.TrimSpace(*req.BirthDate); value != "" {
+			birth := w5ParseTime(value)
+			if birth.IsZero() {
+				writeError(w, http.StatusBadRequest, "invalid birth date")
+				return
+			}
+			if birth.After(time.Now().UTC()) {
+				writeError(w, http.StatusBadRequest, "birth date cannot be in the future")
+				return
+			}
+			person.BirthDate = &birth
+		}
+	}
+	if err := h.st.UpsertPerson(person); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not create person")
+		return
+	}
+	writeJSON(w, http.StatusCreated, personToDTO(person))
+}
+
 func (h *Handler) handleUpdatePerson(w http.ResponseWriter, r *http.Request) {
 	auth := h.requireUser(w, r)
 	if auth == nil || auth.User == nil {
