@@ -33,6 +33,7 @@
     adminTimer: null,
     searchTimer: null,
     lightbox: { open: false, items: [], index: 0 },
+    slideshow: { active: false, timer: null },
     lb: null,
     activeModal: null,
     uploading: false
@@ -678,6 +679,19 @@
     });
   }
 
+  function viewArchive() {
+    renderFeedView({
+      nav: 'archive',
+      title: 'Archive',
+      subtitle: 'Hidden from the timeline, kept safe',
+      mode: 'archive',
+      params: { visibility: 'archive' },
+      emptyIcon: 'archive',
+      emptyTitle: 'Archive is empty',
+      emptyText: 'Archived photos stay here until you restore or delete them.'
+    });
+  }
+
   function viewTrash() {
     renderFeedView({
       nav: 'trash',
@@ -767,6 +781,7 @@
     download.setAttribute('aria-label', 'Download original');
     download.appendChild(icon('download'));
     var infoBtn = iconButton('info', 'Info', toggleInfo);
+    var slidesBtn = iconButton('play', 'Slideshow (P)', toggleSlideshow);
     tools.appendChild(fav);
     tools.appendChild(zoom);
     tools.appendChild(albumBtn);
@@ -776,6 +791,7 @@
     tools.appendChild(trashBtn);
     tools.appendChild(download);
     tools.appendChild(infoBtn);
+    tools.appendChild(slidesBtn);
 
     bar.appendChild(close);
     bar.appendChild(titleWrap);
@@ -839,6 +855,7 @@
       albumBtn: albumBtn, shareBtn: shareBtn, removeBtn: removeBtn,
       restoreBtn: restoreBtn, trashBtn: trashBtn, download: download,
       infoBtn: infoBtn, infoPanel: infoPanel, infoBody: infoBody,
+      slidesBtn: slidesBtn,
       media: media, stage: stage, prev: prev, next: next
     };
     return state.lb;
@@ -866,6 +883,7 @@
   }
 
   function closeLightbox() {
+    if (state.slideshow.timer) stopSlideshow();
     if (!state.lb) { state.lightbox.open = false; return; }
     state.lb.media.replaceChildren();
     state.lb.root.hidden = true;
@@ -884,6 +902,37 @@
     if (video) video.pause();
     state.lightbox.index = i;
     showLightboxAsset();
+  }
+
+  function stopSlideshow() {
+    if (state.slideshow.timer) clearInterval(state.slideshow.timer);
+    state.slideshow.timer = null;
+    state.slideshow.active = false;
+    if (state.lb && state.lb.slidesBtn) {
+      state.lb.slidesBtn.classList.remove('active');
+      state.lb.slidesBtn.title = 'Slideshow (P)';
+    }
+  }
+
+  function toggleSlideshow() {
+    if (!state.lightbox.open || !state.lb) return;
+    if (state.slideshow.timer) { stopSlideshow(); return; }
+    if (state.lightbox.items.length < 2) return;
+    var video = state.lb.media.querySelector('video');
+    if (video) video.pause();
+    if (state.lightbox.index >= state.lightbox.items.length - 1) {
+      state.lightbox.index = 0;
+      showLightboxAsset();
+    }
+    state.slideshow.active = true;
+    state.slideshow.timer = setInterval(function () {
+      if (!state.lightbox.open) { stopSlideshow(); return; }
+      var next = state.lightbox.index + 1;
+      state.lightbox.index = next >= state.lightbox.items.length ? 0 : next;
+      showLightboxAsset();
+    }, 3000);
+    state.lb.slidesBtn.classList.add('active');
+    state.lb.slidesBtn.title = 'Stop slideshow (P)';
   }
 
   function showLightboxAsset() {
@@ -928,7 +977,9 @@
     lb.shareBtn.hidden = !canManage;
     lb.trashBtn.hidden = !canManage || state.feedMode === 'trash';
     lb.removeBtn.hidden = !canManage || !state.albumContext;
-    lb.restoreBtn.hidden = !canManage || state.feedMode !== 'trash';
+    lb.restoreBtn.hidden = !canManage || (state.feedMode !== 'trash' && state.feedMode !== 'archive');
+    lb.restoreBtn.title = state.feedMode === 'archive' ? 'Restore from archive' : 'Restore from trash';
+    lb.slidesBtn.hidden = state.lightbox.items.length < 2;
     lb.infoBtn.hidden = shareHidesMetadata();
     lb.download.hidden = !!shareKey && state.sharedLink && state.sharedLink.allowDownload === false;
     lb.fav.classList.toggle('active', !!asset.isFavorite);
@@ -1013,6 +1064,13 @@
     var asset = currentLightboxAsset();
     if (!asset) return;
     try {
+      if (state.feedMode === 'archive') {
+        await api('/assets/' + encodeURIComponent(asset.id), { method: 'PUT', json: { visibility: 'timeline' } });
+        removeAssetFromFeed(asset.id);
+        closeLightbox();
+        toast('Restored from archive', 'success');
+        return;
+      }
       await api('/trash/restore/assets', { method: 'POST', json: { ids: [asset.id] } });
       removeAssetFromFeed(asset.id);
       closeLightbox();
@@ -2317,6 +2375,7 @@
   var NAV = [
     { id: 'photos', label: 'Photos', icon: 'photos', path: '/' },
     { id: 'favorites', label: 'Favorites', icon: 'heart', path: '/favorites' },
+    { id: 'archive', label: 'Archive', icon: 'archive', path: '/archive' },
     { id: 'albums', label: 'Albums', icon: 'albums', path: '/albums' },
     { id: 'people', label: 'People', icon: 'people', path: '/people' },
     { id: 'search', label: 'Places', icon: 'search', path: '/search' },
@@ -2475,6 +2534,7 @@
     var m;
     if (path === '/') return viewPhotos();
     if (path === '/favorites') return viewFavorites();
+    if (path === '/archive') return viewArchive();
     if (path === '/albums') return viewAlbums();
     if ((m = path.match(/^\/albums\/([^/]+)$/))) return viewAlbum(decodeURIComponent(m[1]));
     if (path === '/people') return viewPeople();
@@ -2502,6 +2562,8 @@
       else if (e.key === 'ArrowRight') { lightboxStep(1); e.preventDefault(); }
       else if (e.key === 'f' || e.key === 'F') { if (!state.sharedKey) toggleFavorite(); }
       else if (e.key === 'i' || e.key === 'I') toggleInfo();
+      else if (e.key === 'z' || e.key === 'Z') { if (!state.lb.zoom.hidden) { e.preventDefault(); toggleZoom(); } }
+      else if (e.key === 'p' || e.key === 'P') { e.preventDefault(); toggleSlideshow(); }
     });
     window.addEventListener('popstate', route);
   }
