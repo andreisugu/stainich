@@ -360,6 +360,43 @@ func (s *Store) getExif(assetID string) (*AssetExif, error) {
 	return ex, nil
 }
 
+// LockedAssetIDs reports which of the given assets sit behind the locked
+// visibility gate, so callers deciding whether a cover may be shown do not
+// load whole asset rows (and their exif) just to read one column.
+func (s *Store) LockedAssetIDs(ids []string) (map[string]bool, error) {
+	out := make(map[string]bool, len(ids))
+	unique := uniqueStrings(ids)
+	for start := 0; start < len(unique); start += batchChunk {
+		end := start + batchChunk
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		rows, err := s.reader().Query(`SELECT a.id FROM assets a
+			WHERE a.visibility = 'locked' AND a.id IN (`+placeholders(len(chunk))+`)`,
+			stringArgs(chunk)...)
+		if err != nil {
+			return nil, fmt.Errorf("store: locked assets batch: %w", err)
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("store: locked assets batch: %w", err)
+			}
+			out[id] = true
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: locked assets batch: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return nil, fmt.Errorf("store: locked assets batch: %w", err)
+		}
+	}
+	return out, nil
+}
+
 func (s *Store) exifByIDs(ids []string) (map[string]*AssetExif, error) {
 	out := make(map[string]*AssetExif, len(ids))
 	for start := 0; start < len(ids); start += 200 {

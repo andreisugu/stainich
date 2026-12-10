@@ -214,6 +214,41 @@ func (s *Store) GetUserByID(id string) (*User, error) {
 	return u, nil
 }
 
+// UsersByIDs loads several users in one pass, keyed by id. Ids that do not
+// resolve are simply absent, matching GetUserByID's not-found contract.
+func (s *Store) UsersByIDs(ids []string) (map[string]*User, error) {
+	out := make(map[string]*User, len(ids))
+	unique := uniqueStrings(ids)
+	for start := 0; start < len(unique); start += batchChunk {
+		end := start + batchChunk
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		rows, err := s.reader().Query(`SELECT `+userSelectColumns+`
+			FROM users u WHERE u.id IN (`+placeholders(len(chunk))+`)`, stringArgs(chunk)...)
+		if err != nil {
+			return nil, fmt.Errorf("store: users batch: %w", err)
+		}
+		for rows.Next() {
+			u, err := scanUser(rows)
+			if err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("store: users batch: %w", err)
+			}
+			out[u.ID] = u
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: users batch: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return nil, fmt.Errorf("store: users batch: %w", err)
+		}
+	}
+	return out, nil
+}
+
 // GetUserByEmail loads a single user by lowercased email address.
 func (s *Store) GetUserByEmail(email string) (*User, error) {
 	email = strings.ToLower(strings.TrimSpace(email))

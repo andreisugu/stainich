@@ -71,28 +71,62 @@ func (h *Handler) handleListAlbums(w http.ResponseWriter, r *http.Request) {
 		sharedFilter, hasSharedFilter = w5BoolQuery(query.Get("isShared"))
 	}
 
+	albumIDs := make([]string, len(albums))
+	for i, album := range albums {
+		albumIDs[i] = album.ID
+	}
+	if assetID != "" {
+		containing, err := h.st.AlbumsContainingAsset(albumIDs, assetID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not list albums")
+			return
+		}
+		kept := make([]store.Album, 0, len(albums))
+		keptIDs := make([]string, 0, len(albums))
+		for _, album := range albums {
+			if !containing[album.ID] {
+				continue
+			}
+			kept = append(kept, album)
+			keptIDs = append(keptIDs, album.ID)
+		}
+		albums, albumIDs = kept, keptIDs
+	}
+
+	members, err := h.st.AlbumUsersByAlbum(albumIDs)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not list albums")
+		return
+	}
+	userIDs := make([]string, 0, len(albums))
+	coverIDs := make([]string, 0, len(albums))
+	for _, album := range albums {
+		userIDs = append(userIDs, album.OwnerID)
+		if album.ThumbnailAssetID != nil && *album.ThumbnailAssetID != "" {
+			coverIDs = append(coverIDs, *album.ThumbnailAssetID)
+		}
+		for _, member := range members[album.ID] {
+			userIDs = append(userIDs, member.UserID)
+		}
+	}
+	users, err := h.st.UsersByIDs(userIDs)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not list albums")
+		return
+	}
+	locked, err := h.st.LockedAssetIDs(coverIDs)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not list albums")
+		return
+	}
+
 	out := make([]map[string]any, 0, len(albums))
 	for _, album := range albums {
-		if assetID != "" {
-			assets, err := h.st.GetAlbumAssets(album.ID)
-			if err != nil {
-				continue
-			}
-			found := false
-			for _, asset := range assets {
-				if asset.ID == assetID {
-					found = true
-					break
-				}
-			}
-			if !found {
-				continue
-			}
+		if album.ThumbnailAssetID != nil && locked[*album.ThumbnailAssetID] {
+			album.ThumbnailAssetID = nil
 		}
-		dto, _, _, err := h.w5AlbumByID(album.ID, false, auth)
-		if err != nil {
-			continue
-		}
+		dto := albumToDTO(&album, users[album.OwnerID], members[album.ID],
+			users, nil, false, auth)
 		if hasSharedFilter {
 			shared, _ := dto["shared"].(bool)
 			if shared != *sharedFilter {
@@ -175,17 +209,50 @@ func (h *Handler) handleAlbumStatistics(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, "could not list albums")
 		return
 	}
+	albumIDs := make([]string, len(albums))
+	for i, album := range albums {
+		albumIDs[i] = album.ID
+	}
+	members, err := h.st.AlbumUsersByAlbum(albumIDs)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not list albums")
+		return
+	}
+	memberIDs := make([]string, 0, len(albums))
+	for _, album := range albums {
+		for _, member := range members[album.ID] {
+			memberIDs = append(memberIDs, member.UserID)
+		}
+	}
+	users, err := h.st.UsersByIDs(memberIDs)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not list albums")
+		return
+	}
 	owned, shared := 0, 0
 	for _, album := range albums {
-		dto, loaded, users, err := h.w5AlbumByID(album.ID, false, auth)
-		if err != nil {
-			continue
-		}
-		if loaded.OwnerID == auth.User.ID {
+		if album.OwnerID == auth.User.ID {
 			owned++
 		}
-		isShared, _ := dto["shared"].(bool)
-		if isShared && len(users) > 0 {
+		// albumToDTO calls an album shared when it renders more than one user:
+		// the owner, plus every member whose user row still exists and who is
+		// not the owner. Count exactly that instead of building each DTO.
+		_, ownerShown := users[album.OwnerID]
+		shown := map[string]bool{}
+		for _, member := range members[album.ID] {
+			if _, ok := users[member.UserID]; !ok {
+				continue
+			}
+			if ownerShown && member.UserID == album.OwnerID {
+				continue
+			}
+			shown[member.UserID] = true
+		}
+		total := len(shown)
+		if ownerShown {
+			total++
+		}
+		if total > 1 && len(members[album.ID]) > 0 {
 			shared++
 		}
 	}

@@ -1190,6 +1190,25 @@ func stringArgs(vals []string) []any {
 	return out
 }
 
+// batchChunk is the IN (...) width used by the batch loaders. It stays well
+// under SQLite's bound-variable limit and keeps each statement small.
+const batchChunk = 200
+
+// uniqueStrings drops repeated values while keeping first-seen order, so batch
+// lookups never ask for the same id twice.
+func uniqueStrings(vals []string) []string {
+	seen := make(map[string]bool, len(vals))
+	out := make([]string, 0, len(vals))
+	for _, v := range vals {
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	return out
+}
+
 func withPrefix(prefix string, cols []string) string {
 	parts := make([]string, len(cols))
 	for i, c := range cols {
