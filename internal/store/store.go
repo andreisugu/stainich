@@ -354,6 +354,7 @@ var schemaStatements = []string{
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_assets_owner ON assets(owner_id, file_created_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_assets_owner_update ON assets(owner_id, update_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_assets_update ON assets(update_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_assets_owner_usage ON assets(owner_id, deleted_at, type, size_bytes)`,
 	`CREATE INDEX IF NOT EXISTS idx_assets_checksum ON assets(owner_id, checksum)`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_assets_checksum_unique ON assets(owner_id, checksum) WHERE checksum != '' AND deleted_at IS NULL`,
@@ -503,6 +504,7 @@ var schemaStatements = []string{
 		PRIMARY KEY (entity_type, entity_id, parent_id)
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_sync_deletes_owner ON sync_deletes(owner_id, entity_type, update_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_sync_deletes_update ON sync_deletes(update_id)`,
 	`CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(asset_id UNINDEXED, text, tokenize='unicode61 remove_diacritics 2')`,
 	// asset_month_counts is the timeline's monthly aggregate. Keeping it in the
 	// database turns the bucket query from a 220k-row index scan into a lookup of
