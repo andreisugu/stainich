@@ -142,6 +142,28 @@ nano ~/.config/piclite/vpn-authkey && chmod 600 ~/.config/piclite/vpn-authkey
 
 `ondemand.py` refuses to wake while that file is missing, naming it in the log.
 
+### Running the trigger on an always-on host
+
+A desktop timer only fires while that desktop is awake, which is not "on demand".
+Put the trigger on a small always-on box instead:
+
+1. `uv tool install google-colab-cli` there.
+2. Give it a headless credential. `gcloud` is not needed: if any machine already
+   has a working `colab` login, the refresh token lives in the OS keyring under
+   service `google-colab-cli`, user `oauth_token`, and becomes an ADC file
+   (`{"type":"authorized_user", client_id, client_secret, refresh_token}`) at
+   `~/.config/gcloud/application_default_credentials.json`, mode 600. The CLI then
+   runs with `--auth adc` and never needs a browser.
+3. Copy `ondemand.py`, the worker scripts, the join script and both keys (600).
+4. One user unit + timer per job type, and `loginctl enable-linger <user>` so they
+   start at boot without a login. `--colab-cpu` gives a CPU session (no `--gpu`),
+   which is right for OCR and face detection: they need no accelerator and a CPU
+   runtime spends no compute units, so only CLIP is worth a T4.
+
+Measured on the current always-on host: a check costs ~14 MB RSS and 0.4 s of CPU,
+the queue poll goes through the private network, and a full OCR/face session
+provisions, joins, drains and releases in under a minute.
+
 ### Colab login (this box has no `gcloud`)
 
 `gcloud auth application-default login` is *not* an option here: the SDK is not

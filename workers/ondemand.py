@@ -79,7 +79,8 @@ def colab_vpn_command(prefix, args, session):
     stays outside this tree because it is deployment-specific.
     """
     steps = [
-        [*prefix, "new", "--gpu", args.colab_gpu, "--session", session],
+        [*prefix, "new", *(["--gpu", args.colab_gpu] if args.colab_gpu else []),
+         "--session", session],
         [*prefix, "upload", "-s", session, os.path.abspath(args.colab_vpn_key_file), "/content/.vpnkey"],
         [*prefix, "upload", "-s", session, os.path.abspath(args.key_file), "/content/.workerkey"],
         [*prefix, "upload", "-s", session, os.path.abspath(args.colab_script), "/content/worker.py"],
@@ -119,6 +120,9 @@ def main():
                     help="hard stop for a local worker after N seconds (0 = no limit)")
     ap.add_argument("--colab-gpu", default="",
                     help="wake a Colab runtime with `colab run --gpu <this>` (e.g. T4, A100)")
+    ap.add_argument("--colab-cpu", action="store_true",
+                    help="use a CPU-only session instead of a GPU: OCR and face detection "
+                         "need no accelerator, and CPU runtimes do not spend compute units")
     ap.add_argument("--colab-script", default="workers/clip/worker.py",
                     help="script `colab run` executes on the GPU VM (must accept the worker flags)")
     ap.add_argument("--colab-args", default="--poll 2 --batch 4 --lease 900",
@@ -157,7 +161,7 @@ def main():
         return 2
     colab_prefix = ["colab"] + (["--auth", args.colab_auth] if args.colab_auth else [])
     colab_blocked = ""
-    if args.colab_gpu and not args.local:
+    if (args.colab_gpu or args.colab_cpu) and not args.local:
         vpn_ready = bool(
             args.colab_vpn_script and args.colab_vpn_key_file
             and os.path.isfile(args.colab_vpn_script) and os.path.isfile(args.colab_vpn_key_file)
@@ -178,7 +182,7 @@ def main():
             session = args.colab_session or f"piclite-{args.type}"
             args.local = colab_vpn_command(colab_prefix, args, session)
             log(f"colab backend armed over mesh VPN (session {session}): {args.local}")
-        elif args.colab_public_url:
+        elif args.colab_public_url and args.colab_gpu:
             # `colab run` provisions a fresh VM, runs the local script, then releases
             # the VM — it blocks until the script exits, and the script exits when
             # the queue drains via --drain.
@@ -224,7 +228,7 @@ def main():
 
     def ccu_balance():
         """Best-effort compute-unit balance from `colab usage` (None when unknown)."""
-        if args.min_ccu <= 0:
+        if args.min_ccu <= 0 or not args.colab_gpu:
             return None
         try:
             out = subprocess.run(colab_prefix + ["usage"], capture_output=True, text=True, timeout=60).stdout
@@ -274,7 +278,7 @@ def main():
                     return 0
                 time.sleep(max(5, args.cooldown))
                 continue
-            if args.colab_gpu:
+            if args.colab_gpu or args.colab_cpu:
                 balance = ccu_balance()
                 if balance is not None and balance < args.min_ccu:
                     log(f"skipping wake: compute-unit balance {balance} < {args.min_ccu}")
@@ -308,7 +312,7 @@ def main():
         time.sleep(max(5, args.cooldown))
 
     stop_worker("shutdown")
-    if args.colab_gpu and not args.dry_run:
+    if (args.colab_gpu or args.colab_cpu) and not args.dry_run:
         # Terminating `colab run` may leave the VM to be reaped by the backend;
         # an explicit stop releases it immediately when a session lingers.
         try:
