@@ -359,6 +359,7 @@ var schemaStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_assets_checksum ON assets(owner_id, checksum)`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_assets_checksum_unique ON assets(owner_id, checksum) WHERE checksum != '' AND deleted_at IS NULL`,
 	`CREATE INDEX IF NOT EXISTS idx_assets_owner_visibility_date ON assets(owner_id, visibility, deleted_at, file_created_at DESC, id DESC)`,
+	`CREATE INDEX IF NOT EXISTS idx_assets_owner_date_id ON assets(owner_id, file_created_at DESC, id DESC)`,
 	`CREATE INDEX IF NOT EXISTS idx_assets_owner_favorite_date ON assets(owner_id, is_favorite, deleted_at, file_created_at DESC, id DESC)`,
 	`CREATE INDEX IF NOT EXISTS idx_assets_device ON assets(owner_id, device_id)`,
 	`DROP INDEX IF EXISTS idx_assets_timeline_bucket`,
@@ -467,6 +468,7 @@ var schemaStatements = []string{
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_asset_faces_asset ON asset_faces(asset_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_asset_faces_person ON asset_faces(person_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_asset_faces_asset_person ON asset_faces(asset_id, person_id, deleted_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_asset_faces_update ON asset_faces(update_id)`,
 	`CREATE TABLE IF NOT EXISTS shared_links (
 		id             TEXT PRIMARY KEY,

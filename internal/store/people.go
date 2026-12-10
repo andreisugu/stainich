@@ -100,6 +100,24 @@ func faceArgs(f *AssetFace) []any {
 	}
 }
 
+// GetFaceForPerson returns the best face bounding box for a person, preferring
+// the one Immich recorded as their thumbnail asset.
+func (s *Store) GetFaceForPerson(ownerID, personID, preferredAssetID string) (*AssetFace, error) {
+	row := s.reader().QueryRow(`SELECT `+faceSelectColumns+` FROM asset_faces f
+		JOIN assets a ON a.id = f.asset_id
+		WHERE f.owner_id = ? AND f.person_id = ? AND f.deleted_at IS NULL AND f.is_visible = 1
+		  AND a.deleted_at IS NULL
+		ORDER BY (f.asset_id = ?) DESC, f.updated_at DESC LIMIT 1`, ownerID, personID, preferredAssetID)
+	face, err := scanFace(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: face for person: %w", err)
+	}
+	return face, nil
+}
+
 // UpsertPerson inserts or updates an imported or manually created person.
 func (s *Store) UpsertPerson(p *Person) error {
 	if p == nil {
@@ -158,7 +176,7 @@ func (s *Store) ListPeople(ownerID string, withHidden bool) ([]Person, error) {
 		where += " AND p.is_hidden = 0"
 	}
 	rows, err := s.reader().Query(`SELECT `+personSelectColumns+` FROM people p
-		WHERE `+where+` ORDER BY p.name ASC, p.id ASC`, args...)
+		WHERE `+where+` ORDER BY (p.name = '') ASC, p.name ASC, p.id ASC`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: list people: %w", err)
 	}

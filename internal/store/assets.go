@@ -729,12 +729,19 @@ func ftsMatchQuery(q string) string {
 func (s *Store) QueryAssets(f AssetFilter) ([]Asset, int, error) {
 	whereSQL, args := assetWhere(f)
 	var total int
-	if err := s.reader().QueryRow(`SELECT COUNT(*) FROM assets a`+whereSQL, args...).Scan(&total); err != nil {
+	if f.PersonID != "" {
+		// Counting every asset with a correlated face EXISTS is a full scan of
+		// the 221k-row library. The person's faces are a much smaller set.
+		if err := s.reader().QueryRow(`SELECT COUNT(DISTINCT af.asset_id) FROM asset_faces af
+			JOIN assets a ON a.id = af.asset_id
+			WHERE af.owner_id = ? AND af.person_id = ? AND af.deleted_at IS NULL
+			  AND a.deleted_at IS NULL`, f.OwnerID, f.PersonID).Scan(&total); err != nil {
+			return nil, 0, fmt.Errorf("store: count person assets: %w", err)
+		}
+	} else if err := s.reader().QueryRow(`SELECT COUNT(*) FROM assets a`+whereSQL, args...).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("store: count assets: %w", err)
 	}
 	dir := orderDirection(f.Order)
-	q := `SELECT ` + assetSelectColumns + ` FROM assets a` + whereSQL +
-		` ORDER BY a.file_created_at ` + dir + `, a.id ` + dir + ` LIMIT ? OFFSET ?`
 	limit := -1
 	offset := 0
 	if f.Size > 0 {
@@ -743,7 +750,22 @@ func (s *Store) QueryAssets(f AssetFilter) ([]Asset, int, error) {
 			offset = (f.Page - 1) * f.Size
 		}
 	}
-	qargs := append(append([]any{}, args...), limit, offset)
+	var q string
+	var qargs []any
+	if f.PersonID != "" {
+		// Drive from the person's faces: scanning assets until 10 match can
+		// take tens of seconds when their photos are old.
+		q = `SELECT ` + assetSelectColumns + ` FROM asset_faces af
+			JOIN assets a ON a.id = af.asset_id
+			WHERE af.owner_id = ? AND af.person_id = ? AND af.deleted_at IS NULL
+			  AND a.deleted_at IS NULL
+			ORDER BY a.file_created_at ` + dir + `, a.id ` + dir + ` LIMIT ? OFFSET ?`
+		qargs = []any{f.OwnerID, f.PersonID, limit, offset}
+	} else {
+		q = `SELECT ` + assetSelectColumns + ` FROM assets a` + whereSQL +
+			` ORDER BY a.file_created_at ` + dir + `, a.id ` + dir + ` LIMIT ? OFFSET ?`
+		qargs = append(append([]any{}, args...), limit, offset)
+	}
 	rows, err := s.reader().Query(q, qargs...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("store: query assets: %w", err)

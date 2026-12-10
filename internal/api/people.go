@@ -1,7 +1,13 @@
 package api
 
 import (
+	"bytes"
+	"image"
+	"image/draw"
+	"image/jpeg"
+	"math"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -208,6 +214,73 @@ func (h *Handler) handleUpdatePeople(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// w5FaceCrop serves a square face crop from the cached grid thumbnail.
+// Immich's People tab shows faces, not whole photos. This costs one small
+// local decode and no network request.
+func (h *Handler) w5FaceCrop(assetID string, face *store.AssetFace) []byte {
+	if h.thumbs == nil || face == nil || face.ImageWidth <= 0 || face.ImageHeight <= 0 {
+		return nil
+	}
+	path, ok := h.thumbs.Exists(assetID, "thumbnail")
+	if !ok {
+		return nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	src, _, err := image.Decode(f)
+	if err != nil {
+		return nil
+	}
+	bounds := src.Bounds()
+	sx := float64(bounds.Dx()) / float64(face.ImageWidth)
+	sy := float64(bounds.Dy()) / float64(face.ImageHeight)
+	const pad = 0.18
+	padX := float64(face.ImageWidth) * pad
+	padY := float64(face.ImageHeight) * pad
+	x1 := int(math.Floor((float64(face.BoundingBoxX1) - padX) * sx))
+	y1 := int(math.Floor((float64(face.BoundingBoxY1) - padY) * sy))
+	x2 := int(math.Ceil((float64(face.BoundingBoxX2) + padX) * sx))
+	y2 := int(math.Ceil((float64(face.BoundingBoxY2) + padY) * sy))
+
+	// Square crop around the face centre, like Immich's avatars.
+	side := x2 - x1
+	if ht := y2 - y1; ht > side {
+		side = ht
+	}
+	cx, cy := (x1+x2)/2, (y1+y2)/2
+	x1, y1 = cx-side/2, cy-side/2
+	x2, y2 = x1+side, y1+side
+
+	// Clamp into the thumbnail, shifting rather than shrinking the crop.
+	if x1 < 0 {
+		x2 -= x1
+		x1 = 0
+	}
+	if y1 < 0 {
+		y2 -= y1
+		y1 = 0
+	}
+	if x2 > bounds.Dx() {
+		x2 = bounds.Dx()
+	}
+	if y2 > bounds.Dy() {
+		y2 = bounds.Dy()
+	}
+	if x1 >= x2 || y1 >= y2 {
+		return nil
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, x2-x1, y2-y1))
+	draw.Draw(dst, dst.Bounds(), src, image.Pt(bounds.Min.X+x1, bounds.Min.Y+y1), draw.Src)
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, dst, &jpeg.Options{Quality: 82}); err != nil {
+		return nil
+	}
+	return buf.Bytes()
+}
+
 func (h *Handler) handlePersonThumbnail(w http.ResponseWriter, r *http.Request) {
 	auth := h.requireUser(w, r)
 	if auth == nil || auth.User == nil {
@@ -222,13 +295,24 @@ func (h *Handler) handlePersonThumbnail(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusNotFound, "person not found")
 		return
 	}
-	if person.FaceAssetID == nil || *person.FaceAssetID == "" {
+	preferred := ""
+	if person.FaceAssetID != nil {
+		preferred = *person.FaceAssetID
+	}
+	face, ferr := h.st.GetFaceForPerson(auth.User.ID, id, preferred)
+	if ferr != nil || face == nil {
 		writeError(w, http.StatusNotFound, "person has no thumbnail")
 		return
 	}
-	asset, err := h.st.GetAsset(*person.FaceAssetID)
+	asset, err := h.st.GetAsset(face.AssetID)
 	if err != nil || asset.OwnerID != auth.User.ID {
 		writeError(w, http.StatusNotFound, "person thumbnail not found")
+		return
+	}
+	if crop := h.w5FaceCrop(asset.ID, face); len(crop) > 0 {
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Header().Set("Cache-Control", "private, max-age=86400")
+		_, _ = w.Write(crop)
 		return
 	}
 	h.w5ServeThumbnail(w, r, asset, "thumbnail")

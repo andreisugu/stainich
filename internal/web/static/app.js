@@ -28,6 +28,7 @@
     feedMode: '',
     albumContext: null,
     people: [],
+    showUnnamed: false,
     sharedKey: '',
     sharedLink: null,
     adminTimer: null,
@@ -1566,12 +1567,18 @@
 
   async function viewPeople() {
     setActiveNav('people');
-    setHeader('People', 'Named faces imported from your library');
     var view = $('#view');
     view.replaceChildren(loadingBlock());
     try {
       var people = peopleFrom(await api('/people'));
       state.people = people;
+      var unnamed = people.filter(function (p) { return !(p.name && p.name.trim()); }).length;
+      setHeader('People', 'Named faces imported from your library', [
+        actionButton(state.showUnnamed ? 'Hide unnamed' : 'Show unnamed (' + unnamed + ')', 'people', function () {
+          state.showUnnamed = !state.showUnnamed;
+          viewPeople();
+        }, 'ghost')
+      ]);
       renderPeopleGrid(view, people);
     } catch (err) {
       renderErrorState(view, err.message, 'Could not load people');
@@ -1579,17 +1586,18 @@
   }
 
   function renderPeopleGrid(view, people) {
+    var shown = people.filter(function (p) { return state.showUnnamed || !!(p.name && p.name.trim()); });
     view.replaceChildren();
-    if (!people.length) {
+    if (!shown.length) {
       var empty = el('div', 'empty');
       empty.appendChild(icon('people'));
-      empty.appendChild(el('h3', '', 'No people yet'));
+      empty.appendChild(el('h3', '', 'No named people yet'));
       empty.appendChild(el('p', '', 'Named faces from your Immich backup will appear here. PicLite does not run any ML models.'));
       view.appendChild(empty);
       return;
     }
     var grid = el('div', 'people-grid');
-    people.forEach(function (person) {
+    shown.forEach(function (person) {
       var card = el('a', 'person-card');
       card.href = '/people/' + encodeURIComponent(person.id);
       card.addEventListener('click', function (e) {
