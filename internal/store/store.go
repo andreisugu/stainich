@@ -697,6 +697,28 @@ var schemaStatements = []string{
 		updated_at TEXT NOT NULL,
 		PRIMARY KEY (asset_id, key)
 	)`,
+	// Memories the app creates or saves. The list endpoint also synthesises
+	// on-this-day groups from assets, which is why an empty table still answers.
+	`CREATE TABLE IF NOT EXISTS memories (
+		id         TEXT PRIMARY KEY,
+		owner_id   TEXT NOT NULL,
+		type       TEXT NOT NULL,
+		data       TEXT NOT NULL,
+		memory_at  TEXT NOT NULL,
+		seen_at    TEXT,
+		show_at    TEXT,
+		hide_at    TEXT,
+		is_saved   INTEGER NOT NULL DEFAULT 0,
+		deleted_at TEXT,
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_memories_owner_date ON memories(owner_id, memory_at)`,
+	`CREATE TABLE IF NOT EXISTS memory_assets (
+		memory_id TEXT NOT NULL,
+		asset_id  TEXT NOT NULL,
+		PRIMARY KEY (memory_id, asset_id)
+	)`,
 }
 
 func (s *Store) migrate() error {

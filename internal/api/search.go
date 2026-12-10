@@ -467,6 +467,16 @@ func (h *Handler) handleMemories(w http.ResponseWriter, r *http.Request) {
 			"subtitle":  "",
 		})
 	}
+	// Memories the app created are appended after the synthesised ones, so a
+	// memory shows up in the list it was created from.
+	stored, err := h.st.ListMemories(auth.User.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not load memories")
+		return
+	}
+	for i := range stored {
+		out = append(out, h.w5MemoryDTO(&stored[i], auth))
+	}
 	writeJSON(w, http.StatusOK, out)
 }
 

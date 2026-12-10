@@ -255,6 +255,13 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("GET /api/search/suggestions", h.handleSearchSuggestions)
 	mux.HandleFunc("GET /api/map/markers", h.handleMapMarkers)
 	mux.HandleFunc("GET /api/memories", h.handleMemories)
+	mux.HandleFunc("POST /api/memories", h.handleCreateMemory)
+	mux.HandleFunc("GET /api/memories/statistics", h.handleMemoryStatistics)
+	mux.HandleFunc("GET /api/memories/{id}", h.handleGetMemory)
+	mux.HandleFunc("PUT /api/memories/{id}", h.handleUpdateMemory)
+	mux.HandleFunc("DELETE /api/memories/{id}", h.handleDeleteMemory)
+	mux.HandleFunc("PUT /api/memories/{id}/assets", h.handleAddMemoryAssets)
+	mux.HandleFunc("DELETE /api/memories/{id}/assets", h.handleRemoveMemoryAssets)
 
 	// ---- People ----
 	mux.HandleFunc("GET /api/people", h.handleListPeople)
