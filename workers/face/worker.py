@@ -40,13 +40,18 @@ def _ensure_runtime():
     try:
         import cv2  # noqa: F401
         import numpy  # noqa: F401
+        # Embed mode needs the ONNX runtime and a Colab image already ships cv2 and
+        # numpy, so checking only those two skipped the install and died later with
+        # "No module named 'onnxruntime'".
+        import onnxruntime  # noqa: F401
         return
     except ImportError:
         pass
     if os.getenv("PICLITE_FACE_BOOTSTRAPPED"):
         raise SystemExit("opencv/numpy missing even after bootstrap")
     # log() is defined further down; this runs before it exists.
-    print("[face-worker] installing numpy + opencv-python-headless", file=sys.stderr, flush=True)
+    print("[face-worker] installing numpy + opencv-python-headless + onnxruntime",
+          file=sys.stderr, flush=True)
     subprocess.check_call([sys.executable, "-m", "pip", "install", "-q",
                            "numpy", "opencv-python-headless", "onnxruntime"])
     os.environ["PICLITE_FACE_BOOTSTRAPPED"] = "1"

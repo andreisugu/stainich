@@ -270,10 +270,17 @@ loop), so a fresh VM needs nothing staged:
 | `clip` | `workers/clip/worker.py` | 150 MiB encoders (default URLs) | `--drain`, `--poll 2` |
 | `ocr` | `workers/ocr/worker.py` | `rapidocr-onnxruntime` only (bundles ~15 MB of models) | `--drain` |
 | `face` | `workers/face/worker.py` | YuNet (default URL, ~230 KB) | `--mode detect --drain` |
-| `face-embed` | same script | ArcFace 512-d ONNX (**no default**: those weights are not redistributable) | `--mode embed --embed-model-url <url> --drain` |
+| `face-embed` | same script | ArcFace 512-d ONNX (**no default** in code; pass a URL) | `--mode embed --embed-model-url <url> --drain` |
 
 Measured on real Colab runtimes: OCR installed in ~8 s and read an invoice image
-correctly; face detect fetched YuNet and found 3 faces in 3 s. Running them needs
+correctly; face detect fetched YuNet and found 3 faces in 3 s. A face-embed session installed onnxruntime,
+pulled a 167 MiB ArcFace model in 2 s and stored 3 vectors (2048 bytes each).
+
+The ArcFace weights have no default because the upstream licence is
+non-commercial. That is fine for a personal server: point `--embed-model-url` at a
+build you are entitled to use, and the worker stages it into `--embed-model` on the
+VM. The always-on host's `face-embed` unit uses a public mirror for exactly that
+reason. Running them needs
 the mesh-VPN session form, because the trigger uploads more than one file:
 
 ```sh
