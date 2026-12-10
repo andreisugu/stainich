@@ -284,6 +284,7 @@ var schemaStatements = []string{
 		profile_changed_at   TEXT NOT NULL DEFAULT '',
 		quota_size_in_bytes  INTEGER,
 		should_change_password INTEGER NOT NULL DEFAULT 0,
+		pin_code_hash        TEXT,
 		deleted_at           TEXT,
 		created_at           TEXT NOT NULL,
 		updated_at           TEXT NOT NULL,
@@ -299,6 +300,7 @@ var schemaStatements = []string{
 		device_os       TEXT NOT NULL DEFAULT '',
 		app_version     TEXT NOT NULL DEFAULT '',
 		is_pending_sync INTEGER NOT NULL DEFAULT 0,
+		is_elevated     INTEGER NOT NULL DEFAULT 0,
 		created_at      TEXT NOT NULL,
 		updated_at      TEXT NOT NULL
 	)`,
@@ -560,7 +562,52 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("store: migrate: %w", err)
 		}
 	}
+	// Columns added after the initial schema: CREATE TABLE IF NOT EXISTS does not
+	// alter existing tables, so add them idempotently for older databases.
+	if err := s.ensureColumn("users", "pin_code_hash", "TEXT"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("sessions", "is_elevated", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
 	return s.backfillMonthCounts()
+}
+
+// ensureColumn adds column to table when it is missing (SQLite has no
+// ADD COLUMN IF NOT EXISTS).
+func (s *Store) ensureColumn(table, column, decl string) error {
+	rows, err := s.db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return fmt.Errorf("store: pragma table_info(%s): %w", table, err)
+	}
+	found := false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt any
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return fmt.Errorf("store: pragma scan: %w", err)
+		}
+		if name == column {
+			found = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if found {
+		return nil
+	}
+	if _, err := s.db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` ` + decl); err != nil {
+		return fmt.Errorf("store: add column %s.%s: %w", table, column, err)
+	}
+	return nil
 }
 
 // backfillMonthCounts rebuilds the monthly aggregate once for databases that

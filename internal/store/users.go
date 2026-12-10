@@ -345,23 +345,25 @@ func (s *Store) DeleteUser(id string) error {
 
 var sessionColumns = []string{
 	"id", "user_id", "token_hash", "device_type", "device_os", "app_version",
-	"is_pending_sync", "created_at", "updated_at",
+	"is_pending_sync", "is_elevated", "created_at", "updated_at",
 }
 
 var sessionSelectColumns = withPrefix("s.", sessionColumns)
 
 func scanSession(sc rowScanner) (*Session, error) {
 	var (
-		sess    Session
-		pending int
-		created string
-		updated string
+		sess     Session
+		pending  int
+		elevated int
+		created  string
+		updated  string
 	)
 	if err := sc.Scan(&sess.ID, &sess.UserID, &sess.TokenHash, &sess.DeviceType,
-		&sess.DeviceOS, &sess.AppVersion, &pending, &created, &updated); err != nil {
+		&sess.DeviceOS, &sess.AppVersion, &pending, &elevated, &created, &updated); err != nil {
 		return nil, err
 	}
 	sess.IsPendingSync = i2b(pending)
+	sess.IsElevated = i2b(elevated)
 	var err error
 	if sess.CreatedAt, err = parseTime(created); err != nil {
 		return nil, err
@@ -396,7 +398,7 @@ func (s *Store) CreateSession(userID, deviceType, deviceOS, appVersion string) (
 	_, err = s.db.Exec(`INSERT INTO sessions (`+strings.Join(sessionColumns, ", ")+`)
 		VALUES (`+placeholders(len(sessionColumns))+`)`,
 		sess.ID, sess.UserID, sess.TokenHash, sess.DeviceType, sess.DeviceOS,
-		sess.AppVersion, 0, ts(sess.CreatedAt), ts(sess.UpdatedAt))
+		sess.AppVersion, 0, 0, ts(sess.CreatedAt), ts(sess.UpdatedAt))
 	if err != nil {
 		return "", nil, fmt.Errorf("store: create session: %w", err)
 	}
@@ -408,30 +410,33 @@ func (s *Store) LookupSession(rawToken string) (*Session, *User, error) {
 	if rawToken == "" {
 		return nil, nil, ErrNotFound
 	}
-	row := s.reader().QueryRow(`SELECT `+sessionSelectColumns+`, `+userSelectColumns+`
+	row := s.reader().QueryRow(`SELECT `+sessionSelectColumns+`, `+
+		strings.Replace(userSelectColumns, "u.deleted_at", "u.pin_code_hash, u.deleted_at", 1)+`
 		FROM sessions s JOIN users u ON u.id = s.user_id
 		WHERE s.token_hash = ?`, sha256Hex(rawToken))
 	sess := &Session{}
 	var (
-		pending int
-		created string
-		updated string
-		u       User
-		isAdmin int
-		hasProf int
-		should  int
-		quota   sql.NullInt64
-		deleted sql.NullString
-		profAt  string
-		userCr  string
-		userUp  string
+		pending  int
+		elevated int
+		created  string
+		updated  string
+		u        User
+		isAdmin  int
+		hasProf  int
+		should   int
+		pinHash  sql.NullString
+		quota    sql.NullInt64
+		deleted  sql.NullString
+		profAt   string
+		userCr   string
+		userUp   string
 	)
 	err := row.Scan(
 		&sess.ID, &sess.UserID, &sess.TokenHash, &sess.DeviceType, &sess.DeviceOS,
-		&sess.AppVersion, &pending, &created, &updated,
+		&sess.AppVersion, &pending, &elevated, &created, &updated,
 		&u.ID, &u.Email, &u.Name, &u.PasswordHash, &isAdmin, &u.StorageLabel,
 		&u.AvatarColor, &hasProf, &u.ProfileImagePath, &profAt, &quota, &should,
-		&deleted, &userCr, &userUp, &u.UpdateID,
+		&pinHash, &deleted, &userCr, &userUp, &u.UpdateID,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, ErrNotFound
@@ -440,6 +445,10 @@ func (s *Store) LookupSession(rawToken string) (*Session, *User, error) {
 		return nil, nil, fmt.Errorf("store: lookup session: %w", err)
 	}
 	sess.IsPendingSync = i2b(pending)
+	sess.IsElevated = i2b(elevated)
+	if pinHash.Valid {
+		u.PinCodeHash = pinHash.String
+	}
 	if sess.CreatedAt, err = parseTime(created); err != nil {
 		return nil, nil, err
 	}
@@ -669,4 +678,51 @@ func (s *Store) requireAffected(res sql.Result, kind, id string) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// ---------------------------------------------------------------------------
+// locked folder: PIN codes and session elevation
+// ---------------------------------------------------------------------------
+
+func pinArg(hash string) any {
+	if hash == "" {
+		return nil
+	}
+	return hash
+}
+
+// SetUserPinHash stores the bcrypt hash of the user's 6-digit PIN (empty clears it).
+func (s *Store) SetUserPinHash(userID, hash string) error {
+	res, err := s.db.Exec(`UPDATE users SET pin_code_hash = ?, updated_at = ?, update_id = ?
+		WHERE id = ?`, pinArg(hash), ts(time.Now().UTC()), NewUpdateID(), userID)
+	if err != nil {
+		return fmt.Errorf("store: set pin: %w", err)
+	}
+	return s.requireAffected(res, "user", userID)
+}
+
+// GetUserPinHash returns the stored PIN hash ("" when none is set).
+func (s *Store) GetUserPinHash(userID string) (string, error) {
+	var hash sql.NullString
+	err := s.reader().QueryRow(`SELECT pin_code_hash FROM users WHERE id = ?`, userID).Scan(&hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("store: get pin: %w", err)
+	}
+	if hash.Valid {
+		return hash.String, nil
+	}
+	return "", nil
+}
+
+// SetSessionElevated marks whether a session may access locked assets.
+func (s *Store) SetSessionElevated(sessionID string, elevated bool) error {
+	res, err := s.db.Exec(`UPDATE sessions SET is_elevated = ?, updated_at = ? WHERE id = ?`,
+		b2i(elevated), ts(time.Now().UTC()), sessionID)
+	if err != nil {
+		return fmt.Errorf("store: set session elevated: %w", err)
+	}
+	return s.requireAffected(res, "session", sessionID)
 }

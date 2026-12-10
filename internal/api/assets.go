@@ -1119,7 +1119,17 @@ func (h *Handler) w5CanReadAsset(auth *AuthContext, asset *store.Asset) bool {
 		return false
 	}
 	if auth.SharedLink == nil {
-		return auth.User != nil && auth.User.ID == asset.OwnerID
+		if auth.User == nil || auth.User.ID != asset.OwnerID {
+			return false
+		}
+		// Locked-folder assets are invisible until the session is elevated.
+		if asset.Visibility == "locked" && !auth.IsElevated() {
+			return false
+		}
+		return true
+	}
+	if asset.Visibility == "locked" {
+		return false // shared links never bypass the locked folder
 	}
 	link := auth.SharedLink
 	if link.ExpiresAt != nil && !link.ExpiresAt.IsZero() && time.Now().After(*link.ExpiresAt) {

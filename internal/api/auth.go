@@ -3,8 +3,11 @@ package api
 import (
 	"errors"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
+
+	"golang.org/x/crypto/bcrypt"
 
 	"chaonius/piclite/internal/store"
 )
@@ -279,11 +282,202 @@ func (h *Handler) handleValidateToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil {
+		return
+	}
+	pinSet := false
+	if hash, err := h.st.GetUserPinHash(auth.User.ID); err == nil && hash != "" {
+		pinSet = true
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"pinCode":    false,
-		"password":   true,
-		"isElevated": false,
+		"pinCode":    pinSet,
+		"password":   auth.User.PasswordHash != "",
+		"isElevated": auth.IsElevated(),
 	})
+}
+
+// pinCodeRegex mirrors Immich's PinCodeSchema: exactly 6 digits.
+var pinCodeRegex = regexp.MustCompile(`^\d{6}$`)
+
+// verifyPinOrPassword checks the supplied PIN against the stored hash, or the
+// account password when no PIN is set / a password is supplied instead.
+func (h *Handler) verifyPinOrPassword(user *store.User, pinCode, password string) bool {
+	if pinCode != "" {
+		hash, err := h.st.GetUserPinHash(user.ID)
+		if err != nil || hash == "" {
+			return false
+		}
+		return bcrypt.CompareHashAndPassword([]byte(hash), []byte(pinCode)) == nil
+	}
+	if password != "" {
+		return bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)) == nil
+	}
+	return false
+}
+
+func hashPin(pin string) (string, error) {
+	h, err := bcrypt.GenerateFromPassword([]byte(pin), 10)
+	return string(h), err
+}
+
+// handlePinSetup implements POST /api/auth/pin-code (Immich PinCodeSetupDto).
+func (h *Handler) handlePinSetup(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil {
+		return
+	}
+	if auth.Session == nil {
+		writeError(w, http.StatusForbidden, "PIN codes require a session")
+		return
+	}
+	var body struct {
+		PinCode string `json:"pinCode"`
+	}
+	if err := readJSON(r, &body); err != nil || !pinCodeRegex.MatchString(body.PinCode) {
+		writeError(w, http.StatusBadRequest, "pinCode must be exactly 6 digits")
+		return
+	}
+	if hash, _ := h.st.GetUserPinHash(auth.User.ID); hash != "" {
+		writeError(w, http.StatusBadRequest, "PIN code already set")
+		return
+	}
+	hash, err := hashPin(body.PinCode)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Could not hash PIN")
+		return
+	}
+	if err := h.st.SetUserPinHash(auth.User.ID, string(hash)); err != nil {
+		writeError(w, http.StatusInternalServerError, "Could not set PIN")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handlePinChange implements PUT /api/auth/pin-code (PinCodeChangeDto).
+func (h *Handler) handlePinChange(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil {
+		return
+	}
+	var body struct {
+		PinCode    string `json:"pinCode"`
+		Password   string `json:"password"`
+		NewPinCode string `json:"newPinCode"`
+	}
+	if err := readJSON(r, &body); err != nil || !pinCodeRegex.MatchString(body.NewPinCode) {
+		writeError(w, http.StatusBadRequest, "newPinCode must be exactly 6 digits")
+		return
+	}
+	if !h.verifyPinOrPassword(auth.User, body.PinCode, body.Password) {
+		writeError(w, http.StatusUnauthorized, "Invalid PIN or password")
+		return
+	}
+	hash, err := hashPin(body.NewPinCode)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Could not hash PIN")
+		return
+	}
+	if err := h.st.SetUserPinHash(auth.User.ID, string(hash)); err != nil {
+		writeError(w, http.StatusInternalServerError, "Could not set PIN")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handlePinReset implements DELETE /api/auth/pin-code (PinCodeResetDto): the
+// account password (or current PIN) is required; pinCode optionally sets a
+// new PIN, otherwise the PIN is cleared.
+func (h *Handler) handlePinReset(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil {
+		return
+	}
+	var body struct {
+		PinCode  string `json:"pinCode"`
+		Password string `json:"password"`
+	}
+	_ = readJSON(r, &body)
+	// Resetting the PIN always requires the account password (the optional
+	// pinCode field is the NEW pin, not a verifier).
+	if body.Password == "" || bcrypt.CompareHashAndPassword([]byte(auth.User.PasswordHash), []byte(body.Password)) != nil {
+		writeError(w, http.StatusUnauthorized, "Incorrect password")
+		return
+	}
+	newHash := ""
+	if body.PinCode != "" {
+		if !pinCodeRegex.MatchString(body.PinCode) {
+			writeError(w, http.StatusBadRequest, "pinCode must be exactly 6 digits")
+			return
+		}
+		h, err := hashPin(body.PinCode)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "Could not hash PIN")
+			return
+		}
+		newHash = string(h)
+	}
+	if err := h.st.SetUserPinHash(auth.User.ID, newHash); err != nil {
+		writeError(w, http.StatusInternalServerError, "Could not reset PIN")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleSessionUnlock implements POST /api/auth/session/unlock
+// (SessionUnlockDto): a correct PIN (or the account password) elevates the
+// session so it can access locked assets.
+func (h *Handler) handleSessionUnlock(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil {
+		return
+	}
+	if auth.Session == nil {
+		writeError(w, http.StatusForbidden, "Session unlock requires a session")
+		return
+	}
+	var body struct {
+		PinCode  string `json:"pinCode"`
+		Password string `json:"password"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	hash, err := h.st.GetUserPinHash(auth.User.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Could not load PIN state")
+		return
+	}
+	if hash == "" && body.Password == "" {
+		writeError(w, http.StatusBadRequest, "No PIN set; use the account password")
+		return
+	}
+	if !h.verifyPinOrPassword(auth.User, body.PinCode, body.Password) {
+		writeError(w, http.StatusUnauthorized, "Invalid PIN or password")
+		return
+	}
+	if err := h.st.SetSessionElevated(auth.Session.ID, true); err != nil {
+		writeError(w, http.StatusInternalServerError, "Could not unlock session")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleSessionLock implements POST /api/auth/session/lock: revoke elevated
+// access to locked assets for the current session.
+func (h *Handler) handleSessionLock(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil {
+		return
+	}
+	if auth.Session != nil {
+		if err := h.st.SetSessionElevated(auth.Session.ID, false); err != nil {
+			writeError(w, http.StatusInternalServerError, "Could not lock session")
+			return
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *Handler) handleChangePassword(w http.ResponseWriter, r *http.Request) {
@@ -332,14 +526,6 @@ func (h *Handler) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, userAdminToDTO(user, h.userUsageBytes(user.ID)))
-}
-
-func (h *Handler) handleSessionLock(w http.ResponseWriter, r *http.Request) {
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (h *Handler) handleSessionUnlock(w http.ResponseWriter, r *http.Request) {
-	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *Handler) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {

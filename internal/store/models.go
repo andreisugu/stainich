@@ -49,6 +49,7 @@ type User struct {
 	ProfileChangedAt     time.Time  `json:"profileChangedAt"`
 	QuotaSizeInBytes     *int64     `json:"quotaSizeInBytes"`
 	ShouldChangePassword bool       `json:"shouldChangePassword"`
+	PinCodeHash          string     `json:"-"`
 	DeletedAt            *time.Time `json:"deletedAt"`
 	CreatedAt            time.Time  `json:"createdAt"`
 	UpdatedAt            time.Time  `json:"updatedAt"`
@@ -64,6 +65,7 @@ type Session struct {
 	DeviceOS      string    `json:"deviceOS"`
 	AppVersion    string    `json:"appVersion"`
 	IsPendingSync bool      `json:"isPendingSyncReset"`
+	IsElevated    bool      `json:"isElevated"`
 	CreatedAt     time.Time `json:"createdAt"`
 	UpdatedAt     time.Time `json:"updatedAt"`
 }

@@ -94,6 +94,9 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("POST /api/auth/change-password", h.handleChangePassword)
 	mux.HandleFunc("POST /api/auth/session/lock", h.handleSessionLock)
 	mux.HandleFunc("POST /api/auth/session/unlock", h.handleSessionUnlock)
+	mux.HandleFunc("POST /api/auth/pin-code", h.handlePinSetup)
+	mux.HandleFunc("PUT /api/auth/pin-code", h.handlePinChange)
+	mux.HandleFunc("DELETE /api/auth/pin-code", h.handlePinReset)
 	mux.HandleFunc("POST /api/oauth/authorize", h.handleOAuthAuthorize)
 	mux.HandleFunc("POST /api/oauth/mobile-redirect", h.handleOAuthMobileRedirect)
 

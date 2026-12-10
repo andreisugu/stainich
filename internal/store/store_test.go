@@ -1132,3 +1132,88 @@ func TestNotFoundOnEmptyDatabase(t *testing.T) {
 		t.Fatalf("ListSyncDeletesAfter = %v, %v", deletes, err)
 	}
 }
+
+// TestMigrateAddsLockedFolderColumns pins the idempotent ALTER TABLE path used
+// for databases created before the locked-folder columns existed.
+func TestMigrateAddsLockedFolderColumns(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+
+	// Fresh schema already carries the columns.
+	for _, tc := range []struct{ table, column string }{
+		{"users", "pin_code_hash"},
+		{"sessions", "is_elevated"},
+	} {
+		if err := s.ensureColumn(tc.table, tc.column, "TEXT"); err != nil {
+			t.Fatalf("ensureColumn existing %s.%s: %v", tc.table, tc.column, err)
+		}
+	}
+
+	// A legacy table without the column gets it added, and re-running is a no-op.
+	if _, err := s.db.Exec(`CREATE TABLE legacy_thing (id TEXT PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ensureColumn("legacy_thing", "pin_code_hash", "TEXT"); err != nil {
+		t.Fatalf("ensureColumn add: %v", err)
+	}
+	if err := s.ensureColumn("legacy_thing", "pin_code_hash", "TEXT"); err != nil {
+		t.Fatalf("ensureColumn idempotent: %v", err)
+	}
+	var found int
+	rows, err := s.db.Query(`PRAGMA table_info(legacy_thing)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var nn, pk int
+		var dflt any
+		if err := rows.Scan(&cid, &name, &ctype, &nn, &dflt, &pk); err != nil {
+			t.Fatal(err)
+		}
+		if name == "pin_code_hash" {
+			found = 1
+		}
+	}
+	rows.Close()
+	if found != 1 {
+		t.Fatalf("pin_code_hash not added to legacy table")
+	}
+
+	// PIN + elevation round-trip through the store API.
+	u, err := s.CreateUser("pin@example.com", "Pin", "password123", true, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetUserPinHash(u.ID, "hash"); err != nil {
+		t.Fatalf("SetUserPinHash: %v", err)
+	}
+	h, err := s.GetUserPinHash(u.ID)
+	if err != nil || h != "hash" {
+		t.Fatalf("GetUserPinHash = %q, %v", h, err)
+	}
+	if err := s.SetUserPinHash(u.ID, ""); err != nil {
+		t.Fatalf("clear pin: %v", err)
+	}
+	if h, _ := s.GetUserPinHash(u.ID); h != "" {
+		t.Fatalf("pin not cleared: %q", h)
+	}
+	raw, sess, err := s.CreateSession(u.ID, "mobile", "android", "3.4.2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.IsElevated {
+		t.Fatalf("new session must not be elevated")
+	}
+	if err := s.SetSessionElevated(sess.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := s.LookupSession(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.IsElevated {
+		t.Fatalf("LookupSession did not report elevated session")
+	}
+}

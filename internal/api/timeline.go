@@ -26,6 +26,10 @@ func (h *Handler) handleTimelineBuckets(w http.ResponseWriter, r *http.Request) 
 	if visibility == "" {
 		visibility = "timeline"
 	}
+	if visibility == "locked" && !auth.IsElevated() {
+		writeError(w, http.StatusForbidden, "Session is locked")
+		return
+	}
 	isFav := boolQueryParam(r, "isFavorite")
 	isTrashed := boolQueryParam(r, "isTrashed")
 	if isTrashed == nil {
@@ -63,6 +67,10 @@ func (h *Handler) handleTimelineBucket(w http.ResponseWriter, r *http.Request) {
 	visibility := strings.TrimSpace(q.Get("visibility"))
 	if visibility == "" {
 		visibility = "timeline"
+	}
+	if visibility == "locked" && !auth.IsElevated() {
+		writeError(w, http.StatusForbidden, "Session is locked")
+		return
 	}
 	isFav := boolQueryParam(r, "isFavorite")
 	isTrashed := boolQueryParam(r, "isTrashed")

@@ -75,6 +75,12 @@ type AuthContext struct {
 
 func (a *AuthContext) IsSharedLink() bool { return a != nil && a.SharedLink != nil }
 
+// IsElevated reports whether the session was unlocked with the PIN (or
+// password), granting access to locked assets.
+func (a *AuthContext) IsElevated() bool {
+	return a != nil && a.Session != nil && a.Session.IsElevated
+}
+
 // writeJSON encodes v as JSON with status code.
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
