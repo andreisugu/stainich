@@ -720,6 +720,13 @@ var schemaStatements = []string{
 		asset_id  TEXT NOT NULL,
 		PRIMARY KEY (memory_id, asset_id)
 	)`,
+	// Non-destructive edits: the parameter list the app renders from, not a
+	// re-encoded image. One row per edited asset, JSON kept verbatim.
+	`CREATE TABLE IF NOT EXISTS asset_edits (
+		asset_id   TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+		edits      TEXT NOT NULL,
+		updated_at TEXT NOT NULL
+	)`,
 	// Sharing rows: a person the owner let another user see. The role is
 	// recorded, not enforced; this deployment is one user.
 	`CREATE TABLE IF NOT EXISTS person_users (

@@ -275,6 +275,12 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("PUT /api/memories/{id}/assets", h.handleAddMemoryAssets)
 	mux.HandleFunc("DELETE /api/memories/{id}/assets", h.handleRemoveMemoryAssets)
 
+	// ---- Faces ----
+	mux.HandleFunc("GET /api/faces", h.handleListFaces)
+	mux.HandleFunc("POST /api/faces", h.handleCreateFace)
+	mux.HandleFunc("PUT /api/faces/{id}", h.handleReassignFace)
+	mux.HandleFunc("DELETE /api/faces/{id}", h.handleDeleteFace)
+
 	// ---- People ----
 	mux.HandleFunc("GET /api/people", h.handleListPeople)
 	mux.HandleFunc("POST /api/people", h.handleCreatePerson)
@@ -373,6 +379,8 @@ func (h *Handler) handleAssetSubresource(w http.ResponseWriter, r *http.Request)
 		h.handleGetAssetMetadata(w, r)
 	case "ocr":
 		h.handleAssetOcr(w, r)
+	case "edits":
+		h.handleGetAssetEdits(w, r)
 	default:
 		if strings.HasPrefix(action, "metadata/") {
 			h.handleGetAssetMetadataByKey(w, r)
@@ -392,6 +400,10 @@ func (h *Handler) handleAssetMetadataWrite(w http.ResponseWriter, r *http.Reques
 		h.handleUpsertAssetMetadata(w, r)
 	case strings.HasPrefix(action, "metadata/") && r.Method == http.MethodDelete:
 		h.handleDeleteAssetMetadataByKey(w, r)
+	case action == "edits" && r.Method == http.MethodPut:
+		h.handleSetAssetEdits(w, r)
+	case action == "edits" && r.Method == http.MethodDelete:
+		h.handleDeleteAssetEdits(w, r)
 	default:
 		writeError(w, http.StatusNotFound, "Cannot "+r.Method+" "+r.URL.Path)
 	}
