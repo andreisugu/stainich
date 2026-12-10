@@ -28,7 +28,13 @@ type restoreMarker struct {
 	Staged      string `json:"staged"`
 	RequestedAt string `json:"requestedAt"`
 	RequestedBy string `json:"requestedBy"`
+	// ExpiresAt bounds how long the marker may sit armed. Without it a staged
+	// restore would apply at whatever unrelated restart came next, days later.
+	ExpiresAt string `json:"expiresAt"`
 }
+
+// w5RestoreWindow is how long a staged restore stays armed.
+const w5RestoreWindow = 30 * time.Minute
 
 func (h *Handler) restoreMarkerPath() string {
 	return filepath.Join(h.backupDataDir(), restoreMarkerName)
@@ -162,11 +168,13 @@ func (h *Handler) handleStartRestore(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	now := time.Now().UTC()
 	marker := restoreMarker{
 		Backup:      name,
 		Staged:      staged,
-		RequestedAt: time.Now().UTC().Format(time.RFC3339),
+		RequestedAt: now.Format(time.RFC3339),
 		RequestedBy: auth.User.ID,
+		ExpiresAt:   now.Add(w5RestoreWindow).Format("2006-01-02T15:04:05Z"),
 	}
 	encoded, err := json.Marshal(marker)
 	if err != nil {
@@ -181,6 +189,7 @@ func (h *Handler) handleStartRestore(w http.ResponseWriter, r *http.Request) {
 		"backup":          name,
 		"staged":          staged,
 		"restartRequired": true,
+		"expiresAt":       marker.ExpiresAt,
 		"message":         "restart piclite to swap in the staged database; the previous one is kept as restore-backup-<timestamp>.db",
 	})
 }

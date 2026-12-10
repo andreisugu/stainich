@@ -8,11 +8,17 @@ is the only moment the database is closed and the swap is safe.
 Failure is fail-safe: if anything is wrong, the pending marker and the staged file
 are left alone, the current database is untouched, and this exits non-zero so the
 service does not start on a half-applied state.
+
+Two things this gets right and an earlier version did not:
+  * the rollback snapshot is produced with VACUUM INTO, not a file copy. A plain
+    copy of piclite.db without its -wal can be missing whole tables, because the
+    schema itself may still live in the write-ahead log.
+  * a marker older than its expiry is discarded instead of applied, so a staged
+    restore cannot silently swap a database days after somebody asked for it.
 """
 
 import json
 import os
-import shutil
 import sqlite3
 import sys
 import time
@@ -28,6 +34,14 @@ def fail(message):
     sys.exit(1)
 
 
+def discard(staged):
+    for path in (MARKER, staged):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
 def main():
     if not os.path.exists(MARKER):
         return  # nothing pending: normal start
@@ -39,6 +53,19 @@ def main():
         fail("cannot read %s: %s" % (MARKER, err))
 
     staged = marker.get("staged") or os.path.join(DATA_DIR, "restore-staging.db")
+
+    expires_at = marker.get("expiresAt") or ""
+    if expires_at:
+        try:
+            deadline = time.mktime(time.strptime(expires_at, "%Y-%m-%dT%H:%M:%SZ"))
+        except ValueError:
+            deadline = None
+        if deadline is not None and time.time() > deadline:
+            discard(staged)
+            print("piclite-restore: pending restore expired at %s; starting on the current database"
+                  % expires_at)
+            return
+
     if not os.path.exists(staged):
         fail("staged database %s is missing" % staged)
 
@@ -58,21 +85,25 @@ def main():
     if tables != 2:
         fail("staged database does not look like piclite")
 
-    # Keep the database being replaced. A restore that goes wrong must cost one
-    # move, not the library.
+    # Keep the database being replaced. VACUUM INTO writes one consistent file
+    # from a live read of the database *and its WAL*; a byte copy would silently
+    # drop whatever was still in the log.
     if os.path.exists(DB):
         backup = os.path.join(DATA_DIR, "restore-backup-%s.db" % STAMP)
         try:
-            shutil.copy2(DB, backup)
+            source = sqlite3.connect(DB)
+            source.execute("VACUUM INTO ?", (backup,))
+            source.close()
         except Exception as err:
             fail("cannot snapshot the current database: %s" % err)
-        os.remove(DB)
         print("piclite-restore: previous database kept as %s" % backup)
 
     for suffix in ("-wal", "-shm"):
         side = DB + suffix
-        if os.path.exists(side):
+        try:
             os.remove(side)
+        except OSError:
+            pass
 
     try:
         os.replace(staged, DB)
@@ -82,7 +113,7 @@ def main():
 
     try:
         os.remove(MARKER)
-    except Exception:
+    except OSError:
         pass
     print("piclite-restore: restored from %s" % marker.get("backup", "unknown"))
 
