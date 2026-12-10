@@ -55,6 +55,13 @@ func TestServerFeaturesReportsImplementedCapabilities(t *testing.T) {
 	if features["passwordLogin"] != true {
 		t.Errorf("passwordLogin = %#v, want true", features["passwordLogin"])
 	}
+	// Worker-backed capabilities are advertised only now that a worker can
+	// actually produce the data they promise.
+	for _, name := range []string{"facialRecognition", "smartSearch", "ocr"} {
+		if features[name] != true {
+			t.Errorf("%s = %#v, want true: worker queue + endpoints are implemented", name, features[name])
+		}
+	}
 
 	version := getServerJSON(t, h, "/api/server/version")
 	if version["featureLevel"] != float64(ImmichFeatureLevel) {

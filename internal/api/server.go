@@ -103,8 +103,8 @@ func (h *Handler) handleServerFeatures(w http.ResponseWriter, r *http.Request) {
 		"map":                 true,
 		"search":              true,
 		"backups":             true,
-		"facialRecognition":   false,
-		"smartSearch":         false,
+		"facialRecognition":   true,
+		"smartSearch":         true,
 		"duplicateDetection":  true,
 		"configFile":          false,
 		"reverseGeocoding":    false,
@@ -113,7 +113,7 @@ func (h *Handler) handleServerFeatures(w http.ResponseWriter, r *http.Request) {
 		"oauthAutoLaunch":     false,
 		"sidecar":             false,
 		"email":               false,
-		"ocr":                 false,
+		"ocr":                 true,
 		"realtimeTranscoding": false,
 	})
 }
@@ -262,18 +262,23 @@ func (h *Handler) handleSystemConfig(w http.ResponseWriter, r *http.Request) {
 		},
 		"job": map[string]any{
 			"backgroundTask":      map[string]any{"concurrency": 2},
-			"smartSearch":         map[string]any{"concurrency": 0},
-			"faceDetection":       map[string]any{"concurrency": 0},
+			"smartSearch":         map[string]any{"concurrency": 1},
+			"faceDetection":       map[string]any{"concurrency": 1},
+			"facialRecognition":   map[string]any{"concurrency": 1},
+			"ocr":                 map[string]any{"concurrency": 1},
 			"thumbnailGeneration": map[string]any{"concurrency": 1},
 		},
 		"logging": map[string]any{"enabled": false, "level": "log"},
 		"machineLearning": map[string]any{
-			"enabled": false,
+			// PicLite has no in-process ML: the fleet's workers do the inference
+			// and talk to the job queue, so the server advertises the capability
+			// with an empty url (there is nothing to reach here).
+			"enabled": true,
 			"url":     "",
 			"facialRecognition": map[string]any{
-				"enabled": false, "modelName": "", "minScore": 0.5, "maxDistance": 0.6, "minFaces": 3,
+				"enabled": true, "modelName": "arcface-w600k-r50", "minScore": 0.5, "maxDistance": 0.6, "minFaces": 3,
 			},
-			"smartSearch": map[string]any{"enabled": false, "modelName": ""},
+			"smartSearch": map[string]any{"enabled": true, "modelName": "clip-vit-b32"},
 		},
 		"map":             map[string]any{"enabled": true, "darkStyle": "", "lightStyle": ""},
 		"newVersionCheck": map[string]any{"enabled": false},

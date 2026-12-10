@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
@@ -180,6 +181,33 @@ func (h *Handler) handleEnqueueJobs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"queued": queued})
 }
 
+// handleJobBackfill queues a worker type for every asset that has no result
+// yet, in bounded batches so one call can never lock the writer for minutes.
+func (h *Handler) handleJobBackfill(w http.ResponseWriter, r *http.Request) {
+	if h.requireAdmin(w, r) == nil {
+		return
+	}
+	var req struct {
+		Type  string `json:"type"`
+		Limit int    `json:"limit"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	jobType := strings.TrimSpace(req.Type)
+	if jobType == "" {
+		writeError(w, http.StatusBadRequest, "type is required")
+		return
+	}
+	queued, remaining, err := h.st.BackfillJobs(jobType, req.Limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not backfill")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"queued": queued, "remaining": remaining})
+}
+
 func (h *Handler) handleJobStatus(w http.ResponseWriter, r *http.Request) {
 	if h.requireAdmin(w, r) == nil {
 		return
@@ -194,6 +222,27 @@ func (h *Handler) handleJobStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, h.st.JobStatus())
+}
+
+// handleJobDetail returns one job's type, asset and payload for the worker
+// holding it (clip-text jobs carry their query in the payload).
+func (h *Handler) handleJobDetail(w http.ResponseWriter, r *http.Request) {
+	if h.requireWorker(w, r) == nil {
+		return
+	}
+	job, err := h.st.GetJob(r.PathValue("id"))
+	if err != nil || job == nil {
+		writeError(w, http.StatusNotFound, "job not found")
+		return
+	}
+	var payload any = map[string]any{}
+	if job.Payload != "" {
+		_ = json.Unmarshal([]byte(job.Payload), &payload)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id": job.ID, "type": job.Type, "assetId": job.AssetID,
+		"status": job.Status, "attempts": job.Attempts, "payload": payload,
+	})
 }
 
 // handleJobFaces returns the faces (with normalized boxes and landmarks) that a

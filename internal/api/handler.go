@@ -188,10 +188,12 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("POST /api/jobs/claim", h.handleClaimJobs)
 	mux.HandleFunc("POST /api/jobs/heartbeat", h.handleJobHeartbeat)
 	mux.HandleFunc("POST /api/jobs/enqueue", h.handleEnqueueJobs)
+	mux.HandleFunc("POST /api/jobs/backfill", h.handleJobBackfill)
 	mux.HandleFunc("GET /api/jobs/status", h.handleJobStatus)
 	mux.HandleFunc("GET /api/jobs/stats", h.handleJobStats)
 	mux.HandleFunc("GET /api/jobs/{id}/image", h.handleJobImage)
 	mux.HandleFunc("GET /api/jobs/{id}/faces", h.handleJobFaces)
+	mux.HandleFunc("GET /api/jobs/{id}", h.handleJobDetail)
 	mux.HandleFunc("POST /api/jobs/{id}/result", h.handleJobResult)
 	mux.HandleFunc("POST /api/jobs/{id}/fail", h.handleJobFail)
 

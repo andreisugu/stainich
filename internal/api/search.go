@@ -96,6 +96,47 @@ func (h *Handler) handleSearchMetadata(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleSearchSmart(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	var req w5SearchRequest
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	query := strings.TrimSpace(req.Query)
+	if query == "" {
+		// Smart search without a query is a plain listing, as in Immich.
+		h.w5SearchResponse(w, r)
+		return
+	}
+	// CLIP text embeddings come from an online worker; the first search may fall
+	// back to the text index while the embedding is computed and cached.
+	if vec, ok := h.st.TextQueryEmbedding(query, 900*time.Millisecond); ok {
+		limit := req.Size
+		if limit <= 0 {
+			limit = 100
+		}
+		ids, err := h.st.SmartSearch(auth.User.ID, vec, limit)
+		if err == nil && len(ids) > 0 {
+			assets, err := h.st.AssetsByIDs(auth.User.ID, ids)
+			if err == nil {
+				items := make([]map[string]any, 0, len(assets))
+				for i := range assets {
+					items = append(items, assetToDTO(&assets[i], auth))
+				}
+				writeJSON(w, http.StatusOK, map[string]any{
+					"albums": map[string]any{"total": 0, "count": 0, "items": []any{}, "facets": []any{}},
+					"assets": map[string]any{
+						"total": len(items), "count": len(items), "items": items,
+						"facets": []any{}, "nextPage": nil,
+					},
+				})
+				return
+			}
+		}
+	}
 	h.w5SearchResponse(w, r)
 }
 

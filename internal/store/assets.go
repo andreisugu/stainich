@@ -447,8 +447,15 @@ func (s *Store) reindexAsset(assetID string) error {
 	if _, err := tx.Exec(`DELETE FROM assets_fts WHERE asset_id = ?`, assetID); err != nil {
 		return fmt.Errorf("store: reindex asset: %w", err)
 	}
+	text := ftsText(a, a.Exif)
+	var ocrText sql.NullString
+	if err := tx.QueryRow(`SELECT text FROM asset_ocr WHERE asset_id = ?`, assetID).Scan(&ocrText); err == nil {
+		if ocr := strings.TrimSpace(ocrText.String); ocr != "" {
+			text += " " + ocr
+		}
+	}
 	if _, err := tx.Exec(`INSERT INTO assets_fts(asset_id, text) VALUES(?, ?)`,
-		assetID, ftsText(a, a.Exif)); err != nil {
+		assetID, text); err != nil {
 		return fmt.Errorf("store: reindex asset: %w", err)
 	}
 	if err := tx.Commit(); err != nil {

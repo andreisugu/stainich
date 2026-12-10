@@ -553,6 +553,26 @@ var schemaStatements = []string{
 		updated_at TEXT NOT NULL
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_person_embeddings_owner ON person_embeddings(owner_id)`,
+	// OCR text (searchable through assets_fts) and CLIP embeddings for smart
+	// search. Both are worker output; the server only stores and ranks.
+	`CREATE TABLE IF NOT EXISTS asset_ocr (
+		asset_id TEXT PRIMARY KEY,
+		text TEXT NOT NULL DEFAULT '',
+		lines TEXT NOT NULL DEFAULT '[]',
+		updated_at TEXT NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS asset_embeddings (
+		asset_id TEXT PRIMARY KEY,
+		owner_id TEXT NOT NULL,
+		embedding BLOB NOT NULL,
+		updated_at TEXT NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_asset_embeddings_owner ON asset_embeddings(owner_id)`,
+	`CREATE TABLE IF NOT EXISTS clip_text_embeddings (
+		query TEXT PRIMARY KEY,
+		embedding BLOB NOT NULL,
+		updated_at TEXT NOT NULL
+	)`,
 	`CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(asset_id UNINDEXED, text, tokenize='unicode61 remove_diacritics 2')`,
 	// asset_month_counts is the timeline's monthly aggregate. Keeping it in the
 	// database turns the bucket query from a 220k-row index scan into a lookup of

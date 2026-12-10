@@ -171,6 +171,41 @@ func (s *Store) CompleteJob(id, workerID, claimToken, result string) error {
 			return err
 		}
 	}
+	reindexOCR := false
+	if applied == 0 && jobType == "ocr" && result != "" {
+		needReindex, err := applyOCRResultTx(tx, assetID, result)
+		if err != nil {
+			return err
+		}
+		reindexOCR = needReindex
+	}
+	if applied == 0 && jobType == "clip-text" && result != "" {
+		var payload struct {
+			Embedding []float32 `json:"embedding"`
+		}
+		if err := json.Unmarshal([]byte(result), &payload); err == nil {
+			var query string
+			if err := tx.QueryRow(`SELECT payload FROM jobs WHERE id = ?`, id).Scan(&query); err == nil {
+				var meta struct {
+					Query string `json:"query"`
+				}
+				if json.Unmarshal([]byte(query), &meta) == nil && meta.Query != "" {
+					_ = cacheTextEmbeddingTx(tx, meta.Query, payload.Embedding)
+				}
+			}
+		}
+	}
+	if applied == 0 && jobType == "clip" && result != "" {
+		var payload struct {
+			Embedding []float32 `json:"embedding"`
+		}
+		if err := json.Unmarshal([]byte(result), &payload); err != nil {
+			return fmt.Errorf("store: invalid clip result: %w", err)
+		}
+		if err := applyCLIPEmbeddingTx(tx, assetID, payload.Embedding); err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+	}
 	if applied == 0 && jobType == "face-embed" && result != "" {
 		var results []FaceEmbedResult
 		if err := json.Unmarshal([]byte(result), &results); err != nil {
@@ -184,7 +219,15 @@ func (s *Store) CompleteJob(id, workerID, claimToken, result string) error {
 		result, ts(time.Now().UTC()), id); err != nil {
 		return fmt.Errorf("store: complete job: %w", err)
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: complete job: %w", err)
+	}
+	// The search index is rebuilt after the commit: reindexAsset takes its own
+	// transaction and must not run on the connection this one just released.
+	if reindexOCR {
+		return s.reindexAsset(assetID)
+	}
+	return nil
 }
 
 func ownerIDForAsset(tx *sql.Tx, assetID string) string {
