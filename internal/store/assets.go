@@ -838,8 +838,13 @@ func (s *Store) UpdateAssetFields(ownerID, id string, isFav *bool, visibility *s
 	if len(sets) == 0 && !exifTouched {
 		return s.GetAsset(id)
 	}
-	if err := s.reindexAsset(id); err != nil {
-		return nil, err
+	// FTS text covers description and EXIF text fields only. Visibility,
+	// favorite, GPS, rating and date edits must not trigger an FTS reindex:
+	// assets_fts.asset_id is UNINDEXED, so each reindex scans 221k rows (~0.5s).
+	if desc != nil {
+		if err := s.reindexAsset(id); err != nil {
+			return nil, err
+		}
 	}
 	return s.GetAsset(id)
 }
