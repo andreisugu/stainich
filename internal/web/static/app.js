@@ -959,16 +959,30 @@
       lb.media.appendChild(video);
       lb.zoom.hidden = true;
     } else {
-      var img = el('img', 'lb-img');
+      // The grid already loaded this thumbnail, so show it instantly as the
+      // base layer and crossfade the (separate, on-demand) preview over it.
+      var wrap = el('div', 'lb-img-wrap');
+      var base = el('img', 'lb-img lb-img-base');
+      base.alt = '';
+      base.decoding = 'async';
+      base.src = assetURL(asset.id, 'thumbnail', 'thumbnail', shareKey);
+      base.addEventListener('error', function () { base.hidden = true; });
+      var img = el('img', 'lb-img lb-img-full');
       img.alt = filenameOf(asset);
-      img.src = assetURL(asset.id, 'thumbnail', 'preview', shareKey);
-      img.addEventListener('error', function () {
-        if (img.dataset.fallback) return;
-        img.dataset.fallback = '1';
-        img.src = assetURL(asset.id, 'thumbnail', 'thumbnail', shareKey);
-      });
+      img.decoding = 'async';
+      img.setAttribute('aria-hidden', 'true');
       img.addEventListener('click', toggleZoom);
-      lb.media.appendChild(img);
+      base.addEventListener('click', toggleZoom);
+      img.addEventListener('load', function () {
+        if (img.isConnected) img.classList.add('loaded');
+      });
+      img.addEventListener('error', function () {
+        if (img.isConnected) img.hidden = true;
+      });
+      wrap.appendChild(base);
+      wrap.appendChild(img);
+      lb.media.appendChild(wrap);
+      img.src = assetURL(asset.id, 'thumbnail', 'preview', shareKey);
       lb.zoom.hidden = false;
     }
 
@@ -1001,10 +1015,10 @@
   }
 
   function toggleZoom() {
-    var img = state.lb && state.lb.media.querySelector('.lb-img');
-    if (!img) return;
-    img.classList.toggle('zoomed');
-    if (state.lb) state.lb.zoom.classList.toggle('active', img.classList.contains('zoomed'));
+    var wrap = state.lb && state.lb.media.querySelector('.lb-img-wrap');
+    if (!wrap) return;
+    wrap.classList.toggle('zoomed');
+    if (state.lb) state.lb.zoom.classList.toggle('active', wrap.classList.contains('zoomed'));
   }
 
   function toggleInfo() {
