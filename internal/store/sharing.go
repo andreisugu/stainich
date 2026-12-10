@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -253,4 +254,127 @@ func (s *Store) DeleteSharedLink(userID, id string) error {
 		return fmt.Errorf("store: delete shared link: %w", err)
 	}
 	return nil
+}
+
+// SharedLinkUpdate carries the editable fields of a link. A nil field is left
+// alone, so an edit can send one key; ClearExpiry drops the date rather than
+// leaving the old one in place.
+type SharedLinkUpdate struct {
+	Description   *string
+	Password      *string
+	ExpiresAt     *time.Time
+	ClearExpiry   bool
+	AllowUpload   *bool
+	AllowDownload *bool
+	ShowMetadata  *bool
+}
+
+// ownedSharedLink resolves a link for an owner, reporting ErrNotFound for
+// somebody else's so a stray id is indistinguishable from a missing one.
+func (s *Store) ownedSharedLink(userID, id string) (*SharedLink, error) {
+	link, err := s.GetSharedLinkByID(id)
+	if err != nil {
+		return nil, err
+	}
+	if link.UserID != userID {
+		return nil, ErrNotFound
+	}
+	return link, nil
+}
+
+// UpdateSharedLink applies an edit and returns the link as stored.
+func (s *Store) UpdateSharedLink(userID, id string, update SharedLinkUpdate) (*SharedLink, error) {
+	link, err := s.ownedSharedLink(userID, id)
+	if err != nil {
+		return nil, err
+	}
+	if update.Description != nil {
+		link.Description = *update.Description
+	}
+	if update.Password != nil {
+		link.Password = *update.Password
+	}
+	if update.ClearExpiry {
+		link.ExpiresAt = nil
+	} else if update.ExpiresAt != nil {
+		link.ExpiresAt = update.ExpiresAt
+	}
+	if update.AllowUpload != nil {
+		link.AllowUpload = *update.AllowUpload
+	}
+	if update.AllowDownload != nil {
+		link.AllowDownload = *update.AllowDownload
+	}
+	if update.ShowMetadata != nil {
+		link.ShowMetadata = *update.ShowMetadata
+	}
+	if _, err := s.db.Exec(`UPDATE shared_links SET description = ?, password = ?, expires_at = ?,
+		allow_upload = ?, allow_download = ?, show_metadata = ? WHERE id = ?`,
+		link.Description, link.Password, tsPtr(link.ExpiresAt),
+		b2i(link.AllowUpload), b2i(link.AllowDownload), b2i(link.ShowMetadata), id); err != nil {
+		return nil, fmt.Errorf("store: update shared link: %w", err)
+	}
+	return s.GetSharedLinkByID(id)
+}
+
+// AddSharedLinkAssets links assets the owner actually has, skipping the rest so a
+// stale id in a batch cannot fail the whole edit.
+func (s *Store) AddSharedLinkAssets(userID, id string, assetIDs []string) (*SharedLink, error) {
+	if _, err := s.ownedSharedLink(userID, id); err != nil {
+		return nil, err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, fmt.Errorf("store: add shared link assets: %w", err)
+	}
+	defer tx.Rollback()
+	for _, assetID := range assetIDs {
+		assetID = strings.TrimSpace(assetID)
+		if assetID == "" {
+			continue
+		}
+		var owned int
+		err := tx.QueryRow(`SELECT 1 FROM assets WHERE id = ? AND owner_id = ?`, assetID, userID).Scan(&owned)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("store: shared link asset lookup: %w", err)
+		}
+		if _, err := tx.Exec(`INSERT INTO shared_link_assets(shared_link_id, asset_id)
+			VALUES(?, ?) ON CONFLICT(shared_link_id, asset_id) DO NOTHING`, id, assetID); err != nil {
+			return nil, fmt.Errorf("store: add shared link asset: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("store: add shared link assets commit: %w", err)
+	}
+	return s.GetSharedLinkByID(id)
+}
+
+// RemoveSharedLinkAssets unlinks assets. Removing something that is not there is
+// not an error, so a double tap on a phone is harmless.
+func (s *Store) RemoveSharedLinkAssets(userID, id string, assetIDs []string) (*SharedLink, error) {
+	if _, err := s.ownedSharedLink(userID, id); err != nil {
+		return nil, err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, fmt.Errorf("store: remove shared link assets: %w", err)
+	}
+	defer tx.Rollback()
+	for _, assetID := range assetIDs {
+		assetID = strings.TrimSpace(assetID)
+		if assetID == "" {
+			continue
+		}
+		if _, err := tx.Exec(`DELETE FROM shared_link_assets WHERE shared_link_id = ? AND asset_id = ?`,
+			id, assetID); err != nil {
+			return nil, fmt.Errorf("store: remove shared link asset: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("store: remove shared link assets commit: %w", err)
+	}
+	return s.GetSharedLinkByID(id)
 }

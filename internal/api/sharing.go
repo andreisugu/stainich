@@ -1,6 +1,9 @@
 package api
 
 import (
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -221,4 +224,178 @@ func (h *Handler) w5SharedLinkDTO(link *store.SharedLink, auth *AuthContext, inc
 		}
 	}
 	return dto
+}
+
+// ---- Edits, asset membership and the password exchange ----
+
+type w5EditSharedLinkRequest struct {
+	Description   json.RawMessage `json:"description"`
+	Password      json.RawMessage `json:"password"`
+	Slug          *string         `json:"slug"`
+	ExpiresAt     json.RawMessage `json:"expiresAt"`
+	AllowUpload   *bool           `json:"allowUpload"`
+	AllowDownload *bool           `json:"allowDownload"`
+	ShowMetadata  *bool           `json:"showMetadata"`
+}
+
+// w5NullableString tells apart the three states the schema allows: absent leaves
+// the field alone, null clears it, and a string sets it. It reports whether the
+// field was sent, the value to store, and whether the JSON was a usable string.
+func w5NullableString(raw json.RawMessage) (sent bool, value string, ok bool) {
+	if len(raw) == 0 {
+		return false, "", true
+	}
+	if string(raw) == "null" {
+		return true, "", true
+	}
+	var parsed string
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return true, "", false
+	}
+	return true, parsed, true
+}
+
+type w5SharedLinkAssetsRequest struct {
+	AssetIDs []string `json:"assetIds"`
+}
+
+// w5SharedLinkID reads the link id from the path. Routes ending in /assets carry
+// the id in a named segment, so the last segment is only a fallback.
+func w5SharedLinkID(r *http.Request) string {
+	if id := r.PathValue("id"); id != "" {
+		return id
+	}
+	return w5LastPathSegment(r)
+}
+
+func (h *Handler) handleUpdateSharedLink(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	var req w5EditSharedLinkRequest
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	update := store.SharedLinkUpdate{
+		AllowUpload:   req.AllowUpload,
+		AllowDownload: req.AllowDownload,
+		ShowMetadata:  req.ShowMetadata,
+	}
+	if sent, value, ok := w5NullableString(req.Description); sent {
+		if !ok {
+			writeError(w, http.StatusBadRequest, "invalid description")
+			return
+		}
+		update.Description = &value
+	}
+	if sent, value, ok := w5NullableString(req.Password); sent {
+		if !ok {
+			writeError(w, http.StatusBadRequest, "invalid password")
+			return
+		}
+		update.Password = &value
+	}
+	if sent, value, ok := w5NullableString(req.ExpiresAt); sent {
+		switch {
+		case !ok:
+			writeError(w, http.StatusBadRequest, "invalid expiresAt")
+			return
+		case strings.TrimSpace(value) == "":
+			update.ClearExpiry = true
+		default:
+			parsed := w5ParseTime(value)
+			if parsed.IsZero() {
+				writeError(w, http.StatusBadRequest, "invalid expiresAt")
+				return
+			}
+			update.ExpiresAt = &parsed
+		}
+	}
+	link, err := h.st.UpdateSharedLink(auth.User.ID, w5SharedLinkID(r), update)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "shared link not found")
+		} else {
+			writeError(w, http.StatusInternalServerError, "could not update shared link")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, h.w5SharedLinkDTO(link, auth, true))
+}
+
+func (h *Handler) handleAddSharedLinkAssets(w http.ResponseWriter, r *http.Request) {
+	h.w5SharedLinkAssetEdit(w, r, true)
+}
+
+func (h *Handler) handleRemoveSharedLinkAssets(w http.ResponseWriter, r *http.Request) {
+	h.w5SharedLinkAssetEdit(w, r, false)
+}
+
+func (h *Handler) w5SharedLinkAssetEdit(w http.ResponseWriter, r *http.Request, add bool) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	var req w5SharedLinkAssetsRequest
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	id := w5SharedLinkID(r)
+	var (
+		link *store.SharedLink
+		err  error
+	)
+	if add {
+		link, err = h.st.AddSharedLinkAssets(auth.User.ID, id, req.AssetIDs)
+	} else {
+		link, err = h.st.RemoveSharedLinkAssets(auth.User.ID, id, req.AssetIDs)
+	}
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "shared link not found")
+		} else {
+			writeError(w, http.StatusInternalServerError, "could not update shared link assets")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, h.w5SharedLinkDTO(link, auth, true))
+}
+
+// handleSharedLinkLogin exchanges a password for access to a protected link. The
+// caller proves possession of the link key alone; the password is what is being
+// checked, so this route cannot require it up front.
+func (h *Handler) handleSharedLinkLogin(w http.ResponseWriter, r *http.Request) {
+	key := strings.TrimSpace(r.Header.Get("x-immich-share-key"))
+	if key == "" {
+		key = strings.TrimSpace(r.URL.Query().Get("key"))
+	}
+	link, err := h.st.GetSharedLinkByKey(key)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "shared link not found")
+		return
+	}
+	if link.ExpiresAt != nil && !link.ExpiresAt.IsZero() && time.Now().After(*link.ExpiresAt) {
+		writeError(w, http.StatusUnauthorized, "shared link expired")
+		return
+	}
+	var req struct {
+		Password string `json:"password"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if link.Password == "" {
+		writeError(w, http.StatusBadRequest, "shared link is not password protected")
+		return
+	}
+	supplied := strings.TrimSpace(req.Password)
+	if subtle.ConstantTimeCompare([]byte(link.Password), []byte(supplied)) != 1 {
+		writeError(w, http.StatusUnauthorized, "invalid password")
+		return
+	}
+	writeJSON(w, http.StatusOK, h.w5SharedLinkDTO(link, nil, true))
 }

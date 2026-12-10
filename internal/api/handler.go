@@ -271,9 +271,13 @@ func (h *Handler) registerRoutes() {
 	// ---- Shared links ----
 	mux.HandleFunc("GET /api/shared-links", h.handleListSharedLinks)
 	mux.HandleFunc("POST /api/shared-links", h.handleCreateSharedLink)
+	mux.HandleFunc("POST /api/shared-links/login", h.handleSharedLinkLogin)
 	mux.HandleFunc("GET /api/shared-links/me", h.handleGetMySharedLink)
 	mux.HandleFunc("GET /api/shared-links/{id}", h.handleGetSharedLink)
+	mux.HandleFunc("PATCH /api/shared-links/{id}", h.handleUpdateSharedLink)
 	mux.HandleFunc("DELETE /api/shared-links/{id}", h.handleDeleteSharedLink)
+	mux.HandleFunc("PUT /api/shared-links/{id}/assets", h.handleAddSharedLinkAssets)
+	mux.HandleFunc("DELETE /api/shared-links/{id}/assets", h.handleRemoveSharedLinkAssets)
 
 	// ---- Root: embedded Web UI, or 404 JSON for unknown API paths ----
 	mux.HandleFunc("/", h.handleRoot)
