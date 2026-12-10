@@ -97,6 +97,10 @@ def main():
                     help="skip waking when the Colab compute-unit balance is below this")
     ap.add_argument("--colab-auth", default=os.getenv("COLAB_AUTH", ""),
                     help="colab global auth strategy: \"adc\" for headless VMs (default: the CLI's oauth2 + keyring)")
+    ap.add_argument("--colab-public-url", default=os.getenv("PICLITE_PUBLIC_URL", ""),
+                    help="URL the Colab VM must use to reach this server; a fresh Colab "
+                         "VM is on the public internet and cannot route to a private mesh-VPN "
+                         "or LAN address, so waking is refused until this is set")
     ap.add_argument("--once", action="store_true", help="single evaluation, then exit (for cron)")
     ap.add_argument("--dry-run", action="store_true", help="never start/stop, only log decisions")
     args = ap.parse_args()
@@ -112,19 +116,30 @@ def main():
         log("no API key: set PICLITE_KEY or PICLITE_KEY_FILE")
         return 2
     colab_prefix = ["colab"] + (["--auth", args.colab_auth] if args.colab_auth else [])
+    colab_blocked = ""
     if args.colab_gpu and not args.local:
         # `colab run` provisions a fresh VM, runs the local script, then releases
         # the VM — exactly the on-demand pattern (it blocks until the script
         # exits, and the script exits when the queue drains via --drain).
-        script = os.path.abspath(args.colab_script)
-        colab_cmd = shlex.join(colab_prefix + [
-            "run", "--gpu", args.colab_gpu, script,
-            "--url", args.url, "--drain", *shlex.split(args.colab_args),
-        ])
-        args.local = colab_cmd
-        log(f"colab backend armed: {colab_cmd}")
+        if not args.colab_public_url:
+            # Renting a T4 the worker cannot talk to is pure waste, so refuse up
+            # front and say why instead of waking into a connect timeout.
+            colab_blocked = (
+                f"refusing to wake Colab: a fresh Colab VM is on the public internet and "
+                f"cannot reach {args.url}. Pass --colab-public-url (or PICLITE_PUBLIC_URL) "
+                f"with the URL the VM should use."
+            )
+            log(colab_blocked)
+        else:
+            script = os.path.abspath(args.colab_script)
+            colab_cmd = shlex.join(colab_prefix + [
+                "run", "--gpu", args.colab_gpu, script,
+                "--url", args.colab_public_url, "--drain", *shlex.split(args.colab_args),
+            ])
+            args.local = colab_cmd
+            log(f"colab backend armed: {colab_cmd}")
 
-    if not args.local and not args.notify_url:
+    if not args.local and not args.notify_url and not colab_blocked:
         log("nothing to do: pass --local CMD or --notify-url URL")
         return 2
 
@@ -186,6 +201,13 @@ def main():
         log(f"queue {args.type}: queued={queued} claimed={claimed} worker={'on' if alive else 'off'}")
 
         if not alive and queued >= args.high:
+            if colab_blocked:
+                log("queue is over the wake threshold but no Colab backend is armed; "
+                    "not spending compute units")
+                if args.once:
+                    return 0
+                time.sleep(max(5, args.cooldown))
+                continue
             if args.colab_gpu:
                 balance = ccu_balance()
                 if balance is not None and balance < args.min_ccu:

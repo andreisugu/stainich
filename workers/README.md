@@ -50,7 +50,8 @@ EMBED_MODEL=~/models/w600k_r50.onnx .venv/bin/python face/worker.py --mode embed
 uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python rapidocr-onnxruntime
 .venv/bin/python ocr/worker.py
 
-# CLIP (bring visual.onnx, textual.onnx, vocab.json, merges.txt)
+# CLIP (on Colab the models are fetched automatically; locally point it at files)
+.venv/bin/python clip/worker.py --model-dir /content/models   # downloads the default export
 .venv/bin/python clip/worker.py --image-model ~/models/visual.onnx \
   --text-model ~/models/textual.onnx --vocab ~/models/vocab.json --merges ~/models/merges.txt
 ```
@@ -77,6 +78,7 @@ python workers/ondemand.py --key-file ~/.config/piclite/worker.key \
 python workers/ondemand.py --key-file ~/.config/piclite/worker.key \
   --type clip --high 100 --low 10 --cooldown 300 \
   --colab-gpu T4 --colab-script workers/clip/worker.py \
+  --colab-public-url https://<colab-reachable host> \
   --colab-args "--poll 2 --batch 4 --lease 900" --min-ccu 40
 ```
 
@@ -85,58 +87,126 @@ What the trigger guarantees:
 | Situation | Behaviour |
 |---|---|
 | `queued < high` | nothing runs (no VM, no GPU spend) |
-| `queued >= high`, balance ok | wakes once (`colab run` = provision → run → tear down) |
+| `queued >= high`, balance ok, public URL set | wakes once (`colab run` = provision → run → tear down) |
+| `queued >= high`, **no** `--colab-public-url` | refuses to wake and logs why (never rents an unreachable GPU) |
 | run finished, queue still deep | wakes again only after that run ends (serialized, `--cooldown`) |
 | `queued <= low` and nothing claimed | stops the worker / releases the VM |
 | `colab usage` balance `< --min-ccu` | skips the wake and logs why |
 
-### Credentials
+### The server must be reachable *from Colab*
 
-There is no key to paste: the Colab CLI authenticates with **OAuth2** on first
-use (browser, cached in your user profile), and `--auth adc` accepts
-Application Default Credentials for headless boxes:
+A freshly provisioned Colab VM sits on the public internet. It cannot route to
+`100.x.y.z` (a mesh-VPN CGNAT range) or to a LAN address, so pointing the worker at
+`PICLITE_URL=http://100.64.0.10:2283` only produces connect timeouts after the
+GPU has already been rented. That is why `--colab-public-url` exists and why the
+trigger refuses to wake without it: measured on a real Colab runtime, both
+`/api/server/ping` and `/api/server/version` on the private address time out.
+
+Pick one bridge and pass its URL as `--colab-public-url`:
+
+- a public tunnel in front of PicLite (`cloudflared tunnel --url`, a reverse
+  proxy with TLS, …) — the URL is public, so keep the scoped `worker.jobs` key
+  and consider an ACL/firewall;
+- a mesh VPN joined from inside the job (userspace networking plus an outbound
+  HTTP proxy, with `http_proxy` exported for the worker) — no public exposure,
+  but it needs a VPN auth key on the VM;
+- run the worker somewhere already on that private network and skip Colab.
+
+The worker's own credential stays the scoped `worker.jobs` PicLite API key — the
+Colab VM only ever sees that key, never your Google credentials.
+
+### Colab login (this box has no `gcloud`)
+
+`gcloud auth application-default login` is *not* an option here: the SDK is not
+installed. Use the CLI's own OAuth2 login, cached in the OS keyring
+(`~/.config/colab-cli/` holds only settings/session metadata):
 
 ```sh
-gcloud auth application-default login \
-  --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory
+colab usage          # prints a URL, then asks for the code
 ```
 
-The worker's own credential stays the scoped `worker.jobs` PicLite API key —
-the Colab VM only ever sees that key (pass it with `--key`/`PICLITE_KEY` in the
-forwarded args), never your Google credentials.
+Two traps, both hit in practice:
+
+- The code is **PKCE-bound to the exact process that printed the URL**. A code
+  saved for a later run dies with `invalid_grant: Invalid code verifier`.
+- A partial paste gives `invalid_grant: Malformed auth code`. Paste the whole
+  code, or feed it without a terminal prompt:
+
+```sh
+mkfifo -m 600 /tmp/colab-code
+setsid bash -c 'exec 3<>/tmp/colab-code; exec colab usage <&3' > /tmp/colab-auth.log 2>&1 &
+grep -o 'https://accounts.google.com/o/oauth2/auth?[^ ]*' /tmp/colab-auth.log   # approve this
+cat ~/authorize.txt > /tmp/colab-code      # code saved with an editor, not pasted at a prompt
+shred -u ~/authorize.txt && rm -f /tmp/colab-code
+```
+
+`colab usage` prints the compute-unit balance; that is also what `--min-ccu`
+reads to skip waking when the balance is low.
+
+### Unattended trigger (systemd user units)
+
+`systemctl --user edit` runs `$EDITOR` and does **not** read a heredoc — piping
+into it fails with "after editing, new contents are empty, not writing file".
+Write the unit files directly instead:
+
+```sh
+cat > ~/.config/systemd/user/piclite-ondemand.service <<'EOF'
+[Unit]
+Description=PicLite on-demand Colab CLIP wake check
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PICLITE_URL=http://100.64.0.10:2283
+ExecStart=%h/Projects/piclite/workers/ondemand.py \
+  --key-file %h/.config/piclite/worker.key --type clip --high 100 --low 10 \
+  --colab-gpu T4 --colab-public-url https://<colab-reachable host> \
+  --colab-script %h/Projects/piclite/workers/clip/worker.py --min-ccu 40 --once
+MemoryMax=256M
+EOF
+
+cat > ~/.config/systemd/user/piclite-ondemand.timer <<'EOF'
+[Unit]
+Description=Check the PicLite CLIP queue every 5 minutes
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+Persistent=true
+[Install]
+WantedBy=timers.target
+EOF
+
+systemctl --user daemon-reload && systemctl --user enable --now piclite-ondemand.timer
+```
+
+`ExecStart` must stay on one logical line (systemd reads a trailing `\` as a
+continuation, but a shell heredoc copy-paste is easier to get wrong). The user
+manager's `PATH` is minimal, which is why `colab` in `~/.local/bin` is pinned
+explicitly.
 
 ### Model staging on Colab
 
 Nothing is pre-staged on a fresh VM, so `workers/clip/worker.py` bootstraps
-itself: missing `onnxruntime`/OpenCV are pip-installed and the script re-execs,
-then it downloads the CLIP encoders from the `--*-url` flags
-(`CLIP_IMAGE_MODEL_URL`, `CLIP_TEXT_MODEL_URL`, `CLIP_VOCAB_URL`,
-`CLIP_MERGES_URL`) into `--model-dir` (default `/content/models`).
+itself: missing `onnxruntime`/OpenCV are pip-installed (CUDA build first, CPU as
+fallback) and the script re-execs, then it downloads the CLIP encoders into
+`--model-dir` (default `/content/models`).
 
-### Where to log in / where to run the poller
+The `--*-url` defaults point at the public quantized Xenova ViT-B/32 export
+(~150 MiB total), so `colab run --gpu T4 workers/clip/worker.py` works with no
+model flags at all:
 
-The OAuth login must happen **where the `colab` CLI runs**, and the CLI caches
-the token in the OS keyring (`~/.config/colab-cli/sessions.json` only holds
-session metadata).
+| Flag | Default source |
+|---|---|
+| `--image-model-url` | `Xenova/clip-vit-base-patch32/onnx/vision_model_quantized.onnx` |
+| `--text-model-url` | `Xenova/clip-vit-base-patch32/onnx/text_model_quantized.onnx` |
+| `--vocab-url` | `Xenova/clip-vit-base-patch32/vocab.json` |
+| `--merges-url` | `Xenova/clip-vit-base-patch32/merges.txt` |
 
-| Host | Login | Notes |
-|---|---|---|
-| Your desktop/laptop | `colab usage` once → browser → keyring holds the token | simplest; the poller only runs while the machine is awake |
-| A headless VM | **do not log in there** — copy ADC instead | always-on trigger, no browser needed |
+Inference runs on **onnxruntime**, not OpenCV DNN: `cv2.dnn` cannot import a real
+CLIP export (the dynamic `Shape` nodes fail with "parse error") and its blobs are
+float-only while the text encoder wants int64 token ids. OpenCV is still used to
+decode and resize images.
 
-Headless setup (recommended for an unattended trigger, e.g. on the idle free VM):
-
-```sh
-# on the desktop, once (browser opens here)
-gcloud auth application-default login \
-  --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory
-
-# copy the refreshable credential to the VM (secret: 600, never synced/committed)
-install -m600 ~/.config/gcloud/application_default_credentials.json \
-  vm:~/.config/gcloud/application_default_credentials.json
-```
-
-Then run the trigger there with `--colab-auth adc`, which emits
-`colab --auth adc run --gpu T4 …`. Keep the poller off the PicLite VM when you
-can — that box is 1 vCPU/1 GiB and stays single-purpose; the trigger only needs
-`ondemand.py`, the worker script, a `worker.jobs` key and the ADC file.
+Only 512-d floats reach the server, so any ViT-B/32 export works; override the
+URLs (or `CLIP_IMAGE_MODEL_URL` etc.) to use a different one.
