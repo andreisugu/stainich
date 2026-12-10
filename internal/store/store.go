@@ -518,6 +518,7 @@ var schemaStatements = []string{
 		asset_id    TEXT NOT NULL,
 		status      TEXT NOT NULL DEFAULT 'queued',
 		claimed_by  TEXT NOT NULL DEFAULT '',
+		lease_id    TEXT NOT NULL DEFAULT '',
 		lease_until TEXT NOT NULL DEFAULT '',
 		attempts    INTEGER NOT NULL DEFAULT 0,
 		payload     TEXT NOT NULL DEFAULT '',
@@ -528,7 +529,30 @@ var schemaStatements = []string{
 		updated_at  TEXT NOT NULL
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_jobs_claim ON jobs(status, type, created_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_jobs_queued ON jobs(created_at) WHERE status = 'queued'`,
+	`CREATE INDEX IF NOT EXISTS idx_jobs_expired ON jobs(lease_until) WHERE status = 'claimed'`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_asset ON jobs(type, asset_id)`,
+	// Face recognition data. Kept in side tables so the face DTO/upsert paths
+	// (and the 109k imported faces) do not change shape.
+	`CREATE TABLE IF NOT EXISTS face_embeddings (
+		face_id TEXT PRIMARY KEY,
+		owner_id TEXT NOT NULL,
+		embedding BLOB NOT NULL,
+		created_at TEXT NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_face_embeddings_owner ON face_embeddings(owner_id)`,
+	`CREATE TABLE IF NOT EXISTS face_landmarks (
+		face_id TEXT PRIMARY KEY,
+		points BLOB NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS person_embeddings (
+		person_id TEXT PRIMARY KEY,
+		owner_id TEXT NOT NULL,
+		embedding BLOB NOT NULL,
+		face_count INTEGER NOT NULL DEFAULT 1,
+		updated_at TEXT NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_person_embeddings_owner ON person_embeddings(owner_id)`,
 	`CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(asset_id UNINDEXED, text, tokenize='unicode61 remove_diacritics 2')`,
 	// asset_month_counts is the timeline's monthly aggregate. Keeping it in the
 	// database turns the bucket query from a 220k-row index scan into a lookup of
@@ -598,6 +622,9 @@ func (s *Store) migrate() error {
 		return err
 	}
 	if err := s.ensureColumn("sessions", "is_elevated", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("jobs", "lease_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
 	return s.backfillMonthCounts()

@@ -1,9 +1,12 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
+
+	"chaonius/piclite/internal/store"
 )
 
 // requireWorker accepts only API-key callers explicitly scoped to worker jobs
@@ -31,9 +34,10 @@ func (h *Handler) handleClaimJobs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		WorkerID string   `json:"workerId"`
-		Types    []string `json:"types"`
-		Limit    int      `json:"limit"`
+		WorkerID     string   `json:"workerId"`
+		Types        []string `json:"types"`
+		Limit        int      `json:"limit"`
+		LeaseSeconds int      `json:"leaseSeconds"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
@@ -44,7 +48,7 @@ func (h *Handler) handleClaimJobs(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "workerId is required")
 		return
 	}
-	jobs, err := h.st.ClaimJobs(workerID, req.Types, req.Limit)
+	jobs, err := h.st.ClaimJobs(workerID, req.Types, req.Limit, req.LeaseSeconds)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not claim jobs")
 		return
@@ -53,10 +57,12 @@ func (h *Handler) handleClaimJobs(w http.ResponseWriter, r *http.Request) {
 	for i := range jobs {
 		j := &jobs[i]
 		out = append(out, map[string]any{
-			"id":      j.ID,
-			"type":    j.Type,
-			"assetId": j.AssetID,
-			"attempts": j.Attempts,
+			"id":         j.ID,
+			"type":       j.Type,
+			"assetId":    j.AssetID,
+			"attempts":   j.Attempts,
+			"claimToken": j.ClaimToken,
+			"leaseUntil": j.LeaseUntil,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"jobs": out})
@@ -68,14 +74,23 @@ func (h *Handler) handleJobResult(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		WorkerID string `json:"workerId"`
-		Result   string `json:"result"`
+		WorkerID   string `json:"workerId"`
+		ClaimToken string `json:"claimToken"`
+		Result     string `json:"result"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	if err := h.st.CompleteJob(r.PathValue("id"), strings.TrimSpace(req.WorkerID), req.Result); err != nil {
+	err := h.st.CompleteJob(r.PathValue("id"), strings.TrimSpace(req.WorkerID),
+		strings.TrimSpace(req.ClaimToken), req.Result)
+	if errors.Is(err, store.ErrClaimLost) {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error": "Claim lost", "message": "another worker owns this job", "code": "claim_lost", "statusCode": 409,
+		})
+		return
+	}
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "could not complete job")
 		return
 	}
@@ -88,14 +103,23 @@ func (h *Handler) handleJobFail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		WorkerID string `json:"workerId"`
-		Error    string `json:"error"`
+		WorkerID   string `json:"workerId"`
+		ClaimToken string `json:"claimToken"`
+		Error      string `json:"error"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	if err := h.st.FailJob(r.PathValue("id"), strings.TrimSpace(req.WorkerID), req.Error); err != nil {
+	err := h.st.FailJob(r.PathValue("id"), strings.TrimSpace(req.WorkerID),
+		strings.TrimSpace(req.ClaimToken), req.Error)
+	if errors.Is(err, store.ErrClaimLost) {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error": "Claim lost", "message": "another worker owns this job", "code": "claim_lost", "statusCode": 409,
+		})
+		return
+	}
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "could not fail job")
 		return
 	}
@@ -108,17 +132,19 @@ func (h *Handler) handleJobHeartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		WorkerID string `json:"workerId"`
+		WorkerID     string `json:"workerId"`
+		LeaseSeconds int    `json:"leaseSeconds"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	if err := h.st.RenewJobLeases(strings.TrimSpace(req.WorkerID)); err != nil {
+	owned, err := h.st.RenewJobLeases(strings.TrimSpace(req.WorkerID), req.LeaseSeconds)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not renew leases")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "renewed": len(owned), "owned": owned})
 }
 
 // handleEnqueueJobs is an admin endpoint used to (re)queue work for existing
@@ -170,6 +196,29 @@ func (h *Handler) handleJobStats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, h.st.JobStatus())
 }
 
+// handleJobFaces returns the faces (with normalized boxes and landmarks) that a
+// face-embed job must process.
+func (h *Handler) handleJobFaces(w http.ResponseWriter, r *http.Request) {
+	if h.requireWorker(w, r) == nil {
+		return
+	}
+	job, err := h.st.GetJob(r.PathValue("id"))
+	if err != nil || job == nil {
+		writeError(w, http.StatusNotFound, "job not found")
+		return
+	}
+	if job.Type != "face-embed" {
+		writeError(w, http.StatusBadRequest, "job is not a face-embed job")
+		return
+	}
+	faces, err := h.st.ListFacesForAsset(job.AssetID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not load faces")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"assetId": job.AssetID, "faces": faces})
+}
+
 // handleJobImage serves a small image for worker inference. It reuses the
 // existing thumbnail path but clears cache headers so workers always see the
 // current bytes; it is just a thin wrapper around the normal thumbnail route.
@@ -198,5 +247,3 @@ func (h *Handler) handleJobImage(w http.ResponseWriter, r *http.Request) {
 	}
 	h.w5ServeThumbnail(w, r, asset, w5NormalizeThumbSize(size))
 }
-
-

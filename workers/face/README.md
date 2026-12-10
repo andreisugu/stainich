@@ -67,3 +67,34 @@ rows with `source_type='machine-learning'` and `person_id=NULL`, so the app's
 - Leases expire after 5 minutes; a crashed worker's jobs return to the queue.
 - Results are applied exactly once (`applied` flag) inside one transaction.
 - Jobs dedupe on `(type, asset_id)`; re-enqueueing never creates duplicates.
+
+## Modes
+
+Detection and recognition are two queue types; each worker runs one mode.
+
+```sh
+# detection: face boxes + 5-point landmarks, enqueues a face-embed job per asset
+.venv/bin/python worker.py --mode detect
+
+# recognition: 512-d ArcFace embeddings for the detected faces, clustered into
+# people server-side (cosine threshold 0.35, centroids kept in SQLite)
+EMBED_MODEL=/path/to/arcface.onnx .venv/bin/python worker.py --mode embed
+```
+
+The embed model must output **512-d** embeddings (e.g. ArcFace `w600k_r50.onnx`
+converted to ONNX). It is not bundled: fetch it on the worker machine and point
+`--embed-model` / `EMBED_MODEL` at it. Faces without the 5 landmarks are skipped,
+and a model with a different output size is reported instead of posting junk.
+
+## Claims, leases and conformance
+
+Workers claim jobs with a lease (`--lease`, default 180 s, max 900) and send a
+heartbeat at a third of it. If a worker goes offline:
+
+- its lease expires and **another worker may claim the same job** (new claim token);
+- the original worker's late `result`/`fail` is answered `409 claim_lost`, and it
+  must discard its work — only the new owner's outcome is applied;
+- a retried POST from the *current* owner is idempotent (the job is applied once).
+
+Both modes implement this: a `409` logs `claim lost … conforming to the new owner`
+and the worker moves on without touching the job.

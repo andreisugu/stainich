@@ -54,14 +54,14 @@ type Deps struct {
 // Handler serves all Immich v3.4.2 /api/* endpoints and delegates non-API paths
 // to the embedded Web UI.
 type Handler struct {
-	cfg     *config.Config
-	secrets *config.Secrets
-	st      *store.Store
-	dav     *storage.Client
-	thumbs  *media.ThumbCache
-	scan    *scanner.Scanner
-	webUI   http.Handler
-	mux     *routeMux
+	cfg        *config.Config
+	secrets    *config.Secrets
+	st         *store.Store
+	dav        *storage.Client
+	thumbs     *media.ThumbCache
+	scan       *scanner.Scanner
+	webUI      http.Handler
+	mux        *routeMux
 	usageCache usageCacheMap
 }
 

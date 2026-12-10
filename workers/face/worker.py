@@ -35,6 +35,13 @@ def log(msg):
     print(f"[face-worker {time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
 
 
+class HTTPStatusError(RuntimeError):
+    def __init__(self, code, path, body):
+        super().__init__(f"HTTP {code} on {path}: {body[:200]!r}")
+        self.code = code
+        self.body = body
+
+
 def http_json(base, key, method, path, body=None, timeout=30):
     url = base.rstrip("/") + path
     data = None
@@ -48,7 +55,7 @@ def http_json(base, key, method, path, body=None, timeout=30):
             raw = resp.read()
         return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as e:
-        raise RuntimeError(f"HTTP {e.code} on {path}: {e.read()[:200]!r}") from e
+        raise HTTPStatusError(e.code, path, e.read().decode("utf-8", "replace")) from e
 
 
 def http_bytes(base, key, path, timeout=30):
@@ -108,6 +115,12 @@ class Detector:
             ny1 = (y1 - yoff) / nh
             nx2 = (x2 - xoff) / nw
             ny2 = (y2 - yoff) / nh
+            landmarks = []
+            for i in range(5):
+                # YuNet landmarks are offsets from the box origin (x, y).
+                lx = (x + float(f[4 + i * 2]) - xoff) / nw
+                ly = (y + float(f[5 + i * 2]) - yoff) / nh
+                landmarks.append([round(min(max(lx, 0.0), 1.0), 6), round(min(max(ly, 0.0), 1.0), 6)])
             out.append(
                 {
                     "x1": round(min(max(nx1, 0.0), 1.0), 6),
@@ -115,23 +128,95 @@ class Detector:
                     "x2": round(min(max(nx2, 0.0), 1.0), 6),
                     "y2": round(min(max(ny2, 0.0), 1.0), 6),
                     "score": round(score, 4),
+                    "landmarks": landmarks,
                 }
             )
         return out
+
+
+# ArcFace 5-point template (112x112), the standard insightface norm_crop target.
+ARCFACE_TEMPLATE = None
+
+
+class Embedder:
+    """Turns detected faces into 512-d ArcFace embeddings.
+
+    Detection runs on the small preview; the embed job re-reads the same preview
+    plus the stored boxes and landmarks, aligns each face to the 112x112 ArcFace
+    template and runs the ONNX model on CPU. Weights stay on the worker.
+    """
+
+    def __init__(self, model_path, input_size=112):
+        global ARCFACE_TEMPLATE
+        if not os.path.isfile(model_path):
+            raise RuntimeError(
+                f"embedding model not found: {model_path} (download an ArcFace 512-d ONNX, e.g. w600k_r50)"
+            )
+        import numpy as np
+
+        self.np = np
+        self.size = int(input_size)
+        ARCFACE_TEMPLATE = np.array(
+            [
+                [38.2946, 51.6963],
+                [73.5318, 51.5014],
+                [56.0252, 71.7366],
+                [41.5493, 92.3655],
+                [70.7299, 92.2041],
+            ],
+            dtype=np.float32,
+        )
+        self.net = cv2.dnn.readNetFromONNX(model_path)
+
+    def align(self, img, landmarks):
+        np = self.np
+        h, w = img.shape[:2]
+        pts = np.array([[float(x) * w, float(y) * h] for x, y in landmarks], dtype=np.float32)
+        matrix, _ = cv2.estimateAffinePartial2D(pts, ARCFACE_TEMPLATE, method=cv2.LMEDS)
+        if matrix is None:
+            return None
+        return cv2.warpAffine(img, matrix, (self.size, self.size), borderValue=0.0)
+
+    def embedding(self, img, face):
+        np = self.np
+        landmarks = face.get("landmarks") or []
+        if len(landmarks) != 5:
+            return None
+        aligned = self.align(img, landmarks)
+        if aligned is None:
+            return None
+        blob = cv2.dnn.blobFromImage(
+            aligned, 1.0 / 127.5, (self.size, self.size), (127.5, 127.5, 127.5), swapRB=True
+        )
+        self.net.setInput(blob)
+        vec = self.net.forward().ravel().astype("float32")
+        if vec.size == 0:
+            return None
+        norm = float(np.linalg.norm(vec))
+        if norm > 0:
+            vec = vec / norm
+        return [round(float(v), 6) for v in vec]
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default=os.getenv("PICLITE_URL", "http://100.64.0.10:2283"))
     ap.add_argument("--key-file", default=os.getenv("PICLITE_KEY_FILE", ""))
-    ap.add_argument("--worker-id", default=os.getenv("WORKER_ID", socket.gethostname()))
+    default_id = os.getenv("WORKER_ID") or f"{socket.gethostname()}-{os.getpid()}"
+    ap.add_argument("--worker-id", default=default_id)
     ap.add_argument("--batch", type=int, default=int(os.getenv("BATCH", "4")))
     ap.add_argument("--size", default=os.getenv("THUMB_SIZE", "preview"))
     ap.add_argument("--input-size", type=int, default=int(os.getenv("INPUT_SIZE", "640")))
     ap.add_argument("--min-score", type=float, default=float(os.getenv("MIN_SCORE", "0.6")))
     ap.add_argument("--nms", type=float, default=float(os.getenv("NMS", "0.3")))
     ap.add_argument("--poll", type=int, default=int(os.getenv("POLL", "10")))
+    ap.add_argument("--lease", type=int, default=int(os.getenv("LEASE", "180")),
+                    help="lease seconds; heartbeat renews at a third of this")
     ap.add_argument("--model", default=os.getenv("MODEL", os.path.join(os.path.dirname(__file__), "yunet.onnx")))
+    ap.add_argument("--mode", choices=("detect", "embed"), default=os.getenv("MODE", "detect"),
+                    help="detect: face boxes; embed: 512-d embeddings for detected faces")
+    ap.add_argument("--embed-model", default=os.getenv("EMBED_MODEL", os.path.join(os.path.dirname(__file__), "arcface.onnx")),
+                    help="ArcFace 512-d ONNX model for --mode embed")
     ap.add_argument("--once", action="store_true", help="process one batch then exit")
     args = ap.parse_args()
 
@@ -143,8 +228,14 @@ def main():
         log("no API key: set PICLITE_KEY or PICLITE_KEY_FILE")
         return 2
 
-    detector = Detector(args.model, args.min_score, args.nms, args.input_size)
-    log(f"ready (worker={args.worker_id}, batch={args.batch}, size={args.size}, input={args.input_size}, model={os.path.basename(args.model)})")
+    if args.mode == "embed":
+        embedder = Embedder(args.embed_model)
+        job_type = "face-embed"
+        log(f"ready embed (worker={args.worker_id}, batch={args.batch}, model={os.path.basename(args.embed_model)})")
+    else:
+        detector = Detector(args.model, args.min_score, args.nms, args.input_size)
+        job_type = "face"
+        log(f"ready detect (worker={args.worker_id}, batch={args.batch}, size={args.size}, input={args.input_size}, model={os.path.basename(args.model)})")
 
     running = True
 
@@ -157,13 +248,50 @@ def main():
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
 
+    # Heartbeat keeps this worker's leases alive. If it cannot reach the server,
+    # leases expire and another worker may take over; we then conform when our
+    # result is rejected with 409 rather than fighting over the job.
+    import threading
+
+    stop_heartbeat = threading.Event()
+
+    def heartbeat():
+        interval = max(15, args.lease // 3)
+        while not stop_heartbeat.wait(interval):
+            try:
+                http_json(args.url, key, "POST", "/api/jobs/heartbeat",
+                          {"workerId": args.worker_id, "leaseSeconds": args.lease})
+            except Exception as e:
+                log(f"heartbeat failed: {e}")
+
+    hb = threading.Thread(target=heartbeat, daemon=True)
+    hb.start()
+
+    def report_failure(jid, claim_token, message):
+        """Return True when the job is still ours (retry later), False when the
+        claim was lost and the new owner's outcome stands."""
+        try:
+            http_json(args.url, key, "POST", f"/api/jobs/{jid}/fail",
+                      {"workerId": args.worker_id, "claimToken": claim_token, "error": message})
+            return True
+        except HTTPStatusError as e:
+            if e.code == 409:
+                log(f"claim lost on {jid}; conforming to the new owner")
+                return False
+            log(f"could not report failure: {e}")
+            return False
+        except Exception as e:
+            log(f"could not report failure: {e}")
+            return False
+
     total = 0
     failures = 0
     while running:
         try:
             claimed = http_json(
                 args.url, key, "POST", "/api/jobs/claim",
-                {"workerId": args.worker_id, "types": ["face"], "limit": args.batch},
+                {"workerId": args.worker_id, "types": [job_type],
+                 "limit": args.batch, "leaseSeconds": args.lease},
             ).get("jobs", [])
             failures = 0
         except Exception as e:
@@ -186,27 +314,58 @@ def main():
                 break
             jid = job.get("id", "")
             asset_id = job.get("assetId", "")
+            claim_token = job.get("claimToken", "")
             try:
-                img = http_bytes(args.url, key, f"/api/jobs/{jid}/image?size={args.size}")
-                boxes = detector.boxes(img)
+                payload = http_bytes(args.url, key, f"/api/jobs/{jid}/image?size={args.size}")
+                if args.mode == "embed":
+                    faces = http_json(args.url, key, "GET", f"/api/jobs/{jid}/faces").get("faces", [])
+                    if not faces:
+                        http_json(
+                            args.url, key, "POST", f"/api/jobs/{jid}/result",
+                            {"workerId": args.worker_id, "claimToken": claim_token, "result": "[]"},
+                        )
+                        total += 1
+                        log(f"done {asset_id}: no faces to embed")
+                        continue
+                    arr = embedder.np.frombuffer(payload, dtype=embedder.np.uint8)
+                    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                    if img is None:
+                        raise RuntimeError("could not decode image")
+                    results = []
+                    for face in faces:
+                        vec = embedder.embedding(img, face)
+                        if vec is None:
+                            continue
+                        if len(vec) != 512:
+                            log(f"model returned {len(vec)}-d embedding; the server expects 512 (ArcFace w600k_r50)")
+                            break
+                        results.append({"faceId": face["faceId"], "embedding": vec})
+                    result_json = json.dumps(results)
+                    done_msg = f"{len(results)} embedding(s)"
+                else:
+                    boxes = detector.boxes(payload)
+                    result_json = json.dumps(boxes)
+                    done_msg = f"{len(boxes)} face(s)"
                 http_json(
                     args.url, key, "POST", f"/api/jobs/{jid}/result",
-                    {"workerId": args.worker_id, "result": json.dumps(boxes)},
+                    {"workerId": args.worker_id, "claimToken": claim_token,
+                     "result": result_json},
                 )
                 total += 1
-                log(f"done {asset_id}: {len(boxes)} face(s)")
+                log(f"done {asset_id}: {done_msg}")
+            except HTTPStatusError as e:
+                if e.code == 409:
+                    log(f"claim lost on {asset_id}; conforming to the new owner")
+                    continue
+                log(f"failed {asset_id}: {e}")
+                report_failure(jid, claim_token, str(e)[:300])
             except Exception as e:
                 log(f"failed {asset_id}: {e}")
-                try:
-                    http_json(
-                        args.url, key, "POST", f"/api/jobs/{jid}/fail",
-                        {"workerId": args.worker_id, "error": str(e)[:300]},
-                    )
-                except Exception as inner:
-                    log(f"could not report failure: {inner}")
+                report_failure(jid, claim_token, str(e)[:300])
 
         if args.once:
             return 0
+    stop_heartbeat.set()
     log(f"stopped ({total} assets processed)")
     return 0
 

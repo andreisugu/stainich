@@ -16,6 +16,7 @@ type Job struct {
 	AssetID    string
 	Status     string
 	ClaimedBy  string
+	ClaimToken string
 	LeaseUntil string
 	Attempts   int
 	Payload    string
@@ -24,77 +25,99 @@ type Job struct {
 	Applied    bool
 }
 
+// ErrClaimLost means the caller no longer owns the job: its lease expired and
+// another worker reclaimed (and possibly completed) it. Callers must discard
+// their local result and accept the new owner's outcome.
+var ErrClaimLost = errors.New("store: job claim lost")
+
 type faceBox struct {
-	X1    float64 `json:"x1"`
-	Y1    float64 `json:"y1"`
-	X2    float64 `json:"x2"`
-	Y2    float64 `json:"y2"`
-	Score float64 `json:"score"`
+	X1        float64      `json:"x1"`
+	Y1        float64      `json:"y1"`
+	X2        float64      `json:"x2"`
+	Y2        float64      `json:"y2"`
+	Score     float64      `json:"score"`
+	Landmarks [][2]float64 `json:"landmarks"`
 }
 
 // EnqueueJob queues a job unless one is already pending or running.
 func (s *Store) EnqueueJob(jobType, assetID string) error {
+	return s.enqueueJobTx(s.db, jobType, assetID, "")
+}
+
+// enqueueJobTx queues inside an existing transaction (or *sql.DB).
+func (s *Store) enqueueJobTx(ex execer, jobType, assetID, payload string) error {
 	now := ts(time.Now().UTC())
-	_, err := s.db.Exec(`INSERT INTO jobs (id, type, asset_id, status, created_at, updated_at)
-		VALUES (?, ?, ?, 'queued', ?, ?)
+	_, err := ex.Exec(`INSERT INTO jobs (id, type, asset_id, status, payload, created_at, updated_at)
+		VALUES (?, ?, ?, 'queued', ?, ?, ?)
 		ON CONFLICT(type, asset_id) DO UPDATE SET
 			status = CASE WHEN jobs.status IN ('queued', 'claimed') THEN jobs.status ELSE 'queued' END,
+			payload = CASE WHEN excluded.payload <> '' THEN excluded.payload ELSE jobs.payload END,
 			error = '', updated_at = excluded.updated_at`,
-		NewUUIDv4(), jobType, assetID, now, now)
+		NewUUIDv4(), jobType, assetID, payload, now, now)
 	if err != nil {
 		return fmt.Errorf("store: enqueue job: %w", err)
 	}
 	return nil
 }
 
-// ClaimJobs leases up to limit pending (or expired) jobs for a worker.
-func (s *Store) ClaimJobs(workerID string, types []string, limit int) ([]Job, error) {
+type execer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+// ClaimJobs atomically leases up to limit queued jobs, or jobs whose lease has
+// expired. Workers are independent: any worker may reclaim an expired lease,
+// including the same worker after a crash/restart. A single UPDATE ... RETURNING
+// is used so two workers can never claim the same row.
+func (s *Store) ClaimJobs(workerID string, types []string, limit, leaseSeconds int) ([]Job, error) {
 	if limit <= 0 || limit > 50 {
 		limit = 50
 	}
-	now := time.Now().UTC()
-	lease := ts(now.Add(5 * time.Minute))
-	tx, err := s.db.Begin()
-	if err != nil {
-		return nil, fmt.Errorf("store: claim jobs: %w", err)
+	if leaseSeconds <= 0 {
+		leaseSeconds = 180
 	}
-	defer tx.Rollback()
+	if leaseSeconds < 30 {
+		leaseSeconds = 30
+	}
+	if leaseSeconds > 900 {
+		leaseSeconds = 900
+	}
+	now := time.Now().UTC()
+	lease := ts(now.Add(time.Duration(leaseSeconds) * time.Second))
+	// A fresh token per claim call. If this worker's lease expires and another
+	// worker takes the job, the old token no longer matches and any late result
+	// is rejected instead of being applied twice.
+	claimToken := NewUpdateID()
 
 	typeFilter := ""
-	args := []any{lease, workerID}
+	args := []any{workerID, claimToken, lease, ts(now), ts(now)}
 	if len(types) > 0 {
 		typeFilter = " AND type IN (" + placeholders(len(types)) + ")"
 		args = append(args, stringArgs(types)...)
 	}
 	args = append(args, limit)
-	rows, err := tx.Query(`SELECT id, type, asset_id, status, claimed_by, lease_until, attempts, payload
-		FROM jobs WHERE (status = 'queued' OR (status = 'claimed' AND lease_until < ?))
-		AND claimed_by != ?`+typeFilter+`
-		ORDER BY created_at ASC LIMIT ?`, args...)
+	rows, err := s.db.Query(`UPDATE jobs SET
+			status = 'claimed', claimed_by = ?, lease_id = ?, lease_until = ?,
+			attempts = attempts + 1, updated_at = ?
+		WHERE id IN (
+			SELECT id FROM jobs
+			WHERE (status = 'queued' OR (status = 'claimed' AND lease_until < ?))`+typeFilter+`
+			ORDER BY created_at ASC
+			LIMIT ?
+		)
+		RETURNING id, type, asset_id, status, claimed_by, lease_id, lease_until, attempts, payload`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: claim jobs: %w", err)
 	}
+	defer rows.Close()
 	out := make([]Job, 0, limit)
 	for rows.Next() {
 		var j Job
-		if err := rows.Scan(&j.ID, &j.Type, &j.AssetID, &j.Status, &j.ClaimedBy, &j.LeaseUntil, &j.Attempts, &j.Payload); err != nil {
-			rows.Close()
+		if err := rows.Scan(&j.ID, &j.Type, &j.AssetID, &j.Status, &j.ClaimedBy, &j.ClaimToken, &j.LeaseUntil, &j.Attempts, &j.Payload); err != nil {
 			return nil, fmt.Errorf("store: claim jobs: %w", err)
 		}
 		out = append(out, j)
 	}
-	rows.Close()
-	for i := range out {
-		if _, err := tx.Exec(`UPDATE jobs SET status = 'claimed', claimed_by = ?, lease_until = ?,
-			attempts = attempts + 1, updated_at = ? WHERE id = ?`, workerID, lease, ts(now), out[i].ID); err != nil {
-			return nil, fmt.Errorf("store: claim jobs: %w", err)
-		}
-		out[i].Status = "claimed"
-		out[i].ClaimedBy = workerID
-		out[i].LeaseUntil = lease
-		out[i].Attempts++
-	}
-	if err := tx.Commit(); err != nil {
+	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("store: claim jobs: %w", err)
 	}
 	return out, nil
@@ -104,10 +127,10 @@ func (s *Store) ClaimJobs(workerID string, types []string, limit int) ([]Job, er
 func (s *Store) GetJob(id string) (*Job, error) {
 	var j Job
 	var applied int
-	err := s.reader().QueryRow(`SELECT id, type, asset_id, status, claimed_by, lease_until,
-		attempts, payload, result, error, applied FROM jobs WHERE id = ?`, id).
-		Scan(&j.ID, &j.Type, &j.AssetID, &j.Status, &j.ClaimedBy, &j.LeaseUntil,
-			&j.Attempts, &j.Payload, &j.Result, &j.Error, &applied)
+	err := s.reader().QueryRow(`SELECT id, type, asset_id, status, claimed_by, lease_id,
+		lease_until, attempts, payload, result, error, applied FROM jobs WHERE id = ?`, id).
+		Scan(&j.ID, &j.Type, &j.AssetID, &j.Status, &j.ClaimedBy, &j.ClaimToken,
+			&j.LeaseUntil, &j.Attempts, &j.Payload, &j.Result, &j.Error, &applied)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -118,21 +141,42 @@ func (s *Store) GetJob(id string) (*Job, error) {
 	return &j, nil
 }
 
-// CompleteJob stores a worker result and applies face detections once.
-func (s *Store) CompleteJob(id, workerID, result string) error {
+// CompleteJob stores a worker result and applies it exactly once. A stale
+// worker whose lease was taken over gets ErrClaimLost and must conform.
+func (s *Store) CompleteJob(id, workerID, claimToken, result string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("store: complete job: %w", err)
 	}
 	defer tx.Rollback()
-	var jobType, assetID string
+	var jobType, assetID, status, claimedBy, leaseID string
 	var applied int
-	if err := tx.QueryRow(`SELECT type, asset_id, applied FROM jobs WHERE id = ? AND status = 'claimed' AND claimed_by = ?`,
-		id, workerID).Scan(&jobType, &assetID, &applied); err != nil {
+	err = tx.QueryRow(`SELECT type, asset_id, status, claimed_by, lease_id, applied
+		FROM jobs WHERE id = ?`, id).Scan(&jobType, &assetID, &status, &claimedBy, &leaseID, &applied)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrClaimLost
+	}
+	if err != nil {
 		return fmt.Errorf("store: complete job: %w", err)
+	}
+	// A retried result for a job this same claim already completed is harmless.
+	if status == "done" && leaseID == claimToken {
+		return nil
+	}
+	if status != "claimed" || claimedBy != workerID || leaseID != claimToken {
+		return ErrClaimLost
 	}
 	if applied == 0 && jobType == "face" && result != "" {
 		if err := s.applyFaceResult(tx, assetID, result); err != nil {
+			return err
+		}
+	}
+	if applied == 0 && jobType == "face-embed" && result != "" {
+		var results []FaceEmbedResult
+		if err := json.Unmarshal([]byte(result), &results); err != nil {
+			return fmt.Errorf("store: invalid embedding result: %w", err)
+		}
+		if _, err := s.applyFaceEmbeddingsTx(tx, ownerIDForAsset(tx, assetID), results); err != nil {
 			return err
 		}
 	}
@@ -141,6 +185,12 @@ func (s *Store) CompleteJob(id, workerID, result string) error {
 		return fmt.Errorf("store: complete job: %w", err)
 	}
 	return tx.Commit()
+}
+
+func ownerIDForAsset(tx *sql.Tx, assetID string) string {
+	var ownerID string
+	_ = tx.QueryRow(`SELECT owner_id FROM assets WHERE id = ?`, assetID).Scan(&ownerID)
+	return ownerID
 }
 
 func (s *Store) applyFaceResult(tx *sql.Tx, assetID, result string) error {
@@ -160,9 +210,16 @@ func (s *Store) applyFaceResult(tx *sql.Tx, assetID, result string) error {
 	// Reprocessing an asset replaces its unassigned ML faces, so retries and
 	// manual re-enqueues never pile up duplicates. Faces already assigned to a
 	// person by the user are left untouched.
-	if _, err := tx.Exec(`DELETE FROM asset_faces WHERE asset_id = ?
-		AND source_type = 'machine-learning' AND person_id IS NULL`, assetID); err != nil {
-		return fmt.Errorf("store: clear old face results: %w", err)
+	for _, cleanup := range []string{
+		`DELETE FROM face_landmarks WHERE face_id IN (
+			SELECT id FROM asset_faces WHERE asset_id = ? AND source_type = 'machine-learning' AND person_id IS NULL)`,
+		`DELETE FROM face_embeddings WHERE face_id IN (
+			SELECT id FROM asset_faces WHERE asset_id = ? AND source_type = 'machine-learning' AND person_id IS NULL)`,
+		`DELETE FROM asset_faces WHERE asset_id = ? AND source_type = 'machine-learning' AND person_id IS NULL`,
+	} {
+		if _, err := tx.Exec(cleanup, assetID); err != nil {
+			return fmt.Errorf("store: clear old face results: %w", err)
+		}
 	}
 	now := ts(time.Now().UTC())
 	for _, b := range boxes {
@@ -173,18 +230,30 @@ func (s *Store) applyFaceResult(tx *sql.Tx, assetID, result string) error {
 		y1 := clampInt(int(b.Y1*float64(height.Int64)), 0, int(height.Int64))
 		x2 := clampInt(int(b.X2*float64(width.Int64)), x1+1, int(width.Int64))
 		y2 := clampInt(int(b.Y2*float64(height.Int64)), y1+1, int(height.Int64))
+		faceID := NewUUIDv4()
 		if _, err := tx.Exec(`INSERT INTO asset_faces
 			(id, asset_id, person_id, owner_id, image_width, image_height,
 			 bounding_box_x1, bounding_box_y1, bounding_box_x2, bounding_box_y2,
 			 source_type, is_visible, deleted_at, updated_at, update_id)
 			VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'machine-learning', 1, NULL, ?, ?)
 			ON CONFLICT(id) DO NOTHING`,
-			NewUUIDv4(), assetID, ownerID, width.Int64, height.Int64,
+			faceID, assetID, ownerID, width.Int64, height.Int64,
 			x1, y1, x2, y2, now, NewUpdateID()); err != nil {
 			return fmt.Errorf("store: insert face: %w", err)
 		}
+		if len(b.Landmarks) == 5 {
+			points, err := json.Marshal(b.Landmarks)
+			if err == nil {
+				if _, err := tx.Exec(`INSERT INTO face_landmarks(face_id, points) VALUES(?, ?)
+					ON CONFLICT(face_id) DO UPDATE SET points = excluded.points`, faceID, points); err != nil {
+					return fmt.Errorf("store: save landmarks: %w", err)
+				}
+			}
+		}
 	}
-	return nil
+	// Detection feeds recognition. If recognition is not deployed yet, these
+	// jobs simply stay queued; nothing else depends on them.
+	return s.enqueueJobTx(tx, "face-embed", assetID, "")
 }
 
 func clampInt(v, lo, hi int) int {
@@ -197,27 +266,64 @@ func clampInt(v, lo, hi int) int {
 	return v
 }
 
-// FailJob returns a job to the queue (up to 3 attempts) or marks it failed.
-func (s *Store) FailJob(id, workerID, message string) error {
+// FailJob returns a job to the queue (up to 5 reported attempts) or marks it
+// failed. A stale claim is rejected with ErrClaimLost; the caller must not
+// touch the new owner's job.
+func (s *Store) FailJob(id, workerID, claimToken, message string) error {
 	now := ts(time.Now().UTC())
-	_, err := s.db.Exec(`UPDATE jobs SET
-		status = CASE WHEN attempts < 3 THEN 'queued' ELSE 'failed' END,
-		claimed_by = '', lease_until = '', error = ?, updated_at = ?
-		WHERE id = ? AND status = 'claimed' AND claimed_by = ?`, message, now, id, workerID)
+	res, err := s.db.Exec(`UPDATE jobs SET
+		status = CASE WHEN attempts < 5 THEN 'queued' ELSE 'failed' END,
+		claimed_by = '', lease_id = '', lease_until = '', error = ?, updated_at = ?
+		WHERE id = ? AND status = 'claimed' AND claimed_by = ? AND lease_id = ?`,
+		message, now, id, workerID, claimToken)
 	if err != nil {
 		return fmt.Errorf("store: fail job: %w", err)
 	}
-	return nil
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
+	}
+	var status, leaseID string
+	if err := s.reader().QueryRow(`SELECT status, lease_id FROM jobs WHERE id = ?`, id).
+		Scan(&status, &leaseID); err != nil {
+		return ErrClaimLost
+	}
+	if status == "done" && leaseID == claimToken {
+		return nil
+	}
+	return ErrClaimLost
 }
 
-// RenewJobLeases keeps a worker's claimed jobs alive while it works.
-func (s *Store) RenewJobLeases(workerID string) error {
-	_, err := s.db.Exec(`UPDATE jobs SET lease_until = ?, updated_at = ?
-		WHERE status = 'claimed' AND claimed_by = ?`, ts(time.Now().UTC().Add(5*time.Minute)), ts(time.Now().UTC()), workerID)
-	if err != nil {
-		return fmt.Errorf("store: renew jobs: %w", err)
+// RenewJobLeases keeps a worker's claimed jobs alive and returns the ids it
+// still owns. Expired leases are not revived: another worker may already have
+// taken those jobs, and the old worker must conform to that outcome.
+func (s *Store) RenewJobLeases(workerID string, leaseSeconds int) ([]string, error) {
+	if leaseSeconds <= 0 {
+		leaseSeconds = 180
 	}
-	return nil
+	if leaseSeconds < 30 {
+		leaseSeconds = 30
+	}
+	if leaseSeconds > 900 {
+		leaseSeconds = 900
+	}
+	now := time.Now().UTC()
+	rows, err := s.db.Query(`UPDATE jobs SET lease_until = ?, updated_at = ?
+		WHERE status = 'claimed' AND claimed_by = ? AND lease_until >= ?
+		RETURNING id`,
+		ts(now.Add(time.Duration(leaseSeconds)*time.Second)), ts(now), workerID, ts(now))
+	if err != nil {
+		return nil, fmt.Errorf("store: renew jobs: %w", err)
+	}
+	defer rows.Close()
+	owned := make([]string, 0, 8)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("store: renew jobs: %w", err)
+		}
+		owned = append(owned, id)
+	}
+	return owned, rows.Err()
 }
 
 // JobStatus counts jobs by status for the admin view.
