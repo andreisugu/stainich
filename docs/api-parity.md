@@ -68,9 +68,6 @@ Each item was implemented, tested and then probed live against a scratch library
 
 ## Still missing, in the order I would take them
 
-2. **API key detail and rotation** (4): `GET/PUT /api-keys/{id}`,
-   `POST /api-keys/{id}/rotate`, `GET /api-keys/me`. Small, and rotation is a
-   security nicety rather than a screen the phone needs often.
 1. **Asset metadata writes** (6): changing date, description and location. Needs
    careful EXIF column handling, which is the reason it is not a one-liner.
 2. **Memories writes** (7) and **shared-link edits** (4): both are CRUD on tables
