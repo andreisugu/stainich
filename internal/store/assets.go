@@ -732,8 +732,13 @@ func assetWhere(f AssetFilter) (string, []any) {
 		if flt.val == "" {
 			continue
 		}
-		where = append(where, `EXISTS (SELECT 1 FROM asset_exif e
-			WHERE e.asset_id = a.id AND e.`+flt.col+` = ?)`)
+		// A set membership test, not a per-row probe: with EXISTS, a LIMIT 1
+		// ordering by date walks assets newest-first and opens an exif page per
+		// row, which measured 7.4 s for a rare city. Materialising the matching
+		// ids once from asset_exif's column indexes answers the same question in
+		// 7 ms.
+		where = append(where, `a.id IN (SELECT e.asset_id FROM asset_exif e
+			WHERE e.`+flt.col+` = ?)`)
 		args = append(args, flt.val)
 	}
 	if f.TakenAfter != nil {

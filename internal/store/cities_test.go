@@ -64,3 +64,36 @@ func TestGetDistinctCitiesGroupsByOwner(t *testing.T) {
 		t.Fatalf("Porto count = %d, want 1", counts["Porto"])
 	}
 }
+
+// TestQueryAssetsFiltersByCityExif guards the city/country/make/model filter
+// shape: it is set membership over asset_exif, so it must still match exactly
+// the assets carrying that value and drop trashed ones.
+func TestQueryAssetsFiltersByCityExif(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+	owner := mustUser(t, s, "cityfilter@example.com")
+	now := time.Now().UTC()
+
+	lisbon := mustAsset(t, s, owner.ID, "lisbon.jpg", now, "sum-cf-lisbon")
+	porto := mustAsset(t, s, owner.ID, "porto.jpg", now.Add(time.Minute), "sum-cf-porto")
+	gone := mustAsset(t, s, owner.ID, "lisbon-gone.jpg", now.Add(2*time.Minute), "sum-cf-gone")
+	for assetID, city := range map[string]string{
+		lisbon.ID: "Lisbon", porto.ID: "Porto", gone.ID: "Lisbon",
+	} {
+		if err := s.UpsertAssetExif(&AssetExif{AssetID: assetID, City: city}); err != nil {
+			t.Fatalf("UpsertAssetExif: %v", err)
+		}
+	}
+	if err := s.TrashAssets(owner.ID, []string{gone.ID}); err != nil {
+		t.Fatalf("TrashAssets: %v", err)
+	}
+
+	notTrashed := false
+	assets, _, err := s.QueryAssets(AssetFilter{OwnerID: owner.ID, City: "Lisbon", IsTrashed: &notTrashed})
+	if err != nil {
+		t.Fatalf("QueryAssets: %v", err)
+	}
+	if len(assets) != 1 || assets[0].ID != lisbon.ID {
+		t.Fatalf("city filter returned %d assets, want only the live Lisbon one", len(assets))
+	}
+}
