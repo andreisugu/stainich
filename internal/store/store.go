@@ -688,8 +688,7 @@ var schemaStatements = []string{
 		ON CONFLICT(owner_id, visibility, trashed, month)
 		DO UPDATE SET count = count + 1;
 	END`,
-	// Key-value pairs the app attaches to an asset. No index on update_id yet:
-	// nothing streams this table, so an index would only cost writes.
+	// Key-value pairs the app attaches to an asset.
 	`CREATE TABLE IF NOT EXISTS asset_metadata (
 		asset_id   TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
 		key        TEXT NOT NULL,
@@ -710,11 +709,16 @@ var schemaStatements = []string{
 		show_at    TEXT,
 		hide_at    TEXT,
 		is_saved   INTEGER NOT NULL DEFAULT 0,
+		update_id  TEXT NOT NULL DEFAULT '',
 		deleted_at TEXT,
 		created_at TEXT NOT NULL,
 		updated_at TEXT NOT NULL
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_memories_owner_date ON memories(owner_id, memory_at)`,
+	// Sync reads these two ordered by update_id, which is what justifies the
+	// index the first version of asset_metadata deliberately went without.
+	`CREATE INDEX IF NOT EXISTS idx_asset_metadata_update ON asset_metadata(update_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_memories_update ON memories(owner_id, update_id)`,
 	`CREATE TABLE IF NOT EXISTS memory_assets (
 		memory_id TEXT NOT NULL,
 		asset_id  TEXT NOT NULL,
@@ -743,6 +747,9 @@ func (s *Store) migrate() error {
 		return err
 	}
 	if err := s.ensureColumn("shared_links", "slug", "TEXT"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("memories", "update_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
 	if err := s.ensureColumn("sessions", "is_elevated", "INTEGER NOT NULL DEFAULT 0"); err != nil {

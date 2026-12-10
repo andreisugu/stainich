@@ -353,9 +353,17 @@ func (h *Handler) streamSyncType(out *syncStream, ownerID, reqType string, acks 
 		return h.streamAssetFaces(out, ownerID, "AssetFaceV2", acks)
 	case "AssetFacesV3":
 		return h.streamAssetFaces(out, ownerID, "AssetFaceV3", acks)
+	case "AssetMetadataV1":
+		return h.streamAssetMetadata(out, ownerID, acks)
+	case "MemoriesV1":
+		return h.streamMemories(out, ownerID, false, acks)
+	case "MemoriesV2":
+		return h.streamMemories(out, ownerID, true, acks)
+	case "MemoryToAssetsV1":
+		return h.streamMemoryAssets(out, ownerID, acks)
 	default:
-		// Deprecated or not-yet-modelled entity types (AssetsV1, memories,
-		// partners, stacks, metadata, OCR, edits) stream cleanly with no items.
+		// Deprecated or not-yet-modelled entity types (AssetsV1, partners,
+		// stacks, OCR, edits) stream cleanly with no items.
 		return nil
 	}
 }
@@ -839,4 +847,124 @@ func checkpointUpdateID(acks map[string]string, entityType string) string {
 		return ""
 	}
 	return rest
+}
+
+// streamAssetMetadata sends the key-value pairs the app attaches to assets,
+// followed by the tombstones for pairs that were removed.
+func (h *Handler) streamAssetMetadata(out *syncStream, ownerID string, acks map[string]string) error {
+	deletes, err := h.st.ListSyncDeletesAfter(ownerID, "AssetMetadataDeleteV1",
+		checkpointUpdateID(acks, "AssetMetadataDeleteV1"))
+	if err != nil {
+		return err
+	}
+	for i := range deletes {
+		rec := &deletes[i]
+		if err := out.emit("AssetMetadataDeleteV1", rec.UpdateID, map[string]any{
+			"assetId": rec.EntityID,
+			"key":     rec.ParentID,
+		}); err != nil {
+			return err
+		}
+	}
+	after := checkpointUpdateID(acks, "AssetMetadataV1")
+	for {
+		page, err := h.st.ListAssetMetadataAfter(ownerID, after, syncPageSize)
+		if err != nil {
+			return err
+		}
+		for i := range page {
+			item := &page[i]
+			if err := out.emit("AssetMetadataV1", item.UpdateID, map[string]any{
+				"assetId": item.AssetID,
+				"key":     item.Key,
+				"value":   item.Value,
+			}); err != nil {
+				return err
+			}
+		}
+		if len(page) < syncPageSize {
+			return nil
+		}
+		after = page[len(page)-1].UpdateID
+	}
+}
+
+// streamMemories sends stored memories. Deletes ride on the V1 type only, so a
+// client asking for V1 and V2 does not receive each tombstone twice.
+func (h *Handler) streamMemories(out *syncStream, ownerID string, v2 bool, acks map[string]string) error {
+	entityType := "MemoryV1"
+	streamType := "MemoriesV1"
+	if v2 {
+		entityType = "MemoryV2"
+		streamType = "MemoriesV2"
+	}
+	if !v2 {
+		deletes, err := h.st.ListSyncDeletesAfter(ownerID, "MemoryDeleteV1",
+			checkpointUpdateID(acks, "MemoryDeleteV1"))
+		if err != nil {
+			return err
+		}
+		for i := range deletes {
+			rec := &deletes[i]
+			if err := out.emit("MemoryDeleteV1", rec.UpdateID, map[string]any{
+				"memoryId": rec.EntityID,
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	after := checkpointUpdateID(acks, entityType)
+	for {
+		page, err := h.st.ListMemoriesAfter(ownerID, after, syncPageSize)
+		if err != nil {
+			return err
+		}
+		for i := range page {
+			memory := &page[i]
+			if err := out.emit(streamType, memory.UpdateID, map[string]any{
+				"id":        memory.ID,
+				"ownerId":   memory.OwnerID,
+				"type":      memory.Type,
+				"data":      memory.Data,
+				"memoryAt":  isoTime(memory.MemoryAt),
+				"seenAt":    isoTimePtr(memory.SeenAt),
+				"showAt":    isoTimePtr(memory.ShowAt),
+				"hideAt":    isoTimePtr(memory.HideAt),
+				"isSaved":   memory.IsSaved,
+				"createdAt": isoTime(memory.CreatedAt),
+				"updatedAt": isoTime(memory.UpdatedAt),
+			}); err != nil {
+				return err
+			}
+		}
+		if len(page) < syncPageSize {
+			return nil
+		}
+		after = page[len(page)-1].UpdateID
+	}
+}
+
+// streamMemoryAssets sends the memory-to-asset links, both versions sharing one
+// shape because the app reads the same two ids from either.
+func (h *Handler) streamMemoryAssets(out *syncStream, ownerID string, acks map[string]string) error {
+	after := checkpointUpdateID(acks, "MemoryToAssetsV1")
+	for {
+		page, err := h.st.ListMemoryAssetsAfter(ownerID, after, syncPageSize)
+		if err != nil {
+			return err
+		}
+		for i := range page {
+			link := &page[i]
+			if err := out.emit("MemoryToAssetsV1", link.UpdateID, map[string]any{
+				"memoryId": link.MemoryID,
+				"assetId":  link.AssetID,
+			}); err != nil {
+				return err
+			}
+		}
+		if len(page) < syncPageSize {
+			return nil
+		}
+		after = page[len(page)-1].UpdateID
+	}
 }

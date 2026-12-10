@@ -21,13 +21,14 @@ type Memory struct {
 	ShowAt    *time.Time      `json:"showAt"`
 	HideAt    *time.Time      `json:"hideAt"`
 	IsSaved   bool            `json:"isSaved"`
+	UpdateID  string          `json:"-"`
 	CreatedAt time.Time       `json:"createdAt"`
 	UpdatedAt time.Time       `json:"updatedAt"`
 	AssetIDs  []string        `json:"assetIds,omitempty"`
 }
 
 const memorySelectColumns = `id, owner_id, type, data, memory_at, seen_at, show_at, hide_at,
-	is_saved, created_at, updated_at`
+	is_saved, update_id, created_at, updated_at`
 
 func scanMemory(sc rowScanner) (*Memory, error) {
 	var (
@@ -42,7 +43,7 @@ func scanMemory(sc rowScanner) (*Memory, error) {
 		updated  string
 	)
 	if err := sc.Scan(&m.ID, &m.OwnerID, &m.Type, &data, &memoryAt, &seen, &show, &hide,
-		&saved, &created, &updated); err != nil {
+		&saved, &m.UpdateID, &created, &updated); err != nil {
 		return nil, err
 	}
 	m.Data = json.RawMessage(data)
@@ -108,16 +109,19 @@ func (s *Store) CreateMemory(m *Memory) error {
 	if m.UpdatedAt.IsZero() {
 		m.UpdatedAt = now
 	}
+	if m.UpdateID == "" {
+		m.UpdateID = NewUpdateID()
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("store: create memory: %w", err)
 	}
 	defer tx.Rollback()
 	if _, err := tx.Exec(`INSERT INTO memories(id, owner_id, type, data, memory_at, seen_at,
-		show_at, hide_at, is_saved, created_at, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		show_at, hide_at, is_saved, update_id, created_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		m.ID, m.OwnerID, m.Type, string(m.Data), ts(m.MemoryAt), tsPtr(m.SeenAt), tsPtr(m.ShowAt),
-		tsPtr(m.HideAt), b2i(m.IsSaved), ts(m.CreatedAt), ts(m.UpdatedAt)); err != nil {
+		tsPtr(m.HideAt), b2i(m.IsSaved), m.UpdateID, ts(m.CreatedAt), ts(m.UpdatedAt)); err != nil {
 		return fmt.Errorf("store: create memory: %w", err)
 	}
 	for _, assetID := range m.AssetIDs {
@@ -237,9 +241,9 @@ func (s *Store) UpdateMemory(ownerID, id string, isSaved *bool, memoryAt, seenAt
 	if seenAt != nil && !seenAt.IsZero() {
 		m.SeenAt = seenAt
 	}
-	if _, err := s.db.Exec(`UPDATE memories SET memory_at = ?, seen_at = ?, is_saved = ?, updated_at = ?
-		WHERE id = ? AND owner_id = ?`,
-		ts(m.MemoryAt), tsPtr(m.SeenAt), b2i(m.IsSaved), ts(time.Now().UTC()), id, ownerID); err != nil {
+	if _, err := s.db.Exec(`UPDATE memories SET memory_at = ?, seen_at = ?, is_saved = ?,
+		update_id = ?, updated_at = ? WHERE id = ? AND owner_id = ?`,
+		ts(m.MemoryAt), tsPtr(m.SeenAt), b2i(m.IsSaved), NewUpdateID(), ts(time.Now().UTC()), id, ownerID); err != nil {
 		return nil, fmt.Errorf("store: update memory: %w", err)
 	}
 	return s.GetMemory(ownerID, id)
@@ -253,7 +257,18 @@ func (s *Store) DeleteMemory(ownerID, id string) error {
 	if err != nil {
 		return fmt.Errorf("store: delete memory: %w", err)
 	}
-	return s.requireAffected(res, "memory", id)
+	if err := s.requireAffected(res, "memory", id); err != nil {
+		return err
+	}
+	// A soft delete still has to reach other devices, so it becomes a tombstone.
+	if _, err := s.db.Exec(`INSERT INTO sync_deletes(entity_type, entity_id, parent_id, owner_id,
+		deleted_at, update_id) VALUES('MemoryDeleteV1', ?, '', ?, ?, ?)
+		ON CONFLICT(entity_type, entity_id, parent_id) DO UPDATE SET
+			deleted_at = excluded.deleted_at, update_id = excluded.update_id`,
+		id, ownerID, ts(time.Now().UTC()), NewUpdateID()); err != nil {
+		return fmt.Errorf("store: memory delete tombstone: %w", err)
+	}
+	return nil
 }
 
 // CountMemories is the number the statistics endpoint reports.
@@ -297,6 +312,9 @@ func (s *Store) AddMemoryAssets(ownerID, id string, assetIDs []string) (*Memory,
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("store: add memory assets commit: %w", err)
 	}
+	if err := s.bumpMemoryUpdateID(ownerID, id); err != nil {
+		return nil, err
+	}
 	return s.GetMemory(ownerID, id)
 }
 
@@ -323,5 +341,75 @@ func (s *Store) RemoveMemoryAssets(ownerID, id string, assetIDs []string) (*Memo
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("store: remove memory assets commit: %w", err)
 	}
+	if err := s.bumpMemoryUpdateID(ownerID, id); err != nil {
+		return nil, err
+	}
 	return s.GetMemory(ownerID, id)
+}
+
+// bumpMemoryUpdateID marks a memory as changed so its asset set re-streams.
+func (s *Store) bumpMemoryUpdateID(ownerID, id string) error {
+	if _, err := s.db.Exec(`UPDATE memories SET update_id = ?, updated_at = ?
+		WHERE id = ? AND owner_id = ?`, NewUpdateID(), ts(time.Now().UTC()), id, ownerID); err != nil {
+		return fmt.Errorf("store: bump memory update id: %w", err)
+	}
+	return nil
+}
+
+// MemoryAssetLink is one memory-to-asset row as the sync stream sends it.
+type MemoryAssetLink struct {
+	MemoryID string
+	AssetID  string
+	UpdateID string
+}
+
+// ListMemoriesAfter returns the owner's memories changed after the checkpoint.
+func (s *Store) ListMemoriesAfter(ownerID, afterUpdateID string, limit int) ([]Memory, error) {
+	rows, err := s.reader().Query(`SELECT `+memorySelectColumns+` FROM memories
+		WHERE owner_id = ? AND update_id > ? AND deleted_at IS NULL
+		ORDER BY update_id LIMIT ?`, ownerID, afterUpdateID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("store: list memories after: %w", err)
+	}
+	out := make([]Memory, 0, limit)
+	for rows.Next() {
+		m, err := scanMemory(rows)
+		if err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: scan memory: %w", err)
+		}
+		out = append(out, *m)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("store: list memories after: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := s.loadMemoryAssets(out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ListMemoryAssetsAfter returns the links of memories changed after the checkpoint.
+func (s *Store) ListMemoryAssetsAfter(ownerID, afterUpdateID string, limit int) ([]MemoryAssetLink, error) {
+	rows, err := s.reader().Query(`SELECT ma.memory_id, ma.asset_id, m.update_id
+		FROM memory_assets ma JOIN memories m ON m.id = ma.memory_id
+		WHERE m.owner_id = ? AND m.update_id > ? AND m.deleted_at IS NULL
+		ORDER BY m.update_id, ma.asset_id LIMIT ?`, ownerID, afterUpdateID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("store: list memory assets after: %w", err)
+	}
+	defer rows.Close()
+	out := make([]MemoryAssetLink, 0, limit)
+	for rows.Next() {
+		var link MemoryAssetLink
+		if err := rows.Scan(&link.MemoryID, &link.AssetID, &link.UpdateID); err != nil {
+			return nil, fmt.Errorf("store: scan memory asset link: %w", err)
+		}
+		out = append(out, link)
+	}
+	return out, rows.Err()
 }

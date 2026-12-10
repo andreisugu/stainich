@@ -188,6 +188,18 @@ func (s *Store) DeleteAssetMetadataByKey(ownerID, assetID, key string) error {
 	if _, err := s.db.Exec(`DELETE FROM asset_metadata WHERE asset_id = ? AND key = ?`, assetID, key); err != nil {
 		return fmt.Errorf("store: delete asset metadata %q: %w", key, err)
 	}
+	return s.recordAssetMetadataDelete(ownerID, assetID, key)
+}
+
+// recordAssetMetadataDelete leaves a tombstone so other devices drop the pair too.
+func (s *Store) recordAssetMetadataDelete(ownerID, assetID, key string) error {
+	if _, err := s.db.Exec(`INSERT INTO sync_deletes(entity_type, entity_id, parent_id, owner_id,
+		deleted_at, update_id) VALUES('AssetMetadataDeleteV1', ?, ?, ?, ?, ?)
+		ON CONFLICT(entity_type, entity_id, parent_id) DO UPDATE SET
+			deleted_at = excluded.deleted_at, update_id = excluded.update_id`,
+		assetID, key, ownerID, ts(time.Now().UTC()), NewUpdateID()); err != nil {
+		return fmt.Errorf("store: asset metadata delete tombstone: %w", err)
+	}
 	return nil
 }
 
@@ -218,4 +230,25 @@ func (s *Store) DeleteBulkAssetMetadata(ownerID string, items []AssetMetadataDel
 		return fmt.Errorf("store: delete asset metadata commit: %w", err)
 	}
 	return nil
+}
+
+// ListAssetMetadataAfter returns the pairs written after the checkpoint.
+func (s *Store) ListAssetMetadataAfter(ownerID, afterUpdateID string, limit int) ([]AssetMetadata, error) {
+	rows, err := s.reader().Query(`SELECT m.asset_id, m.key, m.value, m.updated_at, m.update_id
+		FROM asset_metadata m JOIN assets a ON a.id = m.asset_id
+		WHERE a.owner_id = ? AND m.update_id > ?
+		ORDER BY m.update_id LIMIT ?`, ownerID, afterUpdateID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("store: list asset metadata after: %w", err)
+	}
+	defer rows.Close()
+	out := make([]AssetMetadata, 0, limit)
+	for rows.Next() {
+		item, err := scanAssetMetadata(rows)
+		if err != nil {
+			return nil, fmt.Errorf("store: scan asset metadata: %w", err)
+		}
+		out = append(out, *item)
+	}
+	return out, rows.Err()
 }

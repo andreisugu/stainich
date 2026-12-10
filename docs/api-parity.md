@@ -76,12 +76,15 @@ Each item was implemented, tested and then probed live against a scratch library
 | Asset extras | 2 | OCR text read (one entry per detected line) and the manual job enqueue, which accepts `refresh-faces` and refuses names this queue cannot run. |
 | People curation | 5 | Reassign faces to another person, bulk delete, and the sharing rows behind `/people/users` (stored, not enforced; this is a one-user box). |
 
-Asset metadata is served over the API but not streamed: `AssetMetadataV1` is
-acknowledged by the sync endpoint and never emitted, so metadata set on one
-device stays invisible to another device that re-syncs. Closing that needs a
-case in `streamSyncType` plus delete tombstones in `sync_deletes`; the table
-already carries `update_id` for it, and the index is deliberately absent until
-then because nothing reads it yet.
+Asset metadata and memories now stream: `AssetMetadataV1`, `MemoriesV1`/`V2`
+and `MemoryToAssetsV1` are emitted in checkpoint order, and removals leave
+tombstones in `sync_deletes` (`AssetMetadataDeleteV1` carrying the key in
+`parent_id`, `MemoryDeleteV1`). Memories gained the `update_id` column that made
+that possible, and `asset_metadata` the index the first version went without.
+
+Still not streamed: partners, stacks, OCR and edits. Those tables have no
+`update_id` of their own, so each needs a derived ordering before it can join the
+stream; nothing there is more than a page of work once that exists.
 
 ## Still missing, in the order I would take them
 
