@@ -192,6 +192,22 @@ func (h *Handler) handleSearchExplore(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not load places")
 		return
 	}
+	// A city name identifies its group on its own unless the library holds that
+	// name in more than one country. Passing the country otherwise costs a
+	// materialised id set of every asset in it: ~200 ms against ~10 ms, twelve
+	// times over, for the same representative asset.
+	countriesByCity := make(map[string]map[string]bool, len(cities))
+	for _, city := range cities {
+		if city.Exif == nil || city.Exif.City == "" {
+			continue
+		}
+		seen := countriesByCity[city.Exif.City]
+		if seen == nil {
+			seen = make(map[string]bool, 1)
+			countriesByCity[city.Exif.City] = seen
+		}
+		seen[city.Exif.Country] = true
+	}
 	items := make([]map[string]any, 0, 12)
 	notTrashed := false
 	for i := 0; i < len(cities) && i < 12; i++ {
@@ -200,14 +216,18 @@ func (h *Handler) handleSearchExplore(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		data := assetToDTO(&cities[i], auth)
-		representatives, _, queryErr := h.st.QueryAssets(store.AssetFilter{
+		filter := store.AssetFilter{
 			OwnerID:   auth.User.ID,
 			City:      city.Exif.City,
-			Country:   city.Exif.Country,
 			IsTrashed: &notTrashed,
 			Size:      1,
 			Order:     "desc",
-		})
+			SkipCount: true,
+		}
+		if len(countriesByCity[city.Exif.City]) > 1 {
+			filter.Country = city.Exif.Country
+		}
+		representatives, _, queryErr := h.st.QueryAssets(filter)
 		if queryErr == nil && len(representatives) > 0 {
 			data = assetToDTO(&representatives[0], auth)
 		}
@@ -310,6 +330,7 @@ func (h *Handler) handleSearchSuggestions(w http.ResponseWriter, r *http.Request
 		IsTrashed: &notTrashed,
 		Size:      500,
 		Order:     "desc",
+		SkipCount: true,
 	})
 	if err == nil {
 		for i := range assets {

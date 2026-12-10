@@ -273,6 +273,7 @@ type AssetFilter struct {
 	Order       string // asc | desc (default desc)
 	Page        int
 	Size        int
+	SkipCount   bool // caller ignores the total, so do not pay for COUNT(*)
 }
 
 // TimeBucket represents a month grouping for /api/timeline/buckets.

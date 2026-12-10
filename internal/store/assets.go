@@ -817,7 +817,10 @@ func (s *Store) RandomAsset(f AssetFilter) (*Asset, error) {
 func (s *Store) QueryAssets(f AssetFilter) ([]Asset, int, error) {
 	whereSQL, args := assetWhere(f)
 	var total int
-	if f.PersonID != "" {
+	if f.SkipCount {
+		// The caller only wants the page; counting first costs more than the
+		// page itself when the filter has to materialise an id set.
+	} else if f.PersonID != "" {
 		// Counting every asset with a correlated face EXISTS is a full scan of
 		// the 221k-row library. The person's faces are a much smaller set.
 		if err := s.reader().QueryRow(`SELECT COUNT(DISTINCT af.asset_id) FROM asset_faces af

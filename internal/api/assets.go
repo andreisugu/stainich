@@ -859,7 +859,7 @@ func (h *Handler) handleTrashRestoreAssets(w http.ResponseWriter, r *http.Reques
 
 func (h *Handler) w5AllTrashed(ownerID string) ([]*store.Asset, error) {
 	trashed := true
-	assets, _, err := h.st.QueryAssets(store.AssetFilter{OwnerID: ownerID, IsTrashed: &trashed})
+	assets, _, err := h.st.QueryAssets(store.AssetFilter{OwnerID: ownerID, IsTrashed: &trashed, SkipCount: true})
 	if err != nil {
 		return nil, err
 	}

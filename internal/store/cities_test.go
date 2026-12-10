@@ -97,3 +97,34 @@ func TestQueryAssetsFiltersByCityExif(t *testing.T) {
 		t.Fatalf("city filter returned %d assets, want only the live Lisbon one", len(assets))
 	}
 }
+
+// TestQueryAssetsSkipCount: callers that ignore the total must be able to skip
+// the COUNT(*) entirely, which is what keeps /api/search/explore's per-city
+// lookups from paying for a count of the whole country.
+func TestQueryAssetsSkipCount(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+	owner := mustUser(t, s, "skipcount@example.com")
+	now := time.Now().UTC()
+	mustAsset(t, s, owner.ID, "a.jpg", now, "sum-sc-a")
+	mustAsset(t, s, owner.ID, "b.jpg", now.Add(time.Minute), "sum-sc-b")
+
+	assets, total, err := s.QueryAssets(AssetFilter{OwnerID: owner.ID, SkipCount: true})
+	if err != nil {
+		t.Fatalf("QueryAssets(SkipCount): %v", err)
+	}
+	if total != 0 {
+		t.Fatalf("total = %d, want 0 when the count is skipped", total)
+	}
+	if len(assets) != 2 {
+		t.Fatalf("assets = %d, want 2", len(assets))
+	}
+
+	_, counted, err := s.QueryAssets(AssetFilter{OwnerID: owner.ID})
+	if err != nil {
+		t.Fatalf("QueryAssets: %v", err)
+	}
+	if counted != 2 {
+		t.Fatalf("counted total = %d, want 2", counted)
+	}
+}
