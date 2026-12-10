@@ -199,13 +199,6 @@ func (h *Handler) handlePartners(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, []any{})
 }
 
-func (h *Handler) handleStacks(w http.ResponseWriter, r *http.Request) {
-	if auth := h.requireUser(w, r); auth == nil {
-		return
-	}
-	writeJSON(w, http.StatusOK, []any{})
-}
-
 func (h *Handler) handleNotifications(w http.ResponseWriter, r *http.Request) {
 	if auth := h.requireUser(w, r); auth == nil {
 		return
