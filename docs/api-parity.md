@@ -7,15 +7,15 @@ diff or a live request, not from reading feature lists.
 Measured on 2026-12-10 against the v3.4.2 OpenAPI document (the same version
 `/api/server/version` reports).
 
-**Current state: 175 routes registered, covering 177 of the 287 operations in
-the spec; 135 are missing.**
+**Current state: 179 routes registered, covering 181 of the 287 operations in
+the spec; 131 are missing.**
 When this document was first written the numbers were 126 and 186. Every
 operation closed since then is listed under "Closed since the first measurement";
 the per-area remainder is the appendix below.
 
 ## How this was measured
 
-1. PicLite's routes, straight from the mux: 175 patterns. Four metadata
+1. PicLite's routes, straight from the mux: 179 patterns. Four metadata
    operations are served through two dispatcher patterns, so the pattern count
    is two lower than the operation count.
 2. Baseline: 287 operations in the v3.4.2 spec (`open-api/immich-openapi-specs.json`
@@ -71,6 +71,7 @@ Each item was implemented, tested and then probed live against a scratch library
 | API keys | 4 | Detail, rename, rotation (old secret stops working) and `/me`. |
 | Sessions | 3 | Child session for casting (returns a working token), the pending-sync flag stored as sent, and locking a session by id. |
 | Asset metadata | 6 | Key-value pairs per asset: upsert one or many, read one or all, delete by key, bulk delete. Values are JSON objects, stored and returned as such. |
+| Shared links (edits) | 4 | Edit a link, add and remove its assets, and the password exchange (`POST /shared-links/login`), which is reachable with the key alone because the password is what is being checked. |
 
 Asset metadata is served over the API but not streamed: `AssetMetadataV1` is
 acknowledged by the sync endpoint and never emitted, so metadata set on one
@@ -81,8 +82,8 @@ then because nothing reads it yet.
 
 ## Still missing, in the order I would take them
 
-1. **Memories writes** (7) and **shared-link edits** (4): both are CRUD on tables
-   that already exist; mechanical but not free.
+1. **Memories writes** (7): create, read, edit and delete memories plus their
+   asset membership and a total count. Needs two tables; nothing else here does.
 2. **People curation** (5): `PUT /people/{id}/reassign` to move faces between
    people, `/people/users` to share one, and `DELETE /people` for several at once.
    Reassign is the only one with a screen behind it.
@@ -118,7 +119,6 @@ then because nothing reads it yet.
 | `asset-files` | 4 | `GET /asset-files`<br>`DELETE /asset-files/{id}`<br>`GET /asset-files/{id}`<br>`GET /asset-files/{id}/download` |
 | `faces` | 4 | `GET /faces`<br>`POST /faces`<br>`DELETE /faces/{id}`<br>`PUT /faces/{id}` |
 | `plugins` | 4 | `GET /plugins`<br>`GET /plugins/methods`<br>`GET /plugins/templates`<br>`GET /plugins/{id}` |
-| `shared-links` | 4 | `POST /shared-links/login`<br>`PATCH /shared-links/{id}`<br>`DELETE /shared-links/{id}/assets`<br>`PUT /shared-links/{id}/assets` |
 | `users` | 4 | `GET /users/me/calendar-heatmap`<br>`DELETE /users/me/license`<br>`PUT /users/me/license`<br>`DELETE /users/me/onboarding` |
 | `jobs` | 3 | `GET /jobs`<br>`POST /jobs`<br>`PUT /jobs/{name}` |
 | `server` | 3 | `DELETE /server/license`<br>`GET /server/license`<br>`PUT /server/license` |
