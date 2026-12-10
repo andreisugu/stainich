@@ -268,26 +268,34 @@ func (h *Handler) userUsageBytes(userID string) int64 {
 func prefsMetaKey(userID string) string      { return "prefs:" + userID }
 func onboardingMetaKey(userID string) string { return "onboarding:" + userID }
 
-// defaultPreferences mirrors the Immich v3.4.2 user preference defaults.
+// defaultPreferences mirrors the Immich v3.4.2 user preference defaults
+// (server/src/utils/preferences.ts getDefaultPreferences) exactly, including
+// every section required by UserPreferencesResponseDto. The mobile app's
+// generated Dart model does not tolerate missing required sections.
 func defaultPreferences() map[string]any {
 	return map[string]any{
-		"albums":  map[string]any{"defaultAssetOrder": "desc"},
-		"folders": map[string]any{"enabled": false, "sidebarWeb": false},
-		"memories": map[string]any{
-			"enabled": true, "sidebarWeb": false, "duration": 30,
-		},
-		"people":  map[string]any{"enabled": true, "sidebarWeb": false},
-		"sharing": map[string]any{"enabled": true, "sidebarWeb": false},
-		"tags":    map[string]any{"enabled": true, "sidebarWeb": false},
-		"ratings": map[string]any{"enabled": true},
-		"avatar":  map[string]any{"color": "primary"},
+		"albums": map[string]any{"defaultAssetOrder": "desc"},
+		"cast":   map[string]any{"gCastEnabled": false},
 		"download": map[string]any{
-			"archive": false, "includeEmbeddedVideos": false,
+			"archiveSize": int64(4 * 1024 * 1024 * 1024), "includeEmbeddedVideos": false,
 		},
 		"emailNotifications": map[string]any{
-			"enabled": false, "albumInvite": false, "albumUpdate": false,
+			"enabled": true, "albumInvite": true, "albumUpdate": true,
 		},
-		"purchase": map[string]any{"showSupportBadge": true, "hideBuyButtonUntil": ""},
+		"folders": map[string]any{"enabled": false, "sidebarWeb": false},
+		"memories": map[string]any{
+			"enabled": true, "sidebarWeb": false, "duration": 5,
+		},
+		"people": map[string]any{
+			"enabled": true, "sidebarWeb": false, "minimumFaces": 3, "updateStrategy": "everyone",
+		},
+		"purchase": map[string]any{
+			"showSupportBadge": true, "hideBuyButtonUntil": "2022-02-12T00:00:00.000Z",
+		},
+		"ratings":       map[string]any{"enabled": false},
+		"recentlyAdded": map[string]any{"sidebarWeb": false},
+		"sharedLinks":   map[string]any{"enabled": true, "sidebarWeb": false},
+		"tags":          map[string]any{"enabled": false, "sidebarWeb": false},
 	}
 }
 
