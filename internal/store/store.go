@@ -509,6 +509,26 @@ var schemaStatements = []string{
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_sync_deletes_owner ON sync_deletes(owner_id, entity_type, update_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_sync_deletes_update ON sync_deletes(update_id)`,
+	// jobs is the lightweight offload queue. There is no Redis or background
+	// daemon on the server: external workers claim with a short lease, report a
+	// result, and PicLite applies it exactly once. Rows are tiny and bounded.
+	`CREATE TABLE IF NOT EXISTS jobs (
+		id          TEXT PRIMARY KEY,
+		type        TEXT NOT NULL,
+		asset_id    TEXT NOT NULL,
+		status      TEXT NOT NULL DEFAULT 'queued',
+		claimed_by  TEXT NOT NULL DEFAULT '',
+		lease_until TEXT NOT NULL DEFAULT '',
+		attempts    INTEGER NOT NULL DEFAULT 0,
+		payload     TEXT NOT NULL DEFAULT '',
+		result      TEXT NOT NULL DEFAULT '',
+		error       TEXT NOT NULL DEFAULT '',
+		applied     INTEGER NOT NULL DEFAULT 0,
+		created_at  TEXT NOT NULL,
+		updated_at  TEXT NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_jobs_claim ON jobs(status, type, created_at)`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_asset ON jobs(type, asset_id)`,
 	`CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(asset_id UNINDEXED, text, tokenize='unicode61 remove_diacritics 2')`,
 	// asset_month_counts is the timeline's monthly aggregate. Keeping it in the
 	// database turns the bucket query from a 220k-row index scan into a lookup of

@@ -335,6 +335,11 @@ func (h *Handler) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not save asset")
 		return
 	}
+	// Face detection runs off-server. Queue only images; the worker pulls a
+	// small thumbnail and reports normalized boxes, so this adds one tiny row.
+	if asset.Type == "IMAGE" {
+		_ = h.st.EnqueueJob("face", asset.ID)
+	}
 
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"id":     asset.ID,

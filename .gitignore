@@ -28,6 +28,10 @@
 *.out
 coverage.*
 
+# Offloaded worker runtime (venv + downloaded model)
+/workers/face/.venv/
+/workers/face/yunet.onnx
+
 # Editor and OS noise
 .DS_Store
 Thumbs.db

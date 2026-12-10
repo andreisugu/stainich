@@ -525,6 +525,7 @@ func runAPIKey(args []string) error {
 	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
 	email := fs.String("email", "", "account email")
 	name := fs.String("name", "", "key name")
+	perms := fs.String("permissions", "all", "comma-separated permissions (e.g. worker.jobs)")
 	fs.Parse(args[1:])
 
 	if strings.TrimSpace(*email) == "" {
@@ -549,7 +550,16 @@ func runAPIKey(args []string) error {
 	if err != nil {
 		return fmt.Errorf("user %s: %w", *email, err)
 	}
-	secret, ak, err := st.CreateAPIKey(u.ID, keyName, []string{"all"})
+	permList := []string{}
+	for _, p := range strings.Split(*perms, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			permList = append(permList, p)
+		}
+	}
+	if len(permList) == 0 {
+		permList = []string{"all"}
+	}
+	secret, ak, err := st.CreateAPIKey(u.ID, keyName, permList)
 	if err != nil {
 		return err
 	}
