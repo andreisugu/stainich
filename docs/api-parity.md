@@ -7,13 +7,14 @@ diff or a live request, not from reading feature lists.
 Measured on 2026-12-10 against the v3.4.2 OpenAPI document (the same version
 `/api/server/version` reports).
 
-**Current state: 167 of 287 operations implemented, 145 missing.**
-When this document was first written the numbers were 126 and 186; the 41
-operations closed since then are listed under "Closed since the first measurement".
+**Current state: 171 of 287 operations implemented, 141 missing.**
+When this document was first written the numbers were 126 and 186. Every
+operation closed since then is listed under "Closed since the first measurement";
+the per-area remainder is the appendix below.
 
 ## How this was measured
 
-1. PicLite's routes, straight from the mux: 167 operations.
+1. PicLite's routes, straight from the mux: 171 operations.
 2. Baseline: 287 operations in the v3.4.2 spec (`open-api/immich-openapi-specs.json`
    at tag `v3.4.2` of the upstream repo; the vendored DTOs live in
    [`immich-v3.4.2-ref/`](immich-v3.4.2-ref/)).
@@ -59,12 +60,13 @@ Each item was implemented, tested and then probed live against a scratch library
 | Stacks | 7 | Membership already lived in `assets.stack_id`, so 3 imported stacks became visible immediately; only the primary choice needed a table. |
 | Partners | 5 | One row per (owner, partner) with an `inTimeline` flag; self-share and unknown users are refused. |
 | Notifications | 6 | Server-generated rows; the app lists, marks read and dismisses. |
-| People | 3 | Merge (one transaction, ownership-checked) and delete (faces kept with a null person). |
+| People | 4 | Merge (one transaction, ownership-checked), delete (faces kept with a null person) and create (all fields optional, future birth dates refused). |
 | Search | 2 | `GET /search/person` and `POST /search/random`. |
 | Duplicates | 4 | Implemented, and honest: PicLite enforces one live asset per (owner, checksum), so the list is empty by design here. |
 | Folder view | 1 | Lists files directly inside a folder, capped by `?size`. |
 | Activities | 4 | Album comments and likes; a repeated like is idempotent. |
 | API keys | 4 | Detail, rename, rotation (old secret stops working) and `/me`. |
+| Sessions | 3 | Child session for casting (returns a working token), the pending-sync flag stored as sent, and locking a session by id. |
 
 ## Still missing, in the order I would take them
 
@@ -72,9 +74,9 @@ Each item was implemented, tested and then probed live against a scratch library
    careful EXIF column handling, which is the reason it is not a one-liner.
 2. **Memories writes** (7) and **shared-link edits** (4): both are CRUD on tables
    that already exist; mechanical but not free.
-3. **Sessions** (3): revoke or lock another session.
-4. **People create and statistics** (2): small, but the People screen only needs
-   them for manual curation.
+3. **People curation** (5): `PUT /people/{id}/reassign` to move faces between
+   people, `/people/users` to share one, and `DELETE /people` for several at once.
+   Reassign is the only one with a screen behind it.
 
 ## Deliberately not doing
 
@@ -101,7 +103,7 @@ Each item was implemented, tested and then probed live against a scratch library
 | `workflows` | 8 | `GET /workflows`<br>`POST /workflows`<br>`GET /workflows/triggers`<br>`DELETE /workflows/{id}`<br>`GET /workflows/{id}`<br>`PUT /workflows/{id}`<br>`GET /workflows/{id}/logs`<br>`GET /workflows/{id}/share` |
 | `libraries` | 7 | `POST /libraries`<br>`DELETE /libraries/{id}`<br>`GET /libraries/{id}`<br>`PUT /libraries/{id}`<br>`POST /libraries/{id}/scan`<br>`GET /libraries/{id}/statistics`<br>`POST /libraries/{id}/validate` |
 | `memories` | 7 | `POST /memories`<br>`GET /memories/statistics`<br>`DELETE /memories/{id}`<br>`GET /memories/{id}`<br>`PUT /memories/{id}`<br>`DELETE /memories/{id}/assets`<br>`PUT /memories/{id}/assets` |
-| `people` | 6 | `DELETE /people`<br>`POST /people`<br>`DELETE /people/users`<br>`GET /people/users`<br>`PUT /people/users`<br>`PUT /people/{id}/reassign` |
+| `people` | 5 | `DELETE /people`<br>`DELETE /people/users`<br>`GET /people/users`<br>`PUT /people/users`<br>`PUT /people/{id}/reassign` |
 | `oauth` | 5 | `POST /oauth/backchannel-logout`<br>`POST /oauth/callback`<br>`POST /oauth/link`<br>`GET /oauth/mobile-redirect`<br>`POST /oauth/unlink` |
 | `queues` | 5 | `GET /queues`<br>`GET /queues/{name}`<br>`PUT /queues/{name}`<br>`DELETE /queues/{name}/jobs`<br>`GET /queues/{name}/jobs` |
 | `asset-files` | 4 | `GET /asset-files`<br>`DELETE /asset-files/{id}`<br>`GET /asset-files/{id}`<br>`GET /asset-files/{id}/download` |
@@ -111,7 +113,6 @@ Each item was implemented, tested and then probed live against a scratch library
 | `users` | 4 | `GET /users/me/calendar-heatmap`<br>`DELETE /users/me/license`<br>`PUT /users/me/license`<br>`DELETE /users/me/onboarding` |
 | `jobs` | 3 | `GET /jobs`<br>`POST /jobs`<br>`PUT /jobs/{name}` |
 | `server` | 3 | `DELETE /server/license`<br>`GET /server/license`<br>`PUT /server/license` |
-| `sessions` | 3 | `POST /sessions`<br>`PUT /sessions/{id}`<br>`POST /sessions/{id}/lock` |
 | `system-config` | 3 | `PUT /system-config`<br>`GET /system-config/defaults`<br>`GET /system-config/storage-template-options` |
 | `albums` | 2 | `GET /albums/{id}/map-markers`<br>`PUT /albums/{id}/user/{userId}` |
 | `config` | 2 | `GET /config`<br>`GET /config/defaults` |
