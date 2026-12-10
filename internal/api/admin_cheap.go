@@ -193,6 +193,13 @@ func (h *Handler) handleAdminMaintenance(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "could not set maintenance mode")
 		return
 	}
+	// The gate reads a cached copy of this flag; keep it honest.
+	active := int32(0)
+	if value == "1" {
+		active = 1
+	}
+	h.maintMode.Store(active)
+	h.maintLoaded.Store(1)
 	writeJSON(w, http.StatusOK, map[string]any{"active": value == "1"})
 }
 

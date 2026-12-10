@@ -45,6 +45,28 @@ func (m *routeMux) patternContains(substr string) []string {
 
 // New constructs the PicLite HTTP handler and registers every Immich v3.4.2
 // compatible route plus the PicLite admin endpoints.
+// maintenanceActive reports the cached maintenance flag, loading it from meta on
+// first use. The flag lives in the database, but reading it per request would put
+// a query in front of every thumbnail; the toggle refreshes this copy instead.
+func (h *Handler) maintenanceActive() bool {
+	if h.st == nil {
+		return false
+	}
+	if h.maintLoaded.Load() == 0 {
+		h.reloadMaintenance()
+	}
+	return h.maintMode.Load() == 1
+}
+
+func (h *Handler) reloadMaintenance() {
+	active := int32(0)
+	if raw, err := h.st.GetMeta(maintenanceMetaKey); err == nil && strings.TrimSpace(raw) == "1" {
+		active = 1
+	}
+	h.maintMode.Store(active)
+	h.maintLoaded.Store(1)
+}
+
 func New(deps Deps) *Handler {
 	h := &Handler{
 		cfg:     deps.Config,
@@ -372,7 +394,23 @@ func (h *Handler) registerRoutes() {
 }
 
 // ServeHTTP applies CORS, panic recovery, and dispatches to the mux.
+// maintenanceExempt reports the paths that must keep working while maintenance is
+// on: the health probe, the auth surface, and the admin routes that turn it off
+// again. Everything else answers 503, which is the whole point of the mode.
+func maintenanceExempt(path string) bool {
+	return strings.HasPrefix(path, "/api/admin/") ||
+		strings.HasPrefix(path, "/api/auth/") ||
+		path == "/api/server/version" ||
+		path == "/api/server/features" ||
+		path == "/api/server/config"
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodOptions && h.maintenanceActive() && !maintenanceExempt(r.URL.Path) {
+		w.Header().Set("Retry-After", "60")
+		writeError(w, http.StatusServiceUnavailable, "Server is in maintenance mode")
+		return
+	}
 	defer func() {
 		if rec := recover(); rec != nil {
 			log.Printf("api: panic on %s %s: %v\n%s", r.Method, r.URL.Path, rec, debug.Stack())

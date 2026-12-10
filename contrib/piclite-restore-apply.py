@@ -111,6 +111,18 @@ def main():
         fail("cannot move the staged database into place: %s" % err)
     os.chmod(DB, 0o600)
 
+    # The flag lives inside the database, so a restored dump brings its own copy.
+    # Leaving maintenance on would come back to a server that refuses everything;
+    # clearing it is the difference between "restored" and "usable".
+    try:
+        con = sqlite3.connect(DB)
+        con.execute("UPDATE meta SET value = '0' WHERE key = 'server.maintenance'")
+        con.commit()
+        con.close()
+        print("piclite-restore: maintenance mode cleared in the restored database")
+    except Exception as err:
+        print("piclite-restore: could not clear maintenance mode: %s" % err, file=sys.stderr)
+
     try:
         os.remove(MARKER)
     except OSError:
