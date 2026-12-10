@@ -16,6 +16,11 @@ func (h *Handler) w5AlbumByID(id string, includeAssets bool, auth *AuthContext) 
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	if album.ThumbnailAssetID != nil && *album.ThumbnailAssetID != "" {
+		if cover, coverErr := h.st.GetAsset(*album.ThumbnailAssetID); coverErr == nil && cover.Visibility == "locked" {
+			album.ThumbnailAssetID = nil
+		}
+	}
 	owner, err := h.st.GetUserByID(album.OwnerID)
 	if err != nil {
 		owner = nil

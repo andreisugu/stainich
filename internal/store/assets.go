@@ -702,6 +702,12 @@ func assetWhere(f AssetFilter) (string, []any) {
 			args = append(args, "%"+q+"%")
 		}
 	}
+	// Locked assets stay hidden from every "normal" browse query unless the
+	// caller explicitly asks for visibility=locked (the mobile locked folder).
+	if f.Visibility == "" {
+		where = append(where, "a.visibility <> ?")
+		args = append(args, "locked")
+	}
 	if len(where) == 0 {
 		return "", nil
 	}
@@ -735,7 +741,7 @@ func (s *Store) QueryAssets(f AssetFilter) ([]Asset, int, error) {
 		if err := s.reader().QueryRow(`SELECT COUNT(DISTINCT af.asset_id) FROM asset_faces af
 			JOIN assets a ON a.id = af.asset_id
 			WHERE af.owner_id = ? AND af.person_id = ? AND af.deleted_at IS NULL
-			  AND a.deleted_at IS NULL`, f.OwnerID, f.PersonID).Scan(&total); err != nil {
+			  AND a.deleted_at IS NULL AND a.visibility <> 'locked`, f.OwnerID, f.PersonID).Scan(&total); err != nil {
 			return nil, 0, fmt.Errorf("store: count person assets: %w", err)
 		}
 	} else if err := s.reader().QueryRow(`SELECT COUNT(*) FROM assets a`+whereSQL, args...).Scan(&total); err != nil {
@@ -758,7 +764,7 @@ func (s *Store) QueryAssets(f AssetFilter) ([]Asset, int, error) {
 		q = `SELECT ` + assetSelectColumns + ` FROM asset_faces af
 			JOIN assets a ON a.id = af.asset_id
 			WHERE af.owner_id = ? AND af.person_id = ? AND af.deleted_at IS NULL
-			  AND a.deleted_at IS NULL
+			  AND a.deleted_at IS NULL AND a.visibility <> 'locked'
 			ORDER BY a.file_created_at ` + dir + `, a.id ` + dir + ` LIMIT ? OFFSET ?`
 		qargs = []any{f.OwnerID, f.PersonID, limit, offset}
 	} else {

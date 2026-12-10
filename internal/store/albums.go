@@ -283,7 +283,7 @@ func (s *Store) GetAlbum(id string, includeAssets bool) (*Album, []Asset, []Albu
 	}
 	assetRows, err := s.reader().Query(`SELECT `+assetSelectColumns+`
 		FROM assets a JOIN album_assets aa ON aa.asset_id = a.id
-		WHERE aa.album_id = ? AND a.deleted_at IS NULL
+		WHERE aa.album_id = ? AND a.deleted_at IS NULL AND a.visibility <> 'locked'
 		ORDER BY aa.created_at ASC, a.id ASC`, id)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("store: album assets: %w", err)
@@ -588,7 +588,7 @@ func (s *Store) RemoveAlbumUser(albumID, userID string) error {
 func (s *Store) GetAlbumAssets(albumID string) ([]Asset, error) {
 	rows, err := s.reader().Query(`SELECT `+assetSelectColumns+`
 		FROM assets a JOIN album_assets aa ON aa.asset_id = a.id
-		WHERE aa.album_id = ? AND a.deleted_at IS NULL
+		WHERE aa.album_id = ? AND a.deleted_at IS NULL AND a.visibility <> 'locked'
 		ORDER BY aa.created_at ASC, a.id ASC`, albumID)
 	if err != nil {
 		return nil, fmt.Errorf("store: album assets: %w", err)

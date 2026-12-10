@@ -388,6 +388,8 @@ func albumToDTO(al *store.Album, owner *store.User, users []store.AlbumUser, use
 		m["owner"] = userToDTO(owner)
 	}
 	if includeAssets {
+		assetCount = len(assets)
+		m["assetCount"] = assetCount
 		dtos := make([]map[string]any, 0, len(assets))
 		for i := range assets {
 			dtos = append(dtos, assetToDTO(&assets[i], auth))

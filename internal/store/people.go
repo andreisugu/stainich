@@ -106,7 +106,7 @@ func (s *Store) GetFaceForPerson(ownerID, personID, preferredAssetID string) (*A
 	row := s.reader().QueryRow(`SELECT `+faceSelectColumns+` FROM asset_faces f
 		JOIN assets a ON a.id = f.asset_id
 		WHERE f.owner_id = ? AND f.person_id = ? AND f.deleted_at IS NULL AND f.is_visible = 1
-		  AND a.deleted_at IS NULL
+		  AND a.deleted_at IS NULL AND a.visibility <> 'locked'
 		ORDER BY (f.asset_id = ?) DESC, f.updated_at DESC LIMIT 1`, ownerID, personID, preferredAssetID)
 	face, err := scanFace(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -250,7 +250,7 @@ func (s *Store) GetPersonAssets(ownerID, personID string) ([]Asset, error) {
 	rows, err := s.reader().Query(`SELECT DISTINCT `+assetSelectColumns+`
 		FROM assets a JOIN asset_faces f ON f.asset_id = a.id
 		WHERE f.person_id = ? AND f.deleted_at IS NULL
-		  AND a.owner_id = ? AND a.deleted_at IS NULL
+		  AND a.owner_id = ? AND a.deleted_at IS NULL AND a.visibility <> 'locked'
 		ORDER BY a.file_created_at ASC, a.id ASC`, personID, ownerID)
 	if err != nil {
 		return nil, fmt.Errorf("store: person assets: %w", err)
