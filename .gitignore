@@ -41,3 +41,7 @@ desktop.ini
 *~
 .idea/
 .vscode/
+
+# Python bytecode from worker tests
+__pycache__/
+*.pyc
