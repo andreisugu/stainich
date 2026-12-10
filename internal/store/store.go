@@ -596,6 +596,18 @@ var schemaStatements = []string{
 		created_at  TEXT NOT NULL
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_notifications_owner ON notifications(owner_id, created_at DESC)`,
+	// Album activity: comments and likes, one row per event.
+	`CREATE TABLE IF NOT EXISTS activities (
+		id         TEXT PRIMARY KEY,
+		album_id   TEXT,
+		asset_id   TEXT,
+		user_id    TEXT NOT NULL,
+		type       TEXT NOT NULL,
+		comment    TEXT NOT NULL DEFAULT '',
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_activities_album ON activities(album_id, created_at DESC)`,
 	// OCR text (searchable through assets_fts) and CLIP embeddings for smart
 	// search. Both are worker output; the server only stores and ranks.
 	`CREATE TABLE IF NOT EXISTS asset_ocr (
