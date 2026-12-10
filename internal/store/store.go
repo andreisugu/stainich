@@ -365,6 +365,10 @@ var schemaStatements = []string{
 	`DROP INDEX IF EXISTS idx_assets_timeline_bucket`,
 	`CREATE INDEX IF NOT EXISTS idx_assets_timeline_month ON assets(owner_id, visibility, deleted_at, substr(file_created_at, 1, 7))`,
 	`CREATE INDEX IF NOT EXISTS idx_assets_path_size ON assets(original_path, size_bytes)`,
+	// Stacks are rare: a partial index keeps GET /stacks an index scan instead of a
+	// 221k-row table scan, and it only carries rows that are actually stacked.
+	`CREATE INDEX IF NOT EXISTS idx_assets_stack ON assets(owner_id, stack_id)
+		WHERE stack_id IS NOT NULL AND stack_id <> ''`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_assets_original_path ON assets(original_path) WHERE original_path <> ''`,
 	`CREATE TABLE IF NOT EXISTS asset_exif (
 		asset_id            TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
