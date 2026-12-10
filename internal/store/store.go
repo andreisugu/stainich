@@ -573,6 +573,29 @@ var schemaStatements = []string{
 		PRIMARY KEY (tag_id, asset_id)
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_tag_asset_asset ON tag_asset(asset_id)`,
+	// Partner sharing: a directed row per (owner, partner). in_timeline controls
+	// whether the partner's photos appear in the owner's timeline.
+	`CREATE TABLE IF NOT EXISTS partners (
+		owner_id    TEXT NOT NULL,
+		partner_id  TEXT NOT NULL,
+		in_timeline INTEGER NOT NULL DEFAULT 1,
+		created_at  TEXT NOT NULL,
+		PRIMARY KEY (owner_id, partner_id)
+	)`,
+	// Notifications are server-generated; the app only lists, marks read and
+	// dismisses them.
+	`CREATE TABLE IF NOT EXISTS notifications (
+		id          TEXT PRIMARY KEY,
+		owner_id    TEXT NOT NULL,
+		level       TEXT NOT NULL DEFAULT 'info',
+		type        TEXT NOT NULL DEFAULT 'info',
+		title       TEXT NOT NULL DEFAULT '',
+		description TEXT NOT NULL DEFAULT '',
+		data        TEXT NOT NULL DEFAULT '{}',
+		read_at     TEXT,
+		created_at  TEXT NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_notifications_owner ON notifications(owner_id, created_at DESC)`,
 	// OCR text (searchable through assets_fts) and CLIP embeddings for smart
 	// search. Both are worker output; the server only stores and ranks.
 	`CREATE TABLE IF NOT EXISTS asset_ocr (
