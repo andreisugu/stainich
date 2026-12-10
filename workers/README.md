@@ -102,18 +102,45 @@ GPU has already been rented. That is why `--colab-public-url` exists and why the
 trigger refuses to wake without it: measured on a real Colab runtime, both
 `/api/server/ping` and `/api/server/version` on the private address time out.
 
-Pick one bridge and pass its URL as `--colab-public-url`:
+Two supported bridges:
 
-- a public tunnel in front of PicLite (`cloudflared tunnel --url`, a reverse
-  proxy with TLS, …) — the URL is public, so keep the scoped `worker.jobs` key
-  and consider an ACL/firewall;
-- a mesh VPN joined from inside the job (userspace networking plus an outbound
-  HTTP proxy, with `http_proxy` exported for the worker) — no public exposure,
-  but it needs a VPN auth key on the VM;
-- run the worker somewhere already on that private network and skip Colab.
+1. **`--colab-public-url`** — a directly reachable URL (a tunnel or reverse proxy
+   in front of PicLite). Simple, but that URL is public, so keep the scoped
+   `worker.jobs` key and consider an ACL/firewall.
+2. **`--colab-vpn-script` + `--colab-vpn-key-file`** — the VM joins the private
+   network itself (the chosen setup here). Nothing is exposed publicly.
 
-The worker's own credential stays the scoped `worker.jobs` PicLite API key — the
-Colab VM only ever sees that key, never your Google credentials.
+In VPN mode the trigger runs:
+
+```
+colab stop -s <session>                                   # clear a crashed run
+colab new --gpu T4 --session <session>
+colab upload -s <session> <join key>     /content/.vpnkey
+colab upload -s <session> <worker key>   /content/.workerkey
+colab upload -s <session> <worker.py>    /content/worker.py
+colab exec   -s <session> -f <join script> --timeout 0   --env PICLITE_URL=... --env WORKER=/content/worker.py   --env WORKER_KEY_FILE=/content/.workerkey --env VPN_KEY_FILE=/content/.vpnkey
+colab stop -s <session>
+```
+
+Both secrets travel as **uploaded files, never argv** (argv is world-readable on
+the VM and the CLI keeps its own logs). The join script is deployment-specific and
+lives outside this tree — the release guard rejects fleet identifiers in product
+files. It installs a static client (no apt), starts the daemon with userspace
+networking plus an outbound HTTP proxy (Colab has no `/dev/net/tun`), joins with
+`file:`-prefixed key material, waits for a `100.x` address, proves
+`/api/server/ping` answers through the proxy, then runs the worker as a **child**
+process — a child matters, because the worker pip-installs and re-execs itself and
+would otherwise kill the Colab kernel.
+
+Create the join key in the network's admin console as **ephemeral** (nodes
+disappear when the VM dies) and **reusable** (later wakes reuse it), then drop it
+in place without pasting it into a chat or shell history:
+
+```sh
+nano ~/.config/piclite/vpn-authkey && chmod 600 ~/.config/piclite/vpn-authkey
+```
+
+`ondemand.py` refuses to wake while that file is missing, naming it in the log.
 
 ### Colab login (this box has no `gcloud`)
 

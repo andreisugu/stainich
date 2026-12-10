@@ -71,6 +71,32 @@ def notify(url, message):
         log(f"notify failed: {e}")
 
 
+def colab_vpn_command(prefix, args, session):
+    """Provision → upload → join the network → run the worker → release.
+
+    Secrets are uploaded as files rather than passed on the command line: argv is
+    world-readable on the VM and may end up in the CLI's own logs. The join script
+    stays outside this tree because it is deployment-specific.
+    """
+    steps = [
+        [*prefix, "new", "--gpu", args.colab_gpu, "--session", session],
+        [*prefix, "upload", "-s", session, os.path.abspath(args.colab_vpn_key_file), "/content/.vpnkey"],
+        [*prefix, "upload", "-s", session, os.path.abspath(args.key_file), "/content/.workerkey"],
+        [*prefix, "upload", "-s", session, os.path.abspath(args.colab_script), "/content/worker.py"],
+        [*prefix, "exec", "-s", session, "-f", os.path.abspath(args.colab_vpn_script), "--timeout", "0",
+         "--env", f"PICLITE_URL={args.url}",
+         "--env", "WORKER=/content/worker.py",
+         "--env", "WORKER_KEY_FILE=/content/.workerkey",
+         "--env", "VPN_KEY_FILE=/content/.vpnkey",
+         "--env", f"WORKER_ARGS=--drain {args.colab_args}"],
+    ]
+    pipeline = " && ".join(shlex.join(step) for step in steps)
+    release = shlex.join([*prefix, "stop", "-s", session])
+    # A crashed earlier run can leave the session behind, which makes `new` fail;
+    # clear it first (best effort) and always release afterwards.
+    return f"{release} >/dev/null 2>&1; {pipeline}; rc=$?; {release}; exit $rc"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default=os.getenv("PICLITE_URL", "http://100.64.0.10:2283"))
@@ -101,6 +127,14 @@ def main():
                     help="URL the Colab VM must use to reach this server; a fresh Colab "
                          "VM is on the public internet and cannot route to a private mesh-VPN "
                          "or LAN address, so waking is refused until this is set")
+    ap.add_argument("--colab-vpn-script", default=os.getenv("COLAB_VPN_SCRIPT", ""),
+                    help="local script executed on the VM to join the private network "
+                         "(alternative to --colab-public-url; keep it outside this tree "
+                         "because it is deployment-specific)")
+    ap.add_argument("--colab-vpn-key-file", default=os.getenv("COLAB_VPN_KEY_FILE", ""),
+                    help="network join secret, uploaded to the VM as a file (never argv)")
+    ap.add_argument("--colab-session", default=os.getenv("COLAB_SESSION", ""),
+                    help="Colab session name to create and reuse (default: piclite-<type>)")
     ap.add_argument("--once", action="store_true", help="single evaluation, then exit (for cron)")
     ap.add_argument("--dry-run", action="store_true", help="never start/stop, only log decisions")
     args = ap.parse_args()
@@ -118,19 +152,30 @@ def main():
     colab_prefix = ["colab"] + (["--auth", args.colab_auth] if args.colab_auth else [])
     colab_blocked = ""
     if args.colab_gpu and not args.local:
-        # `colab run` provisions a fresh VM, runs the local script, then releases
-        # the VM — exactly the on-demand pattern (it blocks until the script
-        # exits, and the script exits when the queue drains via --drain).
-        if not args.colab_public_url:
-            # Renting a T4 the worker cannot talk to is pure waste, so refuse up
-            # front and say why instead of waking into a connect timeout.
+        vpn_ready = bool(
+            args.colab_vpn_script and args.colab_vpn_key_file
+            and os.path.isfile(args.colab_vpn_script) and os.path.isfile(args.colab_vpn_key_file)
+        )
+        # Renting a T4 the worker cannot talk to is pure waste, so every path below
+        # refuses up front and says why instead of waking into a connect timeout.
+        if vpn_ready and not args.key_file:
             colab_blocked = (
-                f"refusing to wake Colab: a fresh Colab VM is on the public internet and "
-                f"cannot reach {args.url}. Pass --colab-public-url (or PICLITE_PUBLIC_URL) "
-                f"with the URL the VM should use."
+                "refusing to wake Colab: mesh-VPN mode uploads the worker key as a file, "
+                "so pass --key-file instead of --key."
             )
             log(colab_blocked)
-        else:
+        elif vpn_ready:
+            # `colab new` + `exec -f <join script>`: the script joins the private
+            # network on the VM, then runs the worker as a child (a child matters:
+            # the worker re-execs itself after pip-installing, which would kill a
+            # Colab kernel if it ran in-process).
+            session = args.colab_session or f"piclite-{args.type}"
+            args.local = colab_vpn_command(colab_prefix, args, session)
+            log(f"colab backend armed over mesh VPN (session {session}): {args.local}")
+        elif args.colab_public_url:
+            # `colab run` provisions a fresh VM, runs the local script, then releases
+            # the VM — it blocks until the script exits, and the script exits when
+            # the queue drains via --drain.
             script = os.path.abspath(args.colab_script)
             colab_cmd = shlex.join(colab_prefix + [
                 "run", "--gpu", args.colab_gpu, script,
@@ -138,6 +183,21 @@ def main():
             ])
             args.local = colab_cmd
             log(f"colab backend armed: {colab_cmd}")
+        else:
+            missing = []
+            if args.colab_vpn_script and not os.path.isfile(args.colab_vpn_script):
+                missing.append(f"join script {args.colab_vpn_script}")
+            if args.colab_vpn_key_file and not os.path.isfile(args.colab_vpn_key_file):
+                missing.append(f"join key {args.colab_vpn_key_file}")
+            colab_blocked = (
+                f"refusing to wake Colab: a fresh Colab VM is on the public internet and "
+                f"cannot reach {args.url}. Pass --colab-public-url (or PICLITE_PUBLIC_URL) "
+                f"for a reachable URL, or --colab-vpn-script + --colab-vpn-key-file to join "
+                f"the private network from the VM."
+            )
+            if missing:
+                colab_blocked += " Missing: " + ", ".join(missing) + "."
+            log(colab_blocked)
 
     if not args.local and not args.notify_url and not colab_blocked:
         log("nothing to do: pass --local CMD or --notify-url URL")
