@@ -58,23 +58,37 @@ def http_bytes(base, key, path, timeout=30):
 
 
 class Detector:
-    def __init__(self, model_path, min_score, nms):
+    def __init__(self, model_path, min_score, nms, input_size=640):
         if not os.path.isfile(model_path):
             raise RuntimeError(f"YuNet model not found: {model_path}")
+        import numpy as np
+
+        self.np = np
+        self.size = int(input_size)
+        # Fixed input size is important: OpenCV's graph engine reallocates its
+        # inference buffers whenever setInputSize changes. With a different
+        # image size per photo that grows to >500 MB over a few hundred jobs.
+        # Letterboxing every image to one canvas allocates once and stays flat.
         self.det = cv2.FaceDetectorYN.create(
-            model_path, "", (320, 320), float(min_score), float(nms), 5000
+            model_path, "", (self.size, self.size), float(min_score), float(nms), 5000
         )
 
     def boxes(self, jpeg_bytes):
-        import numpy as np
-
+        np = self.np
         arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
         img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if img is None:
             raise RuntimeError("could not decode image")
         h, w = img.shape[:2]
-        self.det.setInputSize((w, h))
-        _, faces = self.det.detect(img)
+        scale = min(self.size / w, self.size / h)
+        nw = max(1, int(round(w * scale)))
+        nh = max(1, int(round(h * scale)))
+        resized = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA)
+        canvas = np.zeros((self.size, self.size, 3), dtype=np.uint8)
+        xoff = (self.size - nw) // 2
+        yoff = (self.size - nh) // 2
+        canvas[yoff : yoff + nh, xoff : xoff + nw] = resized
+        _, faces = self.det.detect(canvas)
         if faces is None:
             return []
         out = []
@@ -82,15 +96,24 @@ class Detector:
             score = float(f[14])
             if score < 0:
                 continue
-            x1, y1, x2, y2 = (float(v) for v in f[:4])
-            if x2 <= x1 or y2 <= y1:
+            # OpenCV 5.x FaceDetectorYN emits [x, y, width, height, ...] and
+            # landmarks relative to the box origin (older docs say x1,y1,x2,y2;
+            # empirically the graph engine uses xywh - verify before changing).
+            x, y, bw, bh = (float(v) for v in f[:4])
+            if bw <= 0 or bh <= 0:
                 continue
+            x1, y1, x2, y2 = x, y, x + bw, y + bh
+            # Undo letterbox padding, then normalize to the original aspect.
+            nx1 = (x1 - xoff) / nw
+            ny1 = (y1 - yoff) / nh
+            nx2 = (x2 - xoff) / nw
+            ny2 = (y2 - yoff) / nh
             out.append(
                 {
-                    "x1": round(min(max(x1 / w, 0.0), 1.0), 6),
-                    "y1": round(min(max(y1 / h, 0.0), 1.0), 6),
-                    "x2": round(min(max(x2 / w, 0.0), 1.0), 6),
-                    "y2": round(min(max(y2 / h, 0.0), 1.0), 6),
+                    "x1": round(min(max(nx1, 0.0), 1.0), 6),
+                    "y1": round(min(max(ny1, 0.0), 1.0), 6),
+                    "x2": round(min(max(nx2, 0.0), 1.0), 6),
+                    "y2": round(min(max(ny2, 0.0), 1.0), 6),
                     "score": round(score, 4),
                 }
             )
@@ -104,6 +127,7 @@ def main():
     ap.add_argument("--worker-id", default=os.getenv("WORKER_ID", socket.gethostname()))
     ap.add_argument("--batch", type=int, default=int(os.getenv("BATCH", "4")))
     ap.add_argument("--size", default=os.getenv("THUMB_SIZE", "preview"))
+    ap.add_argument("--input-size", type=int, default=int(os.getenv("INPUT_SIZE", "640")))
     ap.add_argument("--min-score", type=float, default=float(os.getenv("MIN_SCORE", "0.6")))
     ap.add_argument("--nms", type=float, default=float(os.getenv("NMS", "0.3")))
     ap.add_argument("--poll", type=int, default=int(os.getenv("POLL", "10")))
@@ -119,8 +143,8 @@ def main():
         log("no API key: set PICLITE_KEY or PICLITE_KEY_FILE")
         return 2
 
-    detector = Detector(args.model, args.min_score, args.nms)
-    log(f"ready (worker={args.worker_id}, batch={args.batch}, size={args.size}, model={os.path.basename(args.model)})")
+    detector = Detector(args.model, args.min_score, args.nms, args.input_size)
+    log(f"ready (worker={args.worker_id}, batch={args.batch}, size={args.size}, input={args.input_size}, model={os.path.basename(args.model)})")
 
     running = True
 

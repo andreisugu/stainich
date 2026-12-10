@@ -1,0 +1,28 @@
+# systemd --user unit. Install on a worker machine with:
+#   loginctl enable-linger "$USER"
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now piclite-face-worker.service
+[Unit]
+Description=PicLite offloaded face-detection worker
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/var/home/piclite/Projects/piclite/workers/face
+Environment=PICLITE_URL=http://100.64.0.10:2283
+Environment=PICLITE_KEY_FILE=/var/home/piclite/.config/piclite/face-worker.key
+Environment=WORKER_ID=pc-face-worker
+Environment=BATCH=4
+Environment=POLL=10
+Environment=THUMB_SIZE=preview
+Environment=INPUT_SIZE=640
+ExecStart=/var/home/piclite/Projects/piclite/workers/face/.venv/bin/python worker.py
+Restart=on-failure
+RestartSec=15
+MemoryMax=512M
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

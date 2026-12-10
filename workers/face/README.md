@@ -31,7 +31,15 @@ export PICLITE_KEY_FILE=/path/to/key   # or PICLITE_KEY=...
 
 Useful flags: `--batch 8`, `--size thumbnail` (250 px, faster) or
 `--size preview` (1440 px, more accurate for small faces), `--min-score 0.5`,
-`--poll 5`, `--once` (process one batch and exit).
+`--poll 5`, `--input-size 640` (inference canvas), `--once` (one batch then exit).
+
+Two implementation details worth knowing before changing the detector:
+- Every image is letterboxed onto a **fixed-size canvas**. Calling
+  `setInputSize()` with each image's native size leaks OpenCV graph buffers
+  (~500 MB after a few hundred photos); a fixed canvas stays at ~60 MB.
+- OpenCV 5.x `FaceDetectorYN` returns **`[x, y, width, height, ...]`** with
+  landmarks relative to the box origin, despite older docs describing
+  `x1,y1,x2,y2`. A misread box silently produces garbage coordinates.
 
 ## Queue API
 Scoped worker endpoints (`worker.jobs` permission):
