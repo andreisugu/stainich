@@ -126,3 +126,28 @@ func TestCopyAssetEndpoint(t *testing.T) {
 		map[string]any{"sourceId": source}, nil)
 	w5RequireStatus(t, "copy without target", resp, http.StatusBadRequest)
 }
+
+func TestAdminNotificationAndUnlinkAll(t *testing.T) {
+	srv, _ := newSearchTestServer(t)
+	token, ownerID := signUpAdmin(t, srv.URL)
+
+	resp, body := w5DoJSON(t, http.MethodPost, srv.URL+"/api/admin/notifications", token,
+		map[string]any{"userId": ownerID, "level": "info", "type": "Custom", "title": "Hello", "message": "World"}, nil)
+	w5RequireStatus(t, "admin notification", resp, http.StatusOK)
+	if got := w5StringField(t, w5DecodeMap(t, body), "id"); got == "" {
+		t.Fatalf("notification has no id: %s", body)
+	}
+
+	resp, body = w5DoJSON(t, http.MethodGet, srv.URL+"/api/notifications", token, nil, nil)
+	w5RequireStatus(t, "list notifications", resp, http.StatusOK)
+	if got := len(w5DecodeArray(t, body)); got == 0 {
+		t.Fatalf("notifications list is empty after creating one")
+	}
+
+	resp, _ = w5DoJSON(t, http.MethodPost, srv.URL+"/api/admin/notifications", token,
+		map[string]any{"userId": ownerID}, nil)
+	w5RequireStatus(t, "notification without a title", resp, http.StatusBadRequest)
+
+	resp, _ = w5DoJSON(t, http.MethodPost, srv.URL+"/api/admin/auth/unlink-all", token, nil, nil)
+	w5RequireStatus(t, "unlink all oauth", resp, http.StatusNoContent)
+}

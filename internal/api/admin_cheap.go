@@ -248,3 +248,45 @@ func (h *Handler) handleCopyAsset(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
+
+// handleAdminCreateNotification stores one notification row. It is a single
+// insert, which is why the endpoint is cheap enough to belong here.
+func (h *Handler) handleAdminCreateNotification(w http.ResponseWriter, r *http.Request) {
+	if auth := h.requireAdmin(w, r); auth == nil {
+		return
+	}
+	var req struct {
+		Level   string `json:"level"`
+		Type    string `json:"type"`
+		Title   string `json:"title"`
+		Message string `json:"message"`
+		UserID  string `json:"userId"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if strings.TrimSpace(req.Title) == "" {
+		writeError(w, http.StatusBadRequest, "title is required")
+		return
+	}
+	if req.UserID == "" {
+		writeError(w, http.StatusBadRequest, "userId is required")
+		return
+	}
+	note, err := h.st.CreateNotification(req.UserID, req.Level, req.Type, req.Title, req.Message, "{}")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not store notification")
+		return
+	}
+	writeJSON(w, http.StatusOK, note)
+}
+
+// handleAdminUnlinkAllOAuth answers a call this server can honour: nothing is ever
+// linked, so unlinking everyone is a successful no-op.
+func (h *Handler) handleAdminUnlinkAllOAuth(w http.ResponseWriter, r *http.Request) {
+	if auth := h.requireAdmin(w, r); auth == nil {
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}

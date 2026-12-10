@@ -150,6 +150,8 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("GET /api/admin/config", h.handleAdminConfig)
 	mux.HandleFunc("GET /api/admin/config/defaults", h.handleAdminConfigDefaults)
 	mux.HandleFunc("GET /api/admin/maintenance/status", h.handleAdminMaintenanceStatus)
+	mux.HandleFunc("POST /api/admin/notifications", h.handleAdminCreateNotification)
+	mux.HandleFunc("POST /api/admin/auth/unlink-all", h.handleAdminUnlinkAllOAuth)
 	mux.HandleFunc("POST /api/admin/maintenance", h.handleAdminMaintenance)
 	mux.HandleFunc("POST /api/admin/users", h.handleAdminCreateUser)
 	mux.HandleFunc("PUT /api/admin/users/{id}", h.handleAdminUpdateUser)
