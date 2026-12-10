@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"errors"
 	"image"
 	"image/draw"
 	"image/jpeg"
@@ -279,6 +280,73 @@ func (h *Handler) w5FaceCrop(assetID string, face *store.AssetFace) []byte {
 		return nil
 	}
 	return buf.Bytes()
+}
+
+// handleMergePeople answers POST /people/merge: fold the listed people into the
+// first one. The app sends the two ids the user picked on the People screen.
+func (h *Handler) handleMergePeople(w http.ResponseWriter, r *http.Request) {
+	h.mergePeople(w, r, "")
+}
+
+// handleMergePersonInto answers POST /people/{id}/merge: same operation with the
+// surviving person named in the path.
+func (h *Handler) handleMergePersonInto(w http.ResponseWriter, r *http.Request) {
+	h.mergePeople(w, r, r.PathValue("id"))
+}
+
+func (h *Handler) mergePeople(w http.ResponseWriter, r *http.Request, pathTarget string) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	var body struct {
+		IDs []string `json:"ids"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	ids := body.IDs
+	if pathTarget != "" {
+		ids = append([]string{pathTarget}, ids...)
+	}
+	if len(ids) < 2 {
+		writeError(w, http.StatusBadRequest, "at least two ids are required")
+		return
+	}
+	merged, err := h.st.MergePeopleInto(auth.User.ID, ids)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusBadRequest, "one or more people were not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "could not merge people")
+		return
+	}
+	out := make([]map[string]any, 0, len(merged))
+	for _, id := range merged {
+		out = append(out, map[string]any{"id": id, "success": true})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// handleDeletePerson answers DELETE /people/{id}. The face rows stay behind with
+// no person, so a later cluster can reuse them.
+func (h *Handler) handleDeletePerson(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	err := h.st.DeletePerson(auth.User.ID, r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "person not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not delete person")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *Handler) handlePersonThumbnail(w http.ResponseWriter, r *http.Request) {

@@ -201,6 +201,8 @@ func (h *Handler) registerRoutes() {
 	// ---- Search / map / memories ----
 	mux.HandleFunc("POST /api/search/metadata", h.handleSearchMetadata)
 	mux.HandleFunc("POST /api/search/smart", h.handleSearchSmart)
+	mux.HandleFunc("GET /api/search/person", h.handleSearchPerson)
+	mux.HandleFunc("POST /api/search/random", h.handleSearchRandom)
 	mux.HandleFunc("GET /api/search/explore", h.handleSearchExplore)
 	mux.HandleFunc("GET /api/search/cities", h.handleSearchCities)
 	mux.HandleFunc("GET /api/search/places", h.handleSearchPlaces)
@@ -214,6 +216,9 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("PUT /api/people", h.handleUpdatePeople)
 	mux.HandleFunc("GET /api/people/{id}", h.handleGetPerson)
 	mux.HandleFunc("PUT /api/people/{id}", h.handleUpdatePerson)
+	mux.HandleFunc("POST /api/people/merge", h.handleMergePeople)
+	mux.HandleFunc("POST /api/people/{id}/merge", h.handleMergePersonInto)
+	mux.HandleFunc("DELETE /api/people/{id}", h.handleDeletePerson)
 	mux.HandleFunc("GET /api/people/{id}/thumbnail", h.handlePersonThumbnail)
 	mux.HandleFunc("GET /api/people/{id}/statistics", h.handlePersonStatistics)
 

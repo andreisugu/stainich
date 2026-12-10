@@ -656,6 +656,14 @@ func assetWhere(f AssetFilter) (string, []any) {
 			WHERE af.asset_id = a.id AND af.person_id = ? AND af.deleted_at IS NULL)`)
 		args = append(args, f.PersonID)
 	}
+	if len(f.PersonIDs) > 0 {
+		where = append(where, `EXISTS (SELECT 1 FROM asset_faces af
+			WHERE af.asset_id = a.id AND af.deleted_at IS NULL
+			  AND af.person_id IN (`+placeholders(len(f.PersonIDs))+`))`)
+		for _, id := range f.PersonIDs {
+			args = append(args, id)
+		}
+	}
 	if f.Type != "" {
 		where = append(where, "a.type = ?")
 		args = append(args, f.Type)
@@ -735,6 +743,31 @@ func ftsMatchQuery(q string) string {
 		parts = append(parts, `"`+tok+`"*`)
 	}
 	return strings.Join(parts, " AND ")
+}
+
+// RandomAsset draws one asset at random from the filtered set. It backs Immich's
+// POST /search/random, the app's shuffle action, so it must honour the same
+// filters as a normal search while returning exactly one row.
+func (s *Store) RandomAsset(f AssetFilter) (*Asset, error) {
+	whereSQL, args := assetWhere(f)
+	if whereSQL == "" {
+		whereSQL = " WHERE a.deleted_at IS NULL"
+	} else {
+		whereSQL += " AND a.deleted_at IS NULL"
+	}
+	q := `SELECT ` + assetSelectColumns + ` FROM assets a` + whereSQL + ` ORDER BY RANDOM() LIMIT 1`
+	asset, err := scanAsset(s.reader().QueryRow(q, args...))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: random asset: %w", err)
+	}
+	batch := []Asset{*asset}
+	if err := s.attachExif(batch); err != nil {
+		return nil, err
+	}
+	return &batch[0], nil
 }
 
 // QueryAssets runs a filtered, paginated asset search. It returns the page and

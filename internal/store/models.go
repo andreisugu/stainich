@@ -257,9 +257,10 @@ type AssetFilter struct {
 	OwnerID     string
 	AlbumID     string
 	PersonID    string
-	Query       string // FTS5 free-text search (filename, description, city, state, country, make, model, album)
-	Type        string // IMAGE | VIDEO
-	Visibility  string // timeline | archive | hidden | locked
+	PersonIDs   []string // any of these people (search filters pass a list)
+	Query       string   // FTS5 free-text search (filename, description, city, state, country, make, model, album)
+	Type        string   // IMAGE | VIDEO
+	Visibility  string   // timeline | archive | hidden | locked
 	IsFavorite  *bool
 	IsTrashed   *bool
 	City        string

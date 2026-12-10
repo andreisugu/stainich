@@ -276,3 +276,102 @@ func (s *Store) GetPersonAssets(ownerID, personID string) ([]Asset, error) {
 	}
 	return assets, nil
 }
+
+// MergePeopleInto folds several people into one: the first id survives, every
+// face from the others is reassigned to it, and the emptied people (plus their
+// cluster embeddings) are removed. It mirrors Immich's POST /people/merge, where
+// the client sends a list and gets a bulk result back.
+//
+// The whole thing runs in one transaction: a half-merged set of people would be
+// worse than a failed request. Every id must belong to ownerID, so a guessed id
+// from another account cannot move faces.
+func (s *Store) MergePeopleInto(ownerID string, ids []string) ([]string, error) {
+	clean := make([]string, 0, len(ids))
+	seen := map[string]bool{}
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		clean = append(clean, id)
+	}
+	if len(clean) < 2 {
+		return nil, fmt.Errorf("store: merge needs at least two people")
+	}
+	target := clean[0]
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, fmt.Errorf("store: merge people: %w", err)
+	}
+	defer tx.Rollback()
+
+	// Ownership first: if any id is foreign or missing, abort before writing.
+	for _, id := range clean {
+		var exists int
+		err := tx.QueryRow(`SELECT 1 FROM people WHERE id = ? AND owner_id = ?`, id, ownerID).Scan(&exists)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		if err != nil {
+			return nil, fmt.Errorf("store: merge people lookup: %w", err)
+		}
+	}
+
+	now := ts(time.Now().UTC())
+	sources := clean[1:]
+	for _, id := range sources {
+		if _, err := tx.Exec(`UPDATE asset_faces SET person_id = ?, updated_at = ?
+			WHERE person_id = ? AND owner_id = ?`, target, now, id, ownerID); err != nil {
+			return nil, fmt.Errorf("store: merge faces: %w", err)
+		}
+		if _, err := tx.Exec(`DELETE FROM person_embeddings WHERE person_id = ? AND owner_id = ?`,
+			id, ownerID); err != nil {
+			return nil, fmt.Errorf("store: merge embeddings: %w", err)
+		}
+		if _, err := tx.Exec(`DELETE FROM people WHERE id = ? AND owner_id = ?`, id, ownerID); err != nil {
+			return nil, fmt.Errorf("store: merge people delete: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("store: merge commit: %w", err)
+	}
+	return clean, nil
+}
+
+// DeletePerson removes one person. The face rows survive with a null person so a
+// later cluster can reuse the bounding boxes, which is what Immich does when its
+// person entity goes away.
+func (s *Store) DeletePerson(ownerID, id string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("store: delete person: %w", err)
+	}
+	defer tx.Rollback()
+
+	res, err := tx.Exec(`DELETE FROM people WHERE id = ? AND owner_id = ?`, id, ownerID)
+	if err != nil {
+		return fmt.Errorf("store: delete person: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: delete person: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	now := ts(time.Now().UTC())
+	if _, err := tx.Exec(`UPDATE asset_faces SET person_id = NULL, updated_at = ?
+		WHERE person_id = ? AND owner_id = ?`, now, id, ownerID); err != nil {
+		return fmt.Errorf("store: unassign faces: %w", err)
+	}
+	if _, err := tx.Exec(`DELETE FROM person_embeddings WHERE person_id = ? AND owner_id = ?`,
+		id, ownerID); err != nil {
+		return fmt.Errorf("store: delete person embeddings: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: delete person commit: %w", err)
+	}
+	return nil
+}

@@ -32,26 +32,43 @@ curl -s -o /tmp/spec.json \
 then diff `/tmp/spec.json` paths against `/tmp/piclite-routes.txt` as described
 above. 186 operations are missing today.
 
+### Two traps in that diff, both of which bit this document
+
+Read the appendix with these in mind; it is a raw mechanical diff.
+
+1. **Wildcard routes.** Asset subresources are served by one pattern,
+   `GET /api/assets/{id}/{action...}`, dispatched in `handleAssetSubresource`.
+   A path-by-path diff cannot see inside it, so `thumbnail`, `original` and
+   `video/playback` were reported missing even though they work (probed: `200`,
+   `302`, `302`). Everything else under that prefix reaches the dispatcher's
+   `default` branch and returns `404`, so those entries are real.
+2. **Verb drift between versions.** v3.4.2 uses `PUT` where 4.x moved to `PATCH`
+   (`/users/me`, `/users/me/preferences`, `/people/{id}`). Diffing against 4.0-rc
+   made those look missing. They are implemented and return `200`; the earlier
+   revision of this document wrongly listed settings as broken because of it.
+
 ## Tier 1: visible in the app
 
-Ordered by how often a normal session hits it.
+Ordered by how often a normal session hits it. Every row was reproduced against a
+running server; the ones that turned out to work are in "Looks missing but is not".
 
 | # | Feature | What the user sees | Missing endpoints |
 |---|---|---|---|
-| 1 | Settings | Every switch toggles, then silently reverts. Profile name/avatar cannot be changed. | `PATCH /users/me/preferences`, `PATCH /users/me` |
-| 2 | People | Can browse and see names, but cannot rename, hide, merge or delete. Duplicate people accumulate with no fix. | `PATCH /people/{id}`, `DELETE /people/{id}`, `POST /people/merge`, `POST /people`, `DELETE /people`, `/people/statistics`, `/people/users` |
-| 3 | Person search | Typing a person's name returns nothing. | `GET /search/person` |
-| 4 | Duplicates | Dedupe screen fails to load. | `GET /duplicates`, `POST /duplicates/resolve`, `DELETE /duplicates[/{id}]` |
-| 5 | Album activity | Comments and likes are unavailable. | `GET/POST /activities`, `/activities/statistics`, `DELETE /activities/{id}` |
-| 6 | Bulk download | Downloading a selection or an album fails. | `POST /download/info`, `POST /download/archive` |
-| 7 | Folder view | Folder browsing is unavailable. | `GET /view/folder` |
-| 8 | Asset metadata | Date, description and location cannot be edited. | `PATCH /assets/{id}`, `PATCH/PUT/DELETE /assets/metadata`, `/assets/{id}/metadata[/{key}]` |
-| 9 | Image edits | Rotate/crop does not save. | `GET/PUT/DELETE /assets/{id}/edits` |
-| 10 | Memories writes | Memories that exist render, but cannot be created or deleted. | `POST /memories`, `PATCH/DELETE /memories/{id}`, `/memories/{id}/assets` |
-| 11 | Shared links | A link cannot be renamed, and assets cannot be added or removed after creation. | `PATCH /shared-links/{id}`, `PUT/DELETE /shared-links/{id}/assets` |
-| 12 | Partner sharing | Cannot invite or remove a partner. | `POST /partners`, `PUT/DELETE /partners/{id}` |
+| 1 | Person search | Typing a person's name returns nothing. | `GET /search/person` |
+| 2 | People management | Can rename (that works), but cannot merge two people, delete one, or create one by hand. Duplicate people accumulate with no fix. | `POST /people/merge`, `POST /people/{id}/merge`, `DELETE /people/{id}`, `DELETE /people`, `POST /people`, `PUT /people/{id}/reassign`, `GET/DELETE/PUT /people/users` |
+| 3 | Duplicates | Dedupe screen fails to load. | `GET /duplicates`, `POST /duplicates/resolve`, `DELETE /duplicates[/{id}]` |
+| 4 | Album activity | Comments and likes are unavailable. | `GET/POST /activities`, `/activities/statistics`, `DELETE /activities/{id}` |
+| 5 | Bulk download | Downloading a selection or an album fails. | `POST /download/info`, `POST /download/archive` |
+| 6 | Folder view | Folder browsing is unavailable. | `GET /view/folder` |
+| 7 | Asset metadata | Date, description and location cannot be edited. | `PUT /assets/{id}/metadata`, `PUT/DELETE /assets/metadata`, `/assets/{id}/metadata/{key}` |
+| 8 | Image edits | Rotate/crop does not save. | `GET/PUT/DELETE /assets/{id}/edits` |
+| 9 | Random search | The shuffle/"random" action fails. | `POST /search/random`, `POST /search/large-assets` |
+| 10 | Memories writes | Memories that exist render, but cannot be created or deleted. | `POST /memories`, `PUT/DELETE /memories/{id}`, `PUT/DELETE /memories/{id}/assets` |
+| 11 | Shared links | A link cannot be renamed, and assets cannot be added or removed after creation. | `PATCH /shared-links/{id}`, `PUT/DELETE /shared-links/{id}/assets`, `POST /shared-links/login` |
+| 12 | Partner sharing | Cannot invite or remove a partner. | `POST /partners`, `PUT/DELETE /partners/{id}`, `POST /partners/{id}` |
 | 13 | Passkeys | Passkey login unavailable. | `/passkeys/*` (8 operations) |
-| 14 | Sessions | Cannot see or revoke other sessions from the app. | `POST /sessions`, `PATCH /sessions/{id}`, `POST /sessions/{id}/lock` |
+| 14 | Sessions | Cannot revoke or lock another session from the app. | `POST /sessions`, `PUT /sessions/{id}`, `POST /sessions/{id}/lock` |
+| 15 | API keys | The list works, but a key's detail, rename and rotation do not. | `GET/PUT /api-keys/{id}`, `POST /api-keys/{id}/rotate`, `GET /api-keys/me` |
 
 ## Tier 2: the route exists but is a hardcoded stub
 
@@ -81,12 +98,15 @@ library management), `/plugins`, `/workflows`, `/cluster-groups`.
 
 Verified with live requests, so nobody re-implements them:
 
-- `GET /assets/{id}/thumbnail` returns image bytes (`200`).
-- `GET /assets/{id}/original` returns `302` to the signed stream URL, which is the
+- `GET /assets/{id}/thumbnail` *(works via the wildcard dispatcher)* returns image bytes (`200`).
+- `GET /assets/{id}/original` *(works via the wildcard dispatcher)* returns `302` to the signed stream URL, which is the
   contract the app expects.
-- `GET /assets/{id}/video/playback` also returns `302`, so playback works for
+- `GET /assets/{id}/video/playback` *(works via the wildcard dispatcher)* also returns `302`, so playback works for
   anything the client can decode natively.
 - `PATCH /albums/{id}` exists (the probe's 404 was "album not found" for a fake id).
+- `PUT /users/me`, `PUT /users/me/preferences` and `PUT /people/{id}` all return
+  `200`: settings toggles persist, the profile name changes, and people can be
+  renamed. The `PATCH` spellings in the 4.x spec are simply a different verb.
 - `GET /users/me/preferences` exists and returns a populated object; only the
   write half is missing.
 - `GET /people` is real (reads faces and persons), including `withHidden`.
@@ -110,26 +130,32 @@ those two endpoints exist.
 
 ## Recommended order
 
-1. **Settings writes** (`PATCH /users/me/preferences`, `PATCH /users/me`).
-   Smallest possible change, and it is the most frequently touched surface in the
-   app. Acceptance: toggle a preference, restart the app, the switch stays.
-2. **People writes plus `GET /search/person`.** People are the most-used ML
-   surface after the timeline, and the embeddings that feed them were only just
-   fixed. Acceptance: rename a person and see the new name in the grid and on
-   search; merge two people and both face sets follow.
-3. **Make the four stubs real**, tags first: it is the simplest schema
-   (`tag` + `tag_asset`) and unblocks the tag screen end to end.
+Revised after probing, because the first two items of the previous revision were
+already implemented under different verbs.
+
+1. **Person search plus random search** (`GET /search/person`,
+   `POST /search/random`). Purely additive: read people by name and shuffle a
+   timeline page. Acceptance: typing a person's name returns their photos; the
+   shuffle action returns a different page each call.
+2. **People merge and delete** (`POST /people/merge`, `DELETE /people/{id}`,
+   `DELETE /people`). The rename path already works, so this closes the one
+   management gap that matters, and the embeddings behind it were only just
+   fixed. Acceptance: merge two people and both face sets end up on one person;
+   deleting a person removes its faces from the grid.
+3. **Make the four stubs real**, tags first: simplest schema (`tag` +
+   `tag_asset`) and it unblocks the tag screen end to end.
 
 Deliberately deferred: transcode/HLS (large), admin surface (rarely needed from a
 phone), `cluster-groups` and `workflows` (multi-user / automation features this
-deployment does not use).
+deployment does not use), and the `PATCH` spellings (only matter once the client
+moves to 4.x, where the login flow changes anyway).
 
 ## Appendix: every missing operation by area
 
 | Area | Missing operations | Endpoints |
 |---|---|---|
 | `admin` | 28 | `POST /admin/auth/unlink-all`<br>`GET /admin/config`<br>`PUT /admin/config`<br>`GET /admin/config/defaults`<br>`DELETE /admin/database-backups`<br>`GET /admin/database-backups`<br>`POST /admin/database-backups/start-restore`<br>`POST /admin/database-backups/upload`<br>`GET /admin/database-backups/{filename}`<br>`GET /admin/integrity/report`<br>`DELETE /admin/integrity/report/{id}`<br>`GET /admin/integrity/report/{id}/file`<br>`GET /admin/integrity/report/{type}/csv`<br>`GET /admin/integrity/summary`<br>`POST /admin/maintenance`<br>`GET /admin/maintenance/detect-install`<br>`POST /admin/maintenance/login`<br>`GET /admin/maintenance/status`<br>`POST /admin/notifications`<br>`POST /admin/notifications/templates/{name}`<br>`POST /admin/notifications/test-email`<br>`GET /admin/users/{id}`<br>`GET /admin/users/{id}/calendar-heatmap`<br>`GET /admin/users/{id}/preferences`<br>`PUT /admin/users/{id}/preferences`<br>`POST /admin/users/{id}/restore`<br>`GET /admin/users/{id}/sessions`<br>`GET /admin/users/{id}/statistics` |
-| `assets` | 19 | `PUT /assets/copy`<br>`POST /assets/jobs`<br>`DELETE /assets/metadata`<br>`PUT /assets/metadata`<br>`DELETE /assets/{id}/edits`<br>`GET /assets/{id}/edits`<br>`PUT /assets/{id}/edits`<br>`GET /assets/{id}/metadata`<br>`PUT /assets/{id}/metadata`<br>`DELETE /assets/{id}/metadata/{key}`<br>`GET /assets/{id}/metadata/{key}`<br>`GET /assets/{id}/ocr`<br>`GET /assets/{id}/original`<br>`GET /assets/{id}/thumbnail`<br>`GET /assets/{id}/video/playback`<br>`GET /assets/{id}/video/stream/main.m3u8`<br>`DELETE /assets/{id}/video/stream/{sessionId}`<br>`GET /assets/{id}/video/stream/{sessionId}/{variantIndex}/playlist.m3u8`<br>`GET /assets/{id}/video/stream/{sessionId}/{variantIndex}/{filename}` |
+| `assets` | 19 | `PUT /assets/copy`<br>`POST /assets/jobs`<br>`DELETE /assets/metadata`<br>`PUT /assets/metadata`<br>`DELETE /assets/{id}/edits`<br>`GET /assets/{id}/edits`<br>`PUT /assets/{id}/edits`<br>`GET /assets/{id}/metadata`<br>`PUT /assets/{id}/metadata`<br>`DELETE /assets/{id}/metadata/{key}`<br>`GET /assets/{id}/metadata/{key}`<br>`GET /assets/{id}/ocr`<br>`GET /assets/{id}/original` *(works via the wildcard dispatcher)*<br>`GET /assets/{id}/thumbnail` *(works via the wildcard dispatcher)*<br>`GET /assets/{id}/video/playback` *(works via the wildcard dispatcher)*<br>`GET /assets/{id}/video/stream/main.m3u8`<br>`DELETE /assets/{id}/video/stream/{sessionId}`<br>`GET /assets/{id}/video/stream/{sessionId}/{variantIndex}/playlist.m3u8`<br>`GET /assets/{id}/video/stream/{sessionId}/{variantIndex}/{filename}` |
 | `people` | 9 | `DELETE /people`<br>`POST /people`<br>`POST /people/merge`<br>`DELETE /people/users`<br>`GET /people/users`<br>`PUT /people/users`<br>`DELETE /people/{id}`<br>`POST /people/{id}/merge`<br>`PUT /people/{id}/reassign` |
 | `cluster-groups` | 8 | `GET /cluster-groups/requests`<br>`DELETE /cluster-groups/requests/{id}`<br>`POST /cluster-groups/requests/{id}/accept`<br>`POST /cluster-groups/{id}/leave`<br>`POST /cluster-groups/{id}/regenerate-people`<br>`GET /cluster-groups/{id}/requests`<br>`PUT /cluster-groups/{id}/requests`<br>`GET /cluster-groups/{id}/users` |
 | `passkeys` | 8 | `GET /passkeys`<br>`POST /passkeys/authentication/finish`<br>`POST /passkeys/authentication/start`<br>`POST /passkeys/registration/finish`<br>`POST /passkeys/registration/start`<br>`DELETE /passkeys/{id}`<br>`GET /passkeys/{id}`<br>`PATCH /passkeys/{id}` |

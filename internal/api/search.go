@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -346,6 +347,73 @@ func (h *Handler) handleMapMarkers(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// handleSearchPerson answers GET /search/person: the people whose name matches
+// what was typed in the search box. Immich returns a bare PersonResponseDto
+// array here, unlike /people which is paginated.
+func (h *Handler) handleSearchPerson(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	query := r.URL.Query()
+	name := strings.TrimSpace(query.Get("name"))
+	if name == "" {
+		writeError(w, http.StatusBadRequest, "name is required")
+		return
+	}
+	withHidden, _ := strconv.ParseBool(query.Get("withHidden"))
+	people, err := h.st.ListPeople(auth.User.ID, withHidden)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not search people")
+		return
+	}
+	needle := strings.ToLower(name)
+	dtos := make([]map[string]any, 0, 8)
+	for i := range people {
+		if strings.Contains(strings.ToLower(people[i].Name), needle) {
+			dtos = append(dtos, personToDTO(&people[i]))
+		}
+	}
+	writeJSON(w, http.StatusOK, dtos)
+}
+
+// handleSearchRandom answers POST /search/random, the shuffle action: one asset
+// drawn at random, honouring the same filters as a normal search.
+func (h *Handler) handleSearchRandom(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	var req w5SearchRequest
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	filter := store.AssetFilter{
+		OwnerID:    auth.User.ID,
+		PersonIDs:  req.PersonIDs,
+		Type:       strings.ToUpper(strings.TrimSpace(req.Type)),
+		IsFavorite: req.IsFavorite,
+		City:       strings.TrimSpace(req.City),
+		Country:    strings.TrimSpace(req.Country),
+	}
+	if req.Size > 0 {
+		// The 3.4.2 contract answers with a single asset; size only ever narrows
+		// the pool in newer clients, so it does not change the shape here.
+		filter.Size = req.Size
+	}
+	asset, err := h.st.RandomAsset(filter)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "no assets found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not pick a random asset")
+		return
+	}
+	writeJSON(w, http.StatusOK, assetToDTO(asset, auth))
 }
 
 func (h *Handler) handleMemories(w http.ResponseWriter, r *http.Request) {
