@@ -519,6 +519,50 @@ func (s *Store) GetAssetByChecksum(ownerID, checksum string) (*Asset, error) {
 	return a, nil
 }
 
+// FindScannerCandidates returns scanner-imported assets with the same original
+// file name and size. The scanner stored non-content checksums, so the upload
+// path hashes these files to decide whether an incoming upload is a duplicate.
+func (s *Store) FindScannerCandidates(ownerID, originalFileName string, size int64) ([]*Asset, error) {
+	if originalFileName == "" || size <= 0 {
+		return nil, nil
+	}
+	rows, err := s.reader().Query(`SELECT `+assetSelectColumns+` FROM assets a
+		WHERE a.owner_id = ? AND a.device_id = 'piclite-scanner'
+		  AND a.original_file_name = ? AND a.size_bytes = ? AND a.deleted_at IS NULL
+		ORDER BY a.created_at ASC`, ownerID, originalFileName, size)
+	if err != nil {
+		return nil, fmt.Errorf("store: find scanner candidates: %w", err)
+	}
+	defer rows.Close()
+	out := make([]*Asset, 0, 4)
+	for rows.Next() {
+		candidate, err := scanAsset(rows)
+		if err != nil {
+			return nil, fmt.Errorf("store: find scanner candidates: %w", err)
+		}
+		out = append(out, candidate)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: find scanner candidates: %w", err)
+	}
+	return out, nil
+}
+
+// UpdateAssetChecksum repairs a stored checksum and bumps update_id so sync
+// clients receive the corrected row.
+func (s *Store) UpdateAssetChecksum(id, checksum string) error {
+	if strings.TrimSpace(checksum) == "" {
+		return nil
+	}
+	now := time.Now().UTC()
+	res, err := s.db.Exec(`UPDATE assets SET checksum = ?, updated_at = ?, update_id = ? WHERE id = ?`,
+		checksum, ts(now), NewUpdateID(), id)
+	if err != nil {
+		return fmt.Errorf("store: update asset checksum: %w", err)
+	}
+	return s.requireAffected(res, "asset", id)
+}
+
 // GetDeviceAssetIDs returns the ids a device already uploaded.
 func (s *Store) GetDeviceAssetIDs(ownerID, deviceID string) ([]string, error) {
 	rows, err := s.reader().Query(`SELECT a.id FROM assets a

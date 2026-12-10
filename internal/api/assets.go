@@ -176,6 +176,25 @@ func (h *Handler) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 		filename = "upload.bin"
 	}
 
+	// The library scanner stored stale/non-content checksums. If an incoming
+	// file has the same name and size as a scanner asset, verify the candidate's
+	// bytes; when they match, reuse that asset, repair its checksum, and answer
+	// duplicate instead of storing a second copy.
+	if size > 0 {
+		if candidates, findErr := h.st.FindScannerCandidates(auth.User.ID, filename, size); findErr == nil {
+			for _, candidate := range candidates {
+				if candidate != nil && h.w5DAVChecksum(r.Context(), candidate.OriginalPath) == checksumB64 {
+					_ = h.st.UpdateAssetChecksum(candidate.ID, checksumB64)
+					writeJSON(w, http.StatusOK, map[string]any{
+						"id":     candidate.ID,
+						"status": "duplicate",
+					})
+					return
+				}
+			}
+		}
+	}
+
 	fileCreatedAt := w5ParseTime(fields.FileCreatedAt)
 	if fileCreatedAt.IsZero() {
 		fileCreatedAt = time.Now().UTC()
@@ -298,6 +317,17 @@ func (h *Handler) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 	asset.Exif = exif
 
 	if err := h.st.UpsertAsset(asset); err != nil {
+		if existing, findErr := h.st.GetAssetByChecksum(auth.User.ID, checksumB64); findErr == nil && existing != nil {
+			_ = h.dav.DeleteFile(r.Context(), dest)
+			if thumbhash != "" {
+				_ = os.Remove(h.thumbs.PathFor(assetID, "thumbnail"))
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"id":     existing.ID,
+				"status": "duplicate",
+			})
+			return
+		}
 		_ = h.dav.DeleteFile(r.Context(), dest)
 		if thumbhash != "" {
 			_ = os.Remove(h.thumbs.PathFor(assetID, "thumbnail"))
@@ -310,6 +340,22 @@ func (h *Handler) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 		"id":     asset.ID,
 		"status": "created",
 	})
+}
+
+func (h *Handler) w5DAVChecksum(ctx context.Context, relPath string) string {
+	if h.dav == nil || relPath == "" {
+		return ""
+	}
+	stream, _, _, err := h.dav.OpenStream(ctx, relPath)
+	if err != nil {
+		return ""
+	}
+	defer stream.Close()
+	hasher := sha1.New()
+	if _, err := io.Copy(hasher, stream); err != nil {
+		return ""
+	}
+	return base64.StdEncoding.EncodeToString(hasher.Sum(nil))
 }
 
 func (h *Handler) w5SpoolUpload(r io.Reader) (*os.File, int64, string, string, []byte, error) {
