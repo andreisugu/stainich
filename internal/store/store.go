@@ -687,6 +687,16 @@ var schemaStatements = []string{
 		ON CONFLICT(owner_id, visibility, trashed, month)
 		DO UPDATE SET count = count + 1;
 	END`,
+	// Key-value pairs the app attaches to an asset. No index on update_id yet:
+	// nothing streams this table, so an index would only cost writes.
+	`CREATE TABLE IF NOT EXISTS asset_metadata (
+		asset_id   TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+		key        TEXT NOT NULL,
+		value      TEXT NOT NULL,
+		update_id  TEXT NOT NULL,
+		updated_at TEXT NOT NULL,
+		PRIMARY KEY (asset_id, key)
+	)`,
 }
 
 func (s *Store) migrate() error {

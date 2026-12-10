@@ -206,6 +206,12 @@ func (h *Handler) registerRoutes() {
 	// them individually would collide with the literal /api/assets/device/{id}
 	// route, which net/http rejects because neither pattern is more specific.
 	mux.HandleFunc("GET /api/assets/{id}/{action...}", h.handleAssetSubresource)
+	// Metadata writes need the same wildcard for the same reason, and the two
+	// bulk routes are literal so they stay out of the wildcard's way.
+	mux.HandleFunc("PUT /api/assets/metadata", h.handleUpsertBulkAssetMetadata)
+	mux.HandleFunc("DELETE /api/assets/metadata", h.handleDeleteBulkAssetMetadata)
+	mux.HandleFunc("PUT /api/assets/{id}/{action...}", h.handleAssetMetadataWrite)
+	mux.HandleFunc("DELETE /api/assets/{id}/{action...}", h.handleAssetMetadataWrite)
 	mux.HandleFunc("POST /api/trash/empty", h.handleTrashEmpty)
 	mux.HandleFunc("POST /api/trash/restore", h.handleTrashRestore)
 	mux.HandleFunc("POST /api/trash/restore/assets", h.handleTrashRestoreAssets)
@@ -327,13 +333,35 @@ func (h *Handler) handleRoot(w http.ResponseWriter, r *http.Request) {
 // handleAssetSubresource dispatches the Immich asset sub-resources reached
 // through the single GET /api/assets/{id}/{action...} pattern.
 func (h *Handler) handleAssetSubresource(w http.ResponseWriter, r *http.Request) {
-	switch r.PathValue("action") {
+	action := r.PathValue("action")
+	switch action {
 	case "thumbnail":
 		h.handleAssetThumbnail(w, r)
 	case "original":
 		h.handleAssetOriginal(w, r)
 	case "video/playback":
 		h.handleAssetVideoPlayback(w, r)
+	case "metadata":
+		h.handleGetAssetMetadata(w, r)
+	default:
+		if strings.HasPrefix(action, "metadata/") {
+			h.handleGetAssetMetadataByKey(w, r)
+			return
+		}
+		writeError(w, http.StatusNotFound, "Cannot "+r.Method+" "+r.URL.Path)
+	}
+}
+
+// handleAssetMetadataWrite dispatches the metadata write actions that share the
+// asset wildcard pattern. Every other action under this prefix keeps answering
+// 404, exactly as the read dispatcher does.
+func (h *Handler) handleAssetMetadataWrite(w http.ResponseWriter, r *http.Request) {
+	action := r.PathValue("action")
+	switch {
+	case action == "metadata" && r.Method == http.MethodPut:
+		h.handleUpsertAssetMetadata(w, r)
+	case strings.HasPrefix(action, "metadata/") && r.Method == http.MethodDelete:
+		h.handleDeleteAssetMetadataByKey(w, r)
 	default:
 		writeError(w, http.StatusNotFound, "Cannot "+r.Method+" "+r.URL.Path)
 	}
