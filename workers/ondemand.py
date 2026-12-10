@@ -95,6 +95,8 @@ def main():
                     help="extra args forwarded to the script on the VM")
     ap.add_argument("--min-ccu", type=float, default=0.0,
                     help="skip waking when the Colab compute-unit balance is below this")
+    ap.add_argument("--colab-auth", default=os.getenv("COLAB_AUTH", ""),
+                    help="colab global auth strategy: \"adc\" for headless VMs (default: the CLI's oauth2 + keyring)")
     ap.add_argument("--once", action="store_true", help="single evaluation, then exit (for cron)")
     ap.add_argument("--dry-run", action="store_true", help="never start/stop, only log decisions")
     args = ap.parse_args()
@@ -109,13 +111,16 @@ def main():
     if not key:
         log("no API key: set PICLITE_KEY or PICLITE_KEY_FILE")
         return 2
+    colab_prefix = ["colab"] + (["--auth", args.colab_auth] if args.colab_auth else [])
     if args.colab_gpu and not args.local:
         # `colab run` provisions a fresh VM, runs the local script, then releases
         # the VM — exactly the on-demand pattern (it blocks until the script
         # exits, and the script exits when the queue drains via --drain).
         script = os.path.abspath(args.colab_script)
-        colab_cmd = (f"colab run --gpu {args.colab_gpu} {shlex.quote(script)} "
-                     f"--url {shlex.quote(args.url)} --drain {args.colab_args}")
+        colab_cmd = shlex.join(colab_prefix + [
+            "run", "--gpu", args.colab_gpu, script,
+            "--url", args.url, "--drain", *shlex.split(args.colab_args),
+        ])
         args.local = colab_cmd
         log(f"colab backend armed: {colab_cmd}")
 
@@ -141,7 +146,7 @@ def main():
         if args.min_ccu <= 0:
             return None
         try:
-            out = subprocess.run(["colab", "usage"], capture_output=True, text=True, timeout=60).stdout
+            out = subprocess.run(colab_prefix + ["usage"], capture_output=True, text=True, timeout=60).stdout
         except Exception as e:
             log(f"colab usage failed: {e}")
             return None
@@ -210,7 +215,7 @@ def main():
         # Terminating `colab run` may leave the VM to be reaped by the backend;
         # an explicit stop releases it immediately when a session lingers.
         try:
-            subprocess.run(["colab", "stop"], capture_output=True, timeout=120)
+            subprocess.run(colab_prefix + ["stop"], capture_output=True, timeout=120)
         except Exception:
             pass
     return 0

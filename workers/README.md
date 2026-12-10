@@ -112,3 +112,31 @@ itself: missing `onnxruntime`/OpenCV are pip-installed and the script re-execs,
 then it downloads the CLIP encoders from the `--*-url` flags
 (`CLIP_IMAGE_MODEL_URL`, `CLIP_TEXT_MODEL_URL`, `CLIP_VOCAB_URL`,
 `CLIP_MERGES_URL`) into `--model-dir` (default `/content/models`).
+
+### Where to log in / where to run the poller
+
+The OAuth login must happen **where the `colab` CLI runs**, and the CLI caches
+the token in the OS keyring (`~/.config/colab-cli/sessions.json` only holds
+session metadata).
+
+| Host | Login | Notes |
+|---|---|---|
+| Your desktop/laptop | `colab usage` once → browser → keyring holds the token | simplest; the poller only runs while the machine is awake |
+| A headless VM | **do not log in there** — copy ADC instead | always-on trigger, no browser needed |
+
+Headless setup (recommended for an unattended trigger, e.g. on the idle free VM):
+
+```sh
+# on the desktop, once (browser opens here)
+gcloud auth application-default login \
+  --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory
+
+# copy the refreshable credential to the VM (secret: 600, never synced/committed)
+install -m600 ~/.config/gcloud/application_default_credentials.json \
+  vm:~/.config/gcloud/application_default_credentials.json
+```
+
+Then run the trigger there with `--colab-auth adc`, which emits
+`colab --auth adc run --gpu T4 …`. Keep the poller off the PicLite VM when you
+can — that box is 1 vCPU/1 GiB and stays single-purpose; the trigger only needs
+`ondemand.py`, the worker script, a `worker.jobs` key and the ADC file.
