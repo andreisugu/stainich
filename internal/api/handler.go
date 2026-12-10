@@ -107,6 +107,10 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("GET /api/api-keys", h.handleListAPIKeys)
 	mux.HandleFunc("POST /api/api-keys", h.handleCreateAPIKey)
 	mux.HandleFunc("DELETE /api/api-keys/{id}", h.handleDeleteAPIKey)
+	mux.HandleFunc("GET /api/api-keys/me", h.handleGetMyAPIKey)
+	mux.HandleFunc("GET /api/api-keys/{id}", h.handleGetAPIKey)
+	mux.HandleFunc("PUT /api/api-keys/{id}", h.handleUpdateAPIKey)
+	mux.HandleFunc("POST /api/api-keys/{id}/rotate", h.handleRotateAPIKey)
 
 	// ---- Users ----
 	mux.HandleFunc("GET /api/users/me", h.handleGetMyUser)

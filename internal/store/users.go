@@ -726,3 +726,66 @@ func (s *Store) SetSessionElevated(sessionID string, elevated bool) error {
 	}
 	return s.requireAffected(res, "session", sessionID)
 }
+
+// GetAPIKey returns one of the user's keys.
+func (s *Store) GetAPIKey(userID, id string) (*APIKey, error) {
+	key, err := scanAPIKey(s.reader().QueryRow(
+		`SELECT `+apiKeySelectColumns+` FROM api_keys k WHERE k.id = ? AND k.user_id = ?`, id, userID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get api key: %w", err)
+	}
+	return key, nil
+}
+
+// RenameAPIKey changes only the label, leaving the secret working.
+func (s *Store) RenameAPIKey(userID, id, name string) (*APIKey, error) {
+	key, err := s.GetAPIKey(userID, id)
+	if err != nil {
+		return nil, err
+	}
+	key.Name = name
+	key.UpdatedAt = time.Now().UTC()
+	if _, err := s.db.Exec(`UPDATE api_keys SET name = ?, updated_at = ? WHERE id = ? AND user_id = ?`,
+		key.Name, ts(key.UpdatedAt), id, userID); err != nil {
+		return nil, fmt.Errorf("store: rename api key: %w", err)
+	}
+	return key, nil
+}
+
+// RotateAPIKey issues a new secret for an existing key and invalidates the old
+// one. The permissions and name stay, so a leaked secret can be replaced without
+// reconfiguring the worker that uses it.
+func (s *Store) RotateAPIKey(userID, id string) (string, *APIKey, error) {
+	key, err := s.GetAPIKey(userID, id)
+	if err != nil {
+		return "", nil, err
+	}
+	raw, err := randomToken(32)
+	if err != nil {
+		return "", nil, err
+	}
+	key.KeyHash = sha256Hex(raw)
+	key.UpdatedAt = time.Now().UTC()
+	if _, err := s.db.Exec(`UPDATE api_keys SET key_hash = ?, updated_at = ? WHERE id = ? AND user_id = ?`,
+		key.KeyHash, ts(key.UpdatedAt), id, userID); err != nil {
+		return "", nil, fmt.Errorf("store: rotate api key: %w", err)
+	}
+	return raw, key, nil
+}
+
+// GetAPIKeyByID returns a key without an owner filter. It exists only so the
+// handler can answer /api-keys/me for the key that authenticated the request.
+func (s *Store) GetAPIKeyByID(id string) (*APIKey, error) {
+	key, err := scanAPIKey(s.reader().QueryRow(
+		`SELECT `+apiKeySelectColumns+` FROM api_keys k WHERE k.id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get api key: %w", err)
+	}
+	return key, nil
+}
