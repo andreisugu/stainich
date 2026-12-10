@@ -62,6 +62,7 @@ type Handler struct {
 	scan    *scanner.Scanner
 	webUI   http.Handler
 	mux     *routeMux
+	usageCache usageCacheMap
 }
 
 // AuthContext represents an authenticated caller (session, API key, or shared link).

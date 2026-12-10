@@ -17,7 +17,7 @@ func (h *Handler) handleGetMyUser(w http.ResponseWriter, r *http.Request) {
 	if auth == nil {
 		return
 	}
-	writeJSON(w, http.StatusOK, userAdminToDTO(auth.User, h.userUsageBytes(auth.User.ID)))
+	writeJSON(w, http.StatusOK, userAdminToDTO(auth.User, h.cachedUserUsageBytes(auth.User.ID)))
 }
 
 func (h *Handler) handleUpdateMyUser(w http.ResponseWriter, r *http.Request) {

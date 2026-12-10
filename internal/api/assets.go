@@ -340,6 +340,7 @@ func (h *Handler) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 		"id":     asset.ID,
 		"status": "created",
 	})
+	h.usageCache.invalidate(auth.User.ID)
 }
 
 func (h *Handler) w5DAVChecksum(ctx context.Context, relPath string) string {
@@ -753,6 +754,7 @@ func (h *Handler) handleDeleteAssets(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not trash assets")
 		return
 	}
+	h.usageCache.invalidate(auth.User.ID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -800,6 +802,7 @@ func (h *Handler) handleTrashEmpty(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not empty trash")
 		return
 	}
+	h.usageCache.invalidate(auth.User.ID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -821,6 +824,7 @@ func (h *Handler) handleTrashRestore(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not restore assets")
 		return
 	}
+	h.usageCache.invalidate(auth.User.ID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -840,6 +844,7 @@ func (h *Handler) handleTrashRestoreAssets(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusInternalServerError, "could not restore assets")
 		return
 	}
+	h.usageCache.invalidate(auth.User.ID)
 	results := make([]map[string]any, 0, len(req.IDs))
 	for _, id := range req.IDs {
 		results = append(results, map[string]any{"id": id, "success": true})
