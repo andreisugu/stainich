@@ -16,6 +16,12 @@ Models (not bundled, fetch on the worker / Colab):
   --vocab        vocab.json    (CLIP BPE vocab)
   --merges       merges.txt    (CLIP BPE merges)
 
+On Colab pass --image-model-url/--text-model-url/--vocab-url/--merges-url (they
+default to the public quantized Xenova ViT-B/32 export, ~150 MiB) and the worker
+downloads them into --model-dir before claiming jobs. Inference runs on
+onnxruntime (CUDA build when it installs); OpenCV is only used to decode and
+preprocess images.
+
 Config (env or --flags): PICLITE_URL / PICLITE_KEY(_FILE) / WORKER_ID / LEASE.
 """
 
@@ -39,16 +45,31 @@ def _ensure_runtime():
     """Make the script self-bootstrapping so `colab run --gpu T4 worker.py` works.
 
     On a fresh Colab VM the ONNX runtime and OpenCV are missing: install them,
-    then re-exec this same file so the real imports below succeed.
+    then re-exec this same file so the real imports below succeed. The CUDA build
+    is preferred (a T4 is the whole point of the Colab hop) and falls back to the
+    CPU build when it refuses to install.
     """
     try:
         import cv2  # noqa: F401
         import numpy  # noqa: F401
+        import onnxruntime  # noqa: F401
         return
     except ImportError:
         pass
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q",
-                           "onnxruntime", "numpy", "opencv-python-headless", "pillow"])
+    if os.getenv("PICLITE_CLIP_BOOTSTRAPPED"):
+        raise SystemExit("runtime deps missing even after bootstrap; "
+                         "install numpy, opencv-python-headless and onnxruntime by hand")
+    pkgs = ["numpy", "opencv-python-headless", "pillow"]
+    for candidate in ("onnxruntime-gpu", "onnxruntime"):
+        try:
+            subprocess.check_call([sys.executable, "-m", "pip", "install", "-q",
+                                   candidate, *pkgs])
+            break
+        except subprocess.CalledProcessError:
+            # log() is defined further down; this runs before it exists.
+            print(f"[clip-worker] pip install {candidate} failed; trying the next runtime",
+                  file=sys.stderr, flush=True)
+    os.environ["PICLITE_CLIP_BOOTSTRAPPED"] = "1"
     os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
 
 
@@ -59,6 +80,15 @@ import numpy as np
 
 CLIP_MEAN = (0.48145466, 0.4578275, 0.40821073)
 CLIP_STD = (0.26862954, 0.26130258, 0.27577711)
+
+# Public quantized ViT-B/32 encoders, so a fresh Colab VM needs no flags. Override
+# with --image-model-url/--text-model-url (or the CLIP_*_URL env vars) to use a
+# different export; the server only stores 512-d floats, so any B/32 export works.
+_HF_CLIP = "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main"
+DEFAULT_IMAGE_MODEL_URL = f"{_HF_CLIP}/onnx/vision_model_quantized.onnx"
+DEFAULT_TEXT_MODEL_URL = f"{_HF_CLIP}/onnx/text_model_quantized.onnx"
+DEFAULT_VOCAB_URL = f"{_HF_CLIP}/vocab.json"
+DEFAULT_MERGES_URL = f"{_HF_CLIP}/merges.txt"
 
 # CLIP's pre-tokenizer is a Unicode pattern; this covers search-query text.
 TOKEN_RE = re.compile(r"<\|startoftext\|>|<\|endoftext\|>|[\w]+|['\".,!?;:()\[\]-]", re.UNICODE)
@@ -110,7 +140,15 @@ def bytes_to_unicode():
 
 
 class Tokenizer:
-    """Minimal CLIP BPE tokenizer (vocab.json + merges.txt, 77-token context)."""
+    """Minimal CLIP BPE tokenizer (vocab.json + merges.txt, 77-token context).
+
+    Follows the reference GPT-2/CLIP algorithm: a word is byte-encoded into the
+    printable unicode alphabet, its last character carries the end-of-word marker
+    (`</w>`, which is what entries in merges.txt refer to), merges are applied
+    lowest-rank first, and each resulting piece maps to one vocab id.
+    """
+
+    END_OF_WORD = "</w>"
 
     def __init__(self, vocab_path, merges_path, context=77):
         with open(vocab_path, encoding="utf-8") as f:
@@ -122,9 +160,14 @@ class Tokenizer:
         self.bos = self.encoder["<|startoftext|>"]
         self.eos = self.encoder["<|endoftext|>"]
         self.context = context
+        self._cache = {}
 
     def _bpe(self, token):
-        word = list(token)
+        if not token:
+            return []
+        if token in self._cache:
+            return self._cache[token]
+        word = list(token[:-1]) + [token[-1] + self.END_OF_WORD]
         pairs = {(word[i], word[i + 1]) for i in range(len(word) - 1)}
         while pairs:
             pair = min(pairs, key=lambda p: self.ranks.get(p, float("inf")))
@@ -142,18 +185,26 @@ class Tokenizer:
                     i += 1
             word = merged
             pairs = {(word[i], word[i + 1]) for i in range(len(word) - 1)}
+        self._cache[token] = word
         return word
 
     def encode(self, text):
         text = " ".join(text.strip().split()).lower()
         ids = [self.bos]
         for token in TOKEN_RE.findall(text):
-            for piece in self._bpe(token):
-                for ch in piece:
-                    if ch in self.encoder:
-                        ids.append(self.encoder[ch])
-                    elif ch in piece:
+            if token.startswith("<|"):
+                ids.append(self.encoder[token])
+                continue
+            word = "".join(self.byte_encoder[b] for b in token.encode("utf-8"))
+            for piece in self._bpe(word):
+                piece_id = self.encoder.get(piece)
+                if piece_id is None:
+                    # Unknown run of bytes: fall back to per-character ids rather
+                    # than dropping the word from the query.
+                    for ch in piece:
                         ids.append(self.encoder[self.byte_encoder[ord(ch)]])
+                else:
+                    ids.append(piece_id)
         ids = ids[: self.context - 1] + [self.eos]
         return ids
 
@@ -176,9 +227,24 @@ def _fetch(url, dest):
 
 
 class Encoders:
+    """ONNX Runtime front end for the two CLIP encoders.
+
+    OpenCV's DNN importer cannot read a real CLIP export (it chokes on the
+    dynamic `Shape` nodes), and its blobs are float-only while the text encoder
+    wants int64 token ids, so onnxruntime owns the inference here.
+    """
+
     def __init__(self, image_model, text_model, tokenizer):
-        self.image_net = cv2.dnn.readNetFromONNX(image_model)
-        self.text_net = cv2.dnn.readNetFromONNX(text_model)
+        import onnxruntime as ort
+
+        available = ort.get_available_providers()
+        self.providers = [p for p in ("CUDAExecutionProvider", "CPUExecutionProvider")
+                          if p in available]
+        log(f"onnxruntime {ort.__version__} providers={self.providers}")
+        self.image_sess = ort.InferenceSession(image_model, providers=self.providers)
+        self.text_sess = ort.InferenceSession(text_model, providers=self.providers)
+        self.image_input = self.image_sess.get_inputs()[0].name
+        self.text_input = self.text_sess.get_inputs()[0].name
         self.tokenizer = tokenizer
 
     def image_embedding(self, image_bytes):
@@ -196,16 +262,16 @@ class Encoders:
         crop = resized[top : top + 224, left : left + 224]
         rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
         normed = (rgb - np.array(CLIP_MEAN, dtype=np.float32)) / np.array(CLIP_STD, dtype=np.float32)
-        blob = normed.transpose(2, 0, 1)[None, ...]
-        self.image_net.setInput(blob)
-        return self._normalize(self.image_net.forward())
+        blob = normed.transpose(2, 0, 1)[None, ...].astype(np.float32)
+        out = self.image_sess.run(None, {self.image_input: blob})[0]
+        return self._normalize(out)
 
     def text_embedding(self, query):
         ids = self.tokenizer.encode(query)
-        tokens = np.zeros((1, self.tokenizer.context), dtype=np.int32)
+        tokens = np.zeros((1, self.tokenizer.context), dtype=np.int64)
         tokens[0, : len(ids)] = ids
-        self.text_net.setInput(tokens)
-        return self._normalize(self.text_net.forward())
+        out = self.text_sess.run(None, {self.text_input: tokens})[0]
+        return self._normalize(out)
 
     @staticmethod
     def _normalize(vec):
@@ -223,12 +289,16 @@ def main():
     default_id = os.getenv("WORKER_ID") or f"{socket.gethostname()}-{os.getpid()}"
     ap.add_argument("--worker-id", default=default_id)
     # On Colab nothing is pre-staged: point these at model URLs and the worker
-    # downloads them into /content/models before starting.
+    # downloads them into /content/models before starting. The defaults are the
+    # public quantized ViT-B/32 encoders (~150 MiB total) so `colab run` works
+    # with no model flags at all.
     ap.add_argument("--model-dir", default=os.getenv("CLIP_MODEL_DIR", "/content/models"))
-    ap.add_argument("--image-model-url", default=os.getenv("CLIP_IMAGE_MODEL_URL", ""))
-    ap.add_argument("--text-model-url", default=os.getenv("CLIP_TEXT_MODEL_URL", ""))
-    ap.add_argument("--vocab-url", default=os.getenv("CLIP_VOCAB_URL", ""))
-    ap.add_argument("--merges-url", default=os.getenv("CLIP_MERGES_URL", ""))
+    ap.add_argument("--image-model-url",
+                    default=os.getenv("CLIP_IMAGE_MODEL_URL", DEFAULT_IMAGE_MODEL_URL))
+    ap.add_argument("--text-model-url",
+                    default=os.getenv("CLIP_TEXT_MODEL_URL", DEFAULT_TEXT_MODEL_URL))
+    ap.add_argument("--vocab-url", default=os.getenv("CLIP_VOCAB_URL", DEFAULT_VOCAB_URL))
+    ap.add_argument("--merges-url", default=os.getenv("CLIP_MERGES_URL", DEFAULT_MERGES_URL))
     ap.add_argument("--image-model", default=os.getenv("CLIP_IMAGE_MODEL", ""))
     ap.add_argument("--text-model", default=os.getenv("CLIP_TEXT_MODEL", ""))
     ap.add_argument("--vocab", default=os.getenv("CLIP_VOCAB", ""))
