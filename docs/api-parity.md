@@ -7,15 +7,15 @@ diff or a live request, not from reading feature lists.
 Measured on 2026-12-10 against the v3.4.2 OpenAPI document (the same version
 `/api/server/version` reports).
 
-**Current state: 179 routes registered, covering 181 of the 287 operations in
-the spec; 131 are missing.**
+**Current state: 186 routes registered, covering 188 of the 287 operations in
+the spec; 124 are missing.**
 When this document was first written the numbers were 126 and 186. Every
 operation closed since then is listed under "Closed since the first measurement";
 the per-area remainder is the appendix below.
 
 ## How this was measured
 
-1. PicLite's routes, straight from the mux: 179 patterns. Four metadata
+1. PicLite's routes, straight from the mux: 186 patterns. Four metadata
    operations are served through two dispatcher patterns, so the pattern count
    is two lower than the operation count.
 2. Baseline: 287 operations in the v3.4.2 spec (`open-api/immich-openapi-specs.json`
@@ -72,6 +72,7 @@ Each item was implemented, tested and then probed live against a scratch library
 | Sessions | 3 | Child session for casting (returns a working token), the pending-sync flag stored as sent, and locking a session by id. |
 | Asset metadata | 6 | Key-value pairs per asset: upsert one or many, read one or all, delete by key, bulk delete. Values are JSON objects, stored and returned as such. |
 | Shared links (edits) | 4 | Edit a link, add and remove its assets, and the password exchange (`POST /shared-links/login`), which is reachable with the key alone because the password is what is being checked. |
+| Memories | 7 | Create, read, edit and delete, a total count, and asset membership. Stored memories are appended to the list beside the synthesised on-this-day groups, so a created memory appears where it was created from. |
 
 Asset metadata is served over the API but not streamed: `AssetMetadataV1` is
 acknowledged by the sync endpoint and never emitted, so metadata set on one
@@ -82,9 +83,7 @@ then because nothing reads it yet.
 
 ## Still missing, in the order I would take them
 
-1. **Memories writes** (7): create, read, edit and delete memories plus their
-   asset membership and a total count. Needs two tables; nothing else here does.
-2. **People curation** (5): `PUT /people/{id}/reassign` to move faces between
+1. **People curation** (5): `PUT /people/{id}/reassign` to move faces between
    people, `/people/users` to share one, and `DELETE /people` for several at once.
    Reassign is the only one with a screen behind it.
 
@@ -112,7 +111,6 @@ then because nothing reads it yet.
 | `passkeys` | 8 | `GET /passkeys`<br>`POST /passkeys/authentication/finish`<br>`POST /passkeys/authentication/start`<br>`POST /passkeys/registration/finish`<br>`POST /passkeys/registration/start`<br>`DELETE /passkeys/{id}`<br>`GET /passkeys/{id}`<br>`PATCH /passkeys/{id}` |
 | `workflows` | 8 | `GET /workflows`<br>`POST /workflows`<br>`GET /workflows/triggers`<br>`DELETE /workflows/{id}`<br>`GET /workflows/{id}`<br>`PUT /workflows/{id}`<br>`GET /workflows/{id}/logs`<br>`GET /workflows/{id}/share` |
 | `libraries` | 7 | `POST /libraries`<br>`DELETE /libraries/{id}`<br>`GET /libraries/{id}`<br>`PUT /libraries/{id}`<br>`POST /libraries/{id}/scan`<br>`GET /libraries/{id}/statistics`<br>`POST /libraries/{id}/validate` |
-| `memories` | 7 | `POST /memories`<br>`GET /memories/statistics`<br>`DELETE /memories/{id}`<br>`GET /memories/{id}`<br>`PUT /memories/{id}`<br>`DELETE /memories/{id}/assets`<br>`PUT /memories/{id}/assets` |
 | `people` | 5 | `DELETE /people`<br>`DELETE /people/users`<br>`GET /people/users`<br>`PUT /people/users`<br>`PUT /people/{id}/reassign` |
 | `oauth` | 5 | `POST /oauth/backchannel-logout`<br>`POST /oauth/callback`<br>`POST /oauth/link`<br>`GET /oauth/mobile-redirect`<br>`POST /oauth/unlink` |
 | `queues` | 5 | `GET /queues`<br>`GET /queues/{name}`<br>`PUT /queues/{name}`<br>`DELETE /queues/{name}/jobs`<br>`GET /queues/{name}/jobs` |
