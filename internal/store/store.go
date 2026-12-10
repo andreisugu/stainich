@@ -715,10 +715,6 @@ var schemaStatements = []string{
 		updated_at TEXT NOT NULL
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_memories_owner_date ON memories(owner_id, memory_at)`,
-	// Sync reads these two ordered by update_id, which is what justifies the
-	// index the first version of asset_metadata deliberately went without.
-	`CREATE INDEX IF NOT EXISTS idx_asset_metadata_update ON asset_metadata(update_id)`,
-	`CREATE INDEX IF NOT EXISTS idx_memories_update ON memories(owner_id, update_id)`,
 	`CREATE TABLE IF NOT EXISTS memory_assets (
 		memory_id TEXT NOT NULL,
 		asset_id  TEXT NOT NULL,
@@ -751,6 +747,17 @@ func (s *Store) migrate() error {
 	}
 	if err := s.ensureColumn("memories", "update_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
+	}
+	// These indexes read columns the ALTER above may have just added, so they
+	// cannot live in schemaStatements: on an older database that would create the
+	// index before the column exists and kill the service on start.
+	for _, stmt := range []string{
+		`CREATE INDEX IF NOT EXISTS idx_asset_metadata_update ON asset_metadata(update_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_memories_update ON memories(owner_id, update_id)`,
+	} {
+		if _, err := s.db.Exec(stmt); err != nil {
+			return fmt.Errorf("store: migrate index: %w", err)
+		}
 	}
 	if err := s.ensureColumn("sessions", "is_elevated", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
