@@ -34,6 +34,7 @@
     searchTimer: null,
     lightbox: { open: false, items: [], index: 0 },
     slideshow: { active: false, timer: null },
+    zoom: { scale: 1, x: 0, y: 0, dragging: false, startX: 0, startY: 0, pointers: {}, pinchDist: 0 },
     lb: null,
     activeModal: null,
     uploading: false
@@ -836,6 +837,7 @@
 
     var touchStart = null;
     stage.addEventListener('touchstart', function (e) {
+      if (state.zoom.scale > 1) { touchStart = null; return; }
       if (e.touches.length !== 1 || e.target.closest('video')) { touchStart = null; return; }
       touchStart = { x: e.touches[0].clientX, y: e.touches[0].clientY };
     }, { passive: true });
@@ -849,6 +851,13 @@
         if (dx < 0) lightboxStep(1); else lightboxStep(-1);
       }
     }, { passive: true });
+
+    media.addEventListener('wheel', onLightboxWheel, { passive: false });
+    media.addEventListener('dblclick', onLightboxDoubleClick);
+    media.addEventListener('pointerdown', onLightboxPointerDown);
+    media.addEventListener('pointermove', onLightboxPointerMove);
+    media.addEventListener('pointerup', onLightboxPointerUp);
+    media.addEventListener('pointercancel', onLightboxPointerUp);
 
     state.lb = {
       root: root, title: title, subtitle: subtitle, fav: fav, zoom: zoom,
@@ -884,6 +893,7 @@
 
   function closeLightbox() {
     if (state.slideshow.timer) stopSlideshow();
+    resetZoom(false);
     if (!state.lb) { state.lightbox.open = false; return; }
     state.lb.media.replaceChildren();
     state.lb.root.hidden = true;
@@ -945,6 +955,7 @@
     lb.title.textContent = filenameOf(asset);
     lb.subtitle.textContent = formatDateTime(assetDate(asset)) + ' · ' + (state.lightbox.index + 1) + ' / ' + state.lightbox.items.length;
     lb.media.replaceChildren();
+    resetZoom(false);
     lb.zoom.classList.remove('active');
 
     if (asset.type === 'VIDEO') {
@@ -971,8 +982,6 @@
       img.alt = filenameOf(asset);
       img.decoding = 'async';
       img.setAttribute('aria-hidden', 'true');
-      img.addEventListener('click', toggleZoom);
-      base.addEventListener('click', toggleZoom);
       img.addEventListener('load', function () {
         if (img.isConnected) img.classList.add('loaded');
       });
@@ -1014,11 +1023,141 @@
     }
   }
 
-  function toggleZoom() {
+  var ZOOM_MAX = 4;
+
+  function clampZoomPan() {
+    var media = state.lb && state.lb.media;
+    if (!media) return;
+    var rect = media.getBoundingClientRect();
+    var maxX = rect.width * (state.zoom.scale - 1) / 2 + 24;
+    var maxY = rect.height * (state.zoom.scale - 1) / 2 + 24;
+    state.zoom.x = Math.max(-maxX, Math.min(maxX, state.zoom.x));
+    state.zoom.y = Math.max(-maxY, Math.min(maxY, state.zoom.y));
+  }
+
+  function applyZoom(animate) {
     var wrap = state.lb && state.lb.media.querySelector('.lb-img-wrap');
     if (!wrap) return;
-    wrap.classList.toggle('zoomed');
-    if (state.lb) state.lb.zoom.classList.toggle('active', wrap.classList.contains('zoomed'));
+    wrap.style.transition = animate ? 'transform .18s ease' : 'none';
+    if (animate) { void wrap.offsetWidth; }
+    wrap.style.transform = 'translate(' + state.zoom.x + 'px, ' + state.zoom.y + 'px) scale(' + state.zoom.scale + ')';
+    var zoomed = state.zoom.scale > 1.01;
+    wrap.classList.toggle('zoomed', zoomed);
+    if (state.lb) state.lb.zoom.classList.toggle('active', zoomed);
+  }
+
+  function zoomAt(next, clientX, clientY, animate) {
+    var media = state.lb && state.lb.media;
+    if (!media) return;
+    var rect = media.getBoundingClientRect();
+    var px = clientX - (rect.left + rect.width / 2);
+    var py = clientY - (rect.top + rect.height / 2);
+    var old = state.zoom.scale;
+    var scale = Math.max(1, Math.min(ZOOM_MAX, next));
+    if (scale === old) return;
+    var ratio = scale / old;
+    state.zoom.x = px - (px - state.zoom.x) * ratio;
+    state.zoom.y = py - (py - state.zoom.y) * ratio;
+    state.zoom.scale = scale;
+    if (scale === 1) { state.zoom.x = 0; state.zoom.y = 0; }
+    clampZoomPan();
+    applyZoom(!!animate);
+  }
+
+  function zoomCentered(next, animate) {
+    var media = state.lb && state.lb.media;
+    if (!media) return;
+    var rect = media.getBoundingClientRect();
+    zoomAt(next, rect.left + rect.width / 2, rect.top + rect.height / 2, animate);
+  }
+
+  function resetZoom(animate) {
+    state.zoom.scale = 1;
+    state.zoom.x = 0;
+    state.zoom.y = 0;
+    state.zoom.pointers = {};
+    state.zoom.dragging = false;
+    state.zoom.pinchDist = 0;
+    var wrap = state.lb && state.lb.media.querySelector('.lb-img-wrap');
+    if (wrap) wrap.classList.remove('grabbing');
+    applyZoom(!!animate);
+  }
+
+  function toggleZoom() {
+    if (!state.lightbox.open || !state.lb || state.lb.media.querySelector('video')) return;
+    zoomCentered(state.zoom.scale > 1.01 ? 1 : 2, true);
+  }
+
+  function onLightboxWheel(e) {
+    if (!state.lightbox.open || !state.lb || state.lb.media.querySelector('video')) return;
+    e.preventDefault();
+    zoomAt(state.zoom.scale * (e.deltaY < 0 ? 1.18 : 1 / 1.18), e.clientX, e.clientY, false);
+  }
+
+  function onLightboxDoubleClick(e) {
+    if (!state.lightbox.open || !state.lb || state.lb.media.querySelector('video')) return;
+    e.preventDefault();
+    zoomAt(state.zoom.scale > 1.01 ? 1 : 2, e.clientX, e.clientY, true);
+  }
+
+  function onLightboxPointerDown(e) {
+    if (!state.lightbox.open || !state.lb || state.zoom.scale <= 1 || state.lb.media.querySelector('video')) return;
+    if (e.target.closest('.lb-nav, .lb-tools, .lb-bar')) return;
+    state.zoom.pointers[e.pointerId] = { x: e.clientX, y: e.clientY };
+    var ids = Object.keys(state.zoom.pointers);
+    var wrap = state.lb.media.querySelector('.lb-img-wrap');
+    if (ids.length === 1) {
+      state.zoom.dragging = true;
+      state.zoom.startX = e.clientX - state.zoom.x;
+      state.zoom.startY = e.clientY - state.zoom.y;
+      if (wrap && wrap.setPointerCapture) { try { wrap.setPointerCapture(e.pointerId); } catch (_) {} }
+      if (wrap) wrap.classList.add('grabbing');
+    } else if (ids.length === 2) {
+      var a = state.zoom.pointers[ids[0]], b = state.zoom.pointers[ids[1]];
+      state.zoom.pinchDist = Math.hypot(a.x - b.x, a.y - b.y);
+      state.zoom.dragging = false;
+    }
+    e.preventDefault();
+  }
+
+  function onLightboxPointerMove(e) {
+    var p = state.zoom.pointers[e.pointerId];
+    if (!p) return;
+    p.x = e.clientX;
+    p.y = e.clientY;
+    var ids = Object.keys(state.zoom.pointers);
+    if (ids.length >= 2) {
+      var a = state.zoom.pointers[ids[0]], b = state.zoom.pointers[ids[1]];
+      var dist = Math.hypot(a.x - b.x, a.y - b.y);
+      if (state.zoom.pinchDist > 0 && dist > 0) {
+        zoomAt(state.zoom.scale * dist / state.zoom.pinchDist, (a.x + b.x) / 2, (a.y + b.y) / 2, false);
+      }
+      state.zoom.pinchDist = dist;
+    } else if (state.zoom.dragging) {
+      state.zoom.x = e.clientX - state.zoom.startX;
+      state.zoom.y = e.clientY - state.zoom.startY;
+      clampZoomPan();
+      applyZoom(false);
+    }
+    e.preventDefault();
+  }
+
+  function onLightboxPointerUp(e) {
+    if (!state.zoom.pointers[e.pointerId]) return;
+    delete state.zoom.pointers[e.pointerId];
+    var ids = Object.keys(state.zoom.pointers);
+    var wrap = state.lb && state.lb.media.querySelector('.lb-img-wrap');
+    if (wrap && wrap.releasePointerCapture) { try { wrap.releasePointerCapture(e.pointerId); } catch (_) {} }
+    if (ids.length) {
+      var p = state.zoom.pointers[ids[0]];
+      state.zoom.dragging = true;
+      state.zoom.startX = p.x - state.zoom.x;
+      state.zoom.startY = p.y - state.zoom.y;
+    } else {
+      state.zoom.dragging = false;
+      state.zoom.pinchDist = 0;
+      if (wrap) wrap.classList.remove('grabbing');
+    }
   }
 
   function toggleInfo() {
@@ -2578,6 +2717,9 @@
       else if (e.key === 'i' || e.key === 'I') toggleInfo();
       else if (e.key === 'z' || e.key === 'Z') { if (!state.lb.zoom.hidden) { e.preventDefault(); toggleZoom(); } }
       else if (e.key === 'p' || e.key === 'P') { e.preventDefault(); toggleSlideshow(); }
+      else if (e.key === '+' || e.key === '=') { e.preventDefault(); zoomCentered(state.zoom.scale * 1.25, true); }
+      else if (e.key === '-' || e.key === '_') { e.preventDefault(); zoomCentered(state.zoom.scale / 1.25, true); }
+      else if (e.key === '0') { e.preventDefault(); resetZoom(true); }
     });
     window.addEventListener('popstate', route);
   }
