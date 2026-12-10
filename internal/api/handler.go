@@ -170,6 +170,7 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("GET /api/admin/database-backups", h.handleListDatabaseBackups)
 	mux.HandleFunc("DELETE /api/admin/database-backups", h.handleDeleteDatabaseBackups)
 	mux.HandleFunc("GET /api/admin/database-backups/{filename}", h.handleDownloadDatabaseBackup)
+	mux.HandleFunc("POST /api/admin/database-backups/upload", h.handleUploadDatabaseBackup)
 	mux.HandleFunc("POST /api/admin/users", h.handleAdminCreateUser)
 	mux.HandleFunc("PUT /api/admin/users/{id}", h.handleAdminUpdateUser)
 	mux.HandleFunc("DELETE /api/admin/users/{id}", h.handleAdminDeleteUser)
