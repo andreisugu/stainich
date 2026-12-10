@@ -7,14 +7,17 @@ diff or a live request, not from reading feature lists.
 Measured on 2026-12-10 against the v3.4.2 OpenAPI document (the same version
 `/api/server/version` reports).
 
-**Current state: 171 of 287 operations implemented, 141 missing.**
+**Current state: 175 routes registered, covering 177 of the 287 operations in
+the spec; 135 are missing.**
 When this document was first written the numbers were 126 and 186. Every
 operation closed since then is listed under "Closed since the first measurement";
 the per-area remainder is the appendix below.
 
 ## How this was measured
 
-1. PicLite's routes, straight from the mux: 171 operations.
+1. PicLite's routes, straight from the mux: 175 patterns. Four metadata
+   operations are served through two dispatcher patterns, so the pattern count
+   is two lower than the operation count.
 2. Baseline: 287 operations in the v3.4.2 spec (`open-api/immich-openapi-specs.json`
    at tag `v3.4.2` of the upstream repo; the vendored DTOs live in
    [`immich-v3.4.2-ref/`](immich-v3.4.2-ref/)).
@@ -67,14 +70,20 @@ Each item was implemented, tested and then probed live against a scratch library
 | Activities | 4 | Album comments and likes; a repeated like is idempotent. |
 | API keys | 4 | Detail, rename, rotation (old secret stops working) and `/me`. |
 | Sessions | 3 | Child session for casting (returns a working token), the pending-sync flag stored as sent, and locking a session by id. |
+| Asset metadata | 6 | Key-value pairs per asset: upsert one or many, read one or all, delete by key, bulk delete. Values are JSON objects, stored and returned as such. |
+
+Asset metadata is served over the API but not streamed: `AssetMetadataV1` is
+acknowledged by the sync endpoint and never emitted, so metadata set on one
+device stays invisible to another device that re-syncs. Closing that needs a
+case in `streamSyncType` plus delete tombstones in `sync_deletes`; the table
+already carries `update_id` for it, and the index is deliberately absent until
+then because nothing reads it yet.
 
 ## Still missing, in the order I would take them
 
-1. **Asset metadata writes** (6): changing date, description and location. Needs
-   careful EXIF column handling, which is the reason it is not a one-liner.
-2. **Memories writes** (7) and **shared-link edits** (4): both are CRUD on tables
+1. **Memories writes** (7) and **shared-link edits** (4): both are CRUD on tables
    that already exist; mechanical but not free.
-3. **People curation** (5): `PUT /people/{id}/reassign` to move faces between
+2. **People curation** (5): `PUT /people/{id}/reassign` to move faces between
    people, `/people/users` to share one, and `DELETE /people` for several at once.
    Reassign is the only one with a screen behind it.
 
@@ -97,7 +106,7 @@ Each item was implemented, tested and then probed live against a scratch library
 | Area | Missing operations | Endpoints |
 |---|---|---|
 | `admin` | 28 | `POST /admin/auth/unlink-all`<br>`GET /admin/config`<br>`PUT /admin/config`<br>`GET /admin/config/defaults`<br>`DELETE /admin/database-backups`<br>`GET /admin/database-backups`<br>`POST /admin/database-backups/start-restore`<br>`POST /admin/database-backups/upload`<br>`GET /admin/database-backups/{filename}`<br>`GET /admin/integrity/report`<br>`DELETE /admin/integrity/report/{id}`<br>`GET /admin/integrity/report/{id}/file`<br>`GET /admin/integrity/report/{type}/csv`<br>`GET /admin/integrity/summary`<br>`POST /admin/maintenance`<br>`GET /admin/maintenance/detect-install`<br>`POST /admin/maintenance/login`<br>`GET /admin/maintenance/status`<br>`POST /admin/notifications`<br>`POST /admin/notifications/templates/{name}`<br>`POST /admin/notifications/test-email`<br>`GET /admin/users/{id}`<br>`GET /admin/users/{id}/calendar-heatmap`<br>`GET /admin/users/{id}/preferences`<br>`PUT /admin/users/{id}/preferences`<br>`POST /admin/users/{id}/restore`<br>`GET /admin/users/{id}/sessions`<br>`GET /admin/users/{id}/statistics` |
-| `assets` | 19 | `PUT /assets/copy`<br>`POST /assets/jobs`<br>`DELETE /assets/metadata`<br>`PUT /assets/metadata`<br>`DELETE /assets/{id}/edits`<br>`GET /assets/{id}/edits`<br>`PUT /assets/{id}/edits`<br>`GET /assets/{id}/metadata`<br>`PUT /assets/{id}/metadata`<br>`DELETE /assets/{id}/metadata/{key}`<br>`GET /assets/{id}/metadata/{key}`<br>`GET /assets/{id}/ocr`<br>`GET /assets/{id}/original`<br>`GET /assets/{id}/thumbnail`<br>`GET /assets/{id}/video/playback`<br>`GET /assets/{id}/video/stream/main.m3u8`<br>`DELETE /assets/{id}/video/stream/{sessionId}`<br>`GET /assets/{id}/video/stream/{sessionId}/{variantIndex}/playlist.m3u8`<br>`GET /assets/{id}/video/stream/{sessionId}/{variantIndex}/{filename}` |
+| `assets` | 13 | `PUT /assets/copy`<br>`POST /assets/jobs`<br>`DELETE /assets/{id}/edits`<br>`GET /assets/{id}/edits`<br>`PUT /assets/{id}/edits`<br>`GET /assets/{id}/ocr`<br>`GET /assets/{id}/original`<br>`GET /assets/{id}/thumbnail`<br>`GET /assets/{id}/video/playback`<br>`GET /assets/{id}/video/stream/main.m3u8`<br>`DELETE /assets/{id}/video/stream/{sessionId}`<br>`GET /assets/{id}/video/stream/{sessionId}/{variantIndex}/playlist.m3u8`<br>`GET /assets/{id}/video/stream/{sessionId}/{variantIndex}/{filename}` |
 | `cluster-groups` | 8 | `GET /cluster-groups/requests`<br>`DELETE /cluster-groups/requests/{id}`<br>`POST /cluster-groups/requests/{id}/accept`<br>`POST /cluster-groups/{id}/leave`<br>`POST /cluster-groups/{id}/regenerate-people`<br>`GET /cluster-groups/{id}/requests`<br>`PUT /cluster-groups/{id}/requests`<br>`GET /cluster-groups/{id}/users` |
 | `passkeys` | 8 | `GET /passkeys`<br>`POST /passkeys/authentication/finish`<br>`POST /passkeys/authentication/start`<br>`POST /passkeys/registration/finish`<br>`POST /passkeys/registration/start`<br>`DELETE /passkeys/{id}`<br>`GET /passkeys/{id}`<br>`PATCH /passkeys/{id}` |
 | `workflows` | 8 | `GET /workflows`<br>`POST /workflows`<br>`GET /workflows/triggers`<br>`DELETE /workflows/{id}`<br>`GET /workflows/{id}`<br>`PUT /workflows/{id}`<br>`GET /workflows/{id}/logs`<br>`GET /workflows/{id}/share` |
