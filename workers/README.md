@@ -237,3 +237,40 @@ decode and resize images.
 
 Only 512-d floats reach the server, so any ViT-B/32 export works; override the
 URLs (or `CLIP_IMAGE_MODEL_URL` etc.) to use a different one.
+
+### The other workers on Colab
+
+All three workers self-bootstrap (pip install, then re-exec, guarded against a
+loop), so a fresh VM needs nothing staged:
+
+| Type | Script | Needs | Flags that matter |
+|---|---|---|---|
+| `clip` | `workers/clip/worker.py` | 150 MiB encoders (default URLs) | `--drain`, `--poll 2` |
+| `ocr` | `workers/ocr/worker.py` | `rapidocr-onnxruntime` only (bundles ~15 MB of models) | `--drain` |
+| `face` | `workers/face/worker.py` | YuNet (default URL, ~230 KB) | `--mode detect --drain` |
+| `face-embed` | same script | ArcFace 512-d ONNX (**no default**: those weights are not redistributable) | `--mode embed --embed-model-url <url> --drain` |
+
+Measured on real Colab runtimes: OCR installed in ~8 s and read an invoice image
+correctly; face detect fetched YuNet and found 3 faces in 3 s. Running them needs
+the mesh-VPN session form, because the trigger uploads more than one file:
+
+```sh
+colab new --session piclite-ocr                       # no --gpu: OCR is CPU work
+colab upload -s piclite-ocr <join key>   /content/.vpnkey
+colab upload -s piclite-ocr <worker key> /content/.workerkey
+colab upload -s piclite-ocr workers/ocr/worker.py /content/ocr_worker.py
+colab exec -s piclite-ocr -f <join script> --timeout 0 \
+  --env PICLITE_URL=<private url> --env WORKER=/content/ocr_worker.py \
+  --env WORKER_KEY_FILE=/content/.workerkey --env VPN_KEY_FILE=/content/.vpnkey \
+  --env 'WORKER_ARGS=--drain --poll 1'
+colab stop -s piclite-ocr
+```
+
+`ondemand.py` arms this same shape for a fixed `--colab-script`; point it at the
+worker for the `--type` you want to drive (`--type ocr --colab-script
+workers/ocr/worker.py`, etc.). Only the CLIP worker needs the GPU.
+
+One thing to know before re-running face jobs: landmarks stored by older builds
+are wrong (see the commit that fixed absolute YuNet coordinates), so a `face`
+backfill must run again for embeddings to be meaningful. Re-queueing now works,
+which is what the `applied` fix in the store unlocked.
