@@ -78,6 +78,9 @@ def colab_vpn_command(prefix, args, session):
     world-readable on the VM and may end up in the CLI's own logs. The join script
     stays outside this tree because it is deployment-specific.
     """
+    # --drain is what makes a woken session release itself; only add it when the
+    # operator's own args do not already carry it.
+    worker_args = args.colab_args if "--drain" in args.colab_args else f"--drain {args.colab_args}"
     steps = [
         [*prefix, "new", *(["--gpu", args.colab_gpu] if args.colab_gpu else []),
          "--session", session],
@@ -89,7 +92,7 @@ def colab_vpn_command(prefix, args, session):
          "--env", "WORKER=/content/worker.py",
          "--env", "WORKER_KEY_FILE=/content/.workerkey",
          "--env", "VPN_KEY_FILE=/content/.vpnkey",
-         "--env", f"WORKER_ARGS=--drain {args.colab_args}"],
+         "--env", f"WORKER_ARGS={worker_args}"],
     ]
     pipeline = " && ".join(shlex.join(step) for step in steps)
     release = shlex.join([*prefix, "stop", "-s", session])
