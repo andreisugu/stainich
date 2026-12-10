@@ -7,15 +7,15 @@ diff or a live request, not from reading feature lists.
 Measured on 2026-12-10 against the v3.4.2 OpenAPI document (the same version
 `/api/server/version` reports).
 
-**Current state: 193 routes registered, covering 195 of the 287 operations in
-the spec; 117 are missing.**
+**Current state: 202 routes registered, covering 204 of the 287 operations in
+the spec; 108 are missing.**
 When this document was first written the numbers were 126 and 186. Every
 operation closed since then is listed under "Closed since the first measurement";
 the per-area remainder is the appendix below.
 
 ## How this was measured
 
-1. PicLite's routes, straight from the mux: 193 patterns. Four metadata
+1. PicLite's routes, straight from the mux: 202 patterns. Four metadata
    operations are served through two dispatcher patterns, so the pattern count
    is two lower than the operation count.
 2. Baseline: 287 operations in the v3.4.2 spec (`open-api/immich-openapi-specs.json`
@@ -75,6 +75,9 @@ Each item was implemented, tested and then probed live against a scratch library
 | Memories | 7 | Create, read, edit and delete, a total count, and asset membership. Stored memories are appended to the list beside the synthesised on-this-day groups, so a created memory appears where it was created from. |
 | Asset extras | 2 | OCR text read (one entry per detected line) and the manual job enqueue, which accepts `refresh-faces` and refuses names this queue cannot run. |
 | People curation | 5 | Reassign faces to another person, bulk delete, and the sharing rows behind `/people/users` (stored, not enforced; this is a one-user box). |
+| Large-file search | 1 | `POST /search/large-assets` returns the owner's assets over 100 MiB, largest first, from the size column the usage index already covers. |
+| Map, downloads, heatmap | 3 | Album map markers (from stored coordinates), the download size estimate, and a year of per-day counts. |
+| Queues | 5 | List, inspect, pause, empty and list jobs per queue. Pausing is enforced in the claim path, not just reported. |
 
 Asset metadata and memories now stream: `AssetMetadataV1`, `MemoriesV1`/`V2`
 and `MemoryToAssetsV1` are emitted in checkpoint order, and removals leave
@@ -115,21 +118,19 @@ Nothing left in this tier. What remains is the block below, deliberately skipped
 | `workflows` | 8 | `GET /workflows`<br>`POST /workflows`<br>`GET /workflows/triggers`<br>`DELETE /workflows/{id}`<br>`GET /workflows/{id}`<br>`PUT /workflows/{id}`<br>`GET /workflows/{id}/logs`<br>`GET /workflows/{id}/share` |
 | `libraries` | 7 | `POST /libraries`<br>`DELETE /libraries/{id}`<br>`GET /libraries/{id}`<br>`PUT /libraries/{id}`<br>`POST /libraries/{id}/scan`<br>`GET /libraries/{id}/statistics`<br>`POST /libraries/{id}/validate` |
 | `oauth` | 5 | `POST /oauth/backchannel-logout`<br>`POST /oauth/callback`<br>`POST /oauth/link`<br>`GET /oauth/mobile-redirect`<br>`POST /oauth/unlink` |
-| `queues` | 5 | `GET /queues`<br>`GET /queues/{name}`<br>`PUT /queues/{name}`<br>`DELETE /queues/{name}/jobs`<br>`GET /queues/{name}/jobs` |
 | `asset-files` | 4 | `GET /asset-files`<br>`DELETE /asset-files/{id}`<br>`GET /asset-files/{id}`<br>`GET /asset-files/{id}/download` |
 | `faces` | 4 | `GET /faces`<br>`POST /faces`<br>`DELETE /faces/{id}`<br>`PUT /faces/{id}` |
 | `plugins` | 4 | `GET /plugins`<br>`GET /plugins/methods`<br>`GET /plugins/templates`<br>`GET /plugins/{id}` |
-| `users` | 4 | `GET /users/me/calendar-heatmap`<br>`DELETE /users/me/license`<br>`PUT /users/me/license`<br>`DELETE /users/me/onboarding` |
+| `users` | 3 | `DELETE /users/me/license`<br>`PUT /users/me/license`<br>`DELETE /users/me/onboarding` |
 | `jobs` | 3 | `GET /jobs`<br>`POST /jobs`<br>`PUT /jobs/{name}` |
 | `server` | 3 | `DELETE /server/license`<br>`GET /server/license`<br>`PUT /server/license` |
 | `system-config` | 3 | `PUT /system-config`<br>`GET /system-config/defaults`<br>`GET /system-config/storage-template-options` |
-| `albums` | 2 | `GET /albums/{id}/map-markers`<br>`PUT /albums/{id}/user/{userId}` |
+| `albums` | 1 | `PUT /albums/{id}/user/{userId}` |
 | `config` | 2 | `GET /config`<br>`GET /config/defaults` |
-| `download` | 2 | `POST /download/archive`<br>`POST /download/info` |
+| `download` | 1 | `POST /download/archive` |
 | `public` | 2 | `GET /public/config`<br>`GET /public/config/defaults` |
 | `system-metadata` | 2 | `GET /system-metadata/reverse-geocoding-state`<br>`GET /system-metadata/version-check-state` |
 | `map` | 1 | `GET /map/reverse-geocode` |
-| `search` | 1 | `POST /search/large-assets` |
 
 Counts are per operation, not per path. Read this with the two traps above in
 mind.

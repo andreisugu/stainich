@@ -117,6 +117,7 @@ func (h *Handler) registerRoutes() {
 
 	// ---- Users ----
 	mux.HandleFunc("GET /api/users/me", h.handleGetMyUser)
+	mux.HandleFunc("GET /api/users/me/calendar-heatmap", h.handleCalendarHeatmap)
 	mux.HandleFunc("PUT /api/users/me", h.handleUpdateMyUser)
 	mux.HandleFunc("GET /api/users/me/preferences", h.handleGetMyPreferences)
 	mux.HandleFunc("PUT /api/users/me/preferences", h.handlePutMyPreferences)
@@ -223,6 +224,7 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("GET /api/albums/statistics", h.handleAlbumStatistics)
 	mux.HandleFunc("PUT /api/albums/assets", h.handleBulkAddAlbumsAssets)
 	mux.HandleFunc("GET /api/albums/{id}", h.handleGetAlbum)
+	mux.HandleFunc("GET /api/albums/{id}/map-markers", h.handleAlbumMapMarkers)
 	mux.HandleFunc("PATCH /api/albums/{id}", h.handleUpdateAlbum)
 	mux.HandleFunc("DELETE /api/albums/{id}", h.handleDeleteAlbum)
 	mux.HandleFunc("PUT /api/albums/{id}/assets", h.handleAddAlbumAssets)
@@ -238,6 +240,14 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("GET /api/jobs/status", h.handleJobStatus)
 	mux.HandleFunc("GET /api/jobs/depth", h.handleJobDepth)
 	mux.HandleFunc("GET /api/jobs/stats", h.handleJobStats)
+
+	// ---- Queues and download estimates ----
+	mux.HandleFunc("GET /api/queues", h.handleListQueues)
+	mux.HandleFunc("GET /api/queues/{name}", h.handleGetQueue)
+	mux.HandleFunc("PUT /api/queues/{name}", h.handleUpdateQueue)
+	mux.HandleFunc("GET /api/queues/{name}/jobs", h.handleQueueJobs)
+	mux.HandleFunc("DELETE /api/queues/{name}/jobs", h.handleEmptyQueue)
+	mux.HandleFunc("POST /api/download/info", h.handleDownloadInfo)
 	mux.HandleFunc("GET /api/jobs/{id}/image", h.handleJobImage)
 	mux.HandleFunc("GET /api/jobs/{id}/faces", h.handleJobFaces)
 	mux.HandleFunc("GET /api/jobs/{id}", h.handleJobDetail)
@@ -249,6 +259,7 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("POST /api/search/smart", h.handleSearchSmart)
 	mux.HandleFunc("GET /api/search/person", h.handleSearchPerson)
 	mux.HandleFunc("POST /api/search/random", h.handleSearchRandom)
+	mux.HandleFunc("POST /api/search/large-assets", h.handleLargeAssets)
 	mux.HandleFunc("GET /api/search/explore", h.handleSearchExplore)
 	mux.HandleFunc("GET /api/search/cities", h.handleSearchCities)
 	mux.HandleFunc("GET /api/search/places", h.handleSearchPlaces)

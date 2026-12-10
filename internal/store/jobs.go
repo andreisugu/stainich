@@ -97,9 +97,34 @@ func (s *Store) ClaimJobs(workerID string, types []string, limit, leaseSeconds i
 
 	typeFilter := ""
 	args := []any{workerID, claimToken, lease, ts(now), ts(now)}
+	// A paused queue hands out nothing. Pausing during a big import is the whole
+	// point of the queue controls, so claims have to honour it.
+	pausedTypes := s.QueuePausedNames()
+	if len(pausedTypes) > 0 && len(types) > 0 {
+		keep := make([]string, 0, len(types))
+		for _, t := range types {
+			skip := false
+			for _, p := range pausedTypes {
+				if p == t {
+					skip = true
+					break
+				}
+			}
+			if !skip {
+				keep = append(keep, t)
+			}
+		}
+		types = keep
+		if len(types) == 0 {
+			return []Job{}, nil
+		}
+	}
 	if len(types) > 0 {
 		typeFilter = " AND type IN (" + placeholders(len(types)) + ")"
 		args = append(args, stringArgs(types)...)
+	} else if len(pausedTypes) > 0 {
+		typeFilter = " AND type NOT IN (" + placeholders(len(pausedTypes)) + ")"
+		args = append(args, stringArgs(pausedTypes)...)
 	}
 	args = append(args, limit)
 	rows, err := s.db.Query(`UPDATE jobs SET
