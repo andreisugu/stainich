@@ -553,6 +553,26 @@ var schemaStatements = []string{
 		updated_at TEXT NOT NULL
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_person_embeddings_owner ON person_embeddings(owner_id)`,
+	// Tags: one row per owned tag plus its asset links. value is the lowercased
+	// name, which is what Immich treats as the unique key per owner.
+	`CREATE TABLE IF NOT EXISTS tags (
+		id         TEXT PRIMARY KEY,
+		owner_id   TEXT NOT NULL,
+		name       TEXT NOT NULL,
+		value      TEXT NOT NULL,
+		color      TEXT NOT NULL DEFAULT '',
+		parent_id  TEXT,
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL,
+		update_id  TEXT NOT NULL
+	)`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS idx_tags_owner_value ON tags(owner_id, value)`,
+	`CREATE TABLE IF NOT EXISTS tag_asset (
+		tag_id   TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+		asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+		PRIMARY KEY (tag_id, asset_id)
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_tag_asset_asset ON tag_asset(asset_id)`,
 	// OCR text (searchable through assets_fts) and CLIP embeddings for smart
 	// search. Both are worker output; the server only stores and ranks.
 	`CREATE TABLE IF NOT EXISTS asset_ocr (
