@@ -329,6 +329,7 @@ func TestImmichV342MobileConformance(t *testing.T) {
 		UploadPrefix:      "immich/library",
 		StreamBaseURL:     "https://media.example.com/stream",
 		LANStreamBaseURL:  "https://lan.media.example.com/stream",
+		TrustedProxies:    []string{"127.0.0.1/32"},
 		StreamTTLSeconds:  21600,
 		DefaultStreamMode: "auto",
 	}

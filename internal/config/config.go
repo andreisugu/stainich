@@ -64,6 +64,10 @@ type Config struct {
 	PublicURL         string          `yaml:"public_url"`
 	ServerName        string          `yaml:"server_name"`
 	DataDir           string          `yaml:"data_dir"`
+	// TrustedProxies lists the addresses (an IP or a CIDR) allowed to speak for
+	// the visitor through X-Forwarded-For. Empty means nothing is trusted and
+	// the header is ignored, which is right when clients reach PicLite directly.
+	TrustedProxies []string `yaml:"trusted_proxies"`
 	SecretsFile       string          `yaml:"secrets_file"`
 	WebDAVBaseURL     string          `yaml:"webdav_base_url"`      // e.g. "https://nas.example.com"
 	StreamBaseURL     string          `yaml:"stream_base_url"`      // e.g. "https://media.example.com/stream"

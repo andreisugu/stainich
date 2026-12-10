@@ -63,7 +63,9 @@ and no external assets.
   from Immich are stored and served as metadata only. Upload deduplication is
   exact and checksum-based: the same bytes are never stored or transferred
   twice, and `duplicateDetection` is advertised so the app checks before
-  sending a re-backup. There is no `/api/duplicates` grouping endpoint.
+  sending a re-backup. `/api/duplicates` exists because the app calls it, but
+  the partial unique index makes a group of two live assets impossible, so it
+  answers with an empty list rather than pretending to find work.
 - **Password login only.** The version endpoint advertises feature level 1
   (`ServerFeatureLevel.Password` in Immich's terms). Passkeys are not
   implemented, so level 2 is never claimed; a regression test fails the build if
@@ -161,6 +163,9 @@ piclite user passwd    --config ... --email ... --password ...
 piclite user list      --config ...
 piclite apikey add     --config ... --email ... --name ...
 piclite backup         --config ... [--out /path/or/webdav/path]
+piclite migrate        --config ...
+piclite restore        [--config ... | --data-dir ...] [--file backup[.gz]]
+piclite apply-staged-restore [--data-dir ... | --config ...]
 piclite version
 ```
 
@@ -173,6 +178,16 @@ piclite version
   recovery.
 - `backup` takes a consistent SQLite snapshot (`VACUUM INTO`), gzips it, and
   writes it locally or uploads it to the WebDAV backup path.
+- `migrate` opens the database, applies the schema statements and exits. Use it
+  to check a config and a data directory before starting the service.
+- `restore` swaps a backup into place with the service stopped: it verifies the
+  file, keeps the outgoing database as `restore-backup-<time>.db`, clears
+  maintenance mode in the restored copy and exits. Without `--file` it takes the
+  newest dump in `<data_dir>/backups`; gzipped dumps are accepted.
+- `apply-staged-restore` is what the unit runs before `ExecStart`. It applies
+  `restore-pending.json`, which `POST /api/admin/database-restore` writes, and
+  exits non-zero if anything is wrong so the service never starts on a
+  half-applied database. With no marker armed it does nothing.
 
 ## Pointing the official Immich app at it
 
@@ -215,6 +230,8 @@ Wants=network-online.target
 [Service]
 User=piclite
 Group=piclite
+# Applies a staged restore before the database is opened; a no-op otherwise.
+ExecStartPre=/usr/local/bin/piclite apply-staged-restore --config /etc/piclite/config.yml
 ExecStart=/usr/local/bin/piclite serve --config /etc/piclite/config.yml
 Restart=on-failure
 RestartSec=3
@@ -240,11 +257,22 @@ default. Put it behind a reverse proxy that terminates TLS, forwards to
 biggest video. `public_url` must be the origin clients actually use, because
 URLs handed to the app are built from it.
 
+If that proxy is the only thing in front of PicLite, list it in
+`trusted_proxies`. The header is ignored from any other peer, because anyone can
+send `X-Forwarded-For`: without that list a remote caller could claim a LAN
+address and be handed the split-horizon stream URL. The chain is read
+right-to-left, skipping proxies you listed, so a visitor-chosen prefix cannot
+win.
+
 **SQLite.** WAL mode, one pooled connection, explicit `rows.Close()` before
 nested queries. Do not point a second process at the same database file. Back up
 with `piclite backup`, not by copying the file under a running server; the
-snapshot path is the supported one. To restore, stop the service, decompress the
-snapshot to `data_dir/piclite.db`, remove stale `-wal`/`-shm` files, start again.
+snapshot path is the supported one. To restore, stop the service and run
+`piclite restore --config /etc/piclite/config.yml`; it verifies the dump, keeps
+the database it replaces as `restore-backup-<time>.db`, clears maintenance mode
+in the restored copy and removes stale `-wal`/`-shm` files itself. A plain byte
+copy is not equivalent: the schema of a WAL database can live in the log, so a
+copy without it can be missing whole tables.
 
 **Thumbnails.** The cache is disposable: deleting `data_dir/thumbs` costs CPU to
 regenerate and nothing else. `thumb_cache_max_gb` is a soft limit, not an

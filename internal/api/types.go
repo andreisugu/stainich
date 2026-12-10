@@ -8,7 +8,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -55,6 +54,7 @@ type Deps struct {
 // Handler serves all Immich v3.4.2 /api/* endpoints and delegates non-API paths
 // to the embedded Web UI.
 type Handler struct {
+	trustedProxies []*net.IPNet
 	maintMode   atomic.Int32
 	maintLoaded atomic.Int32
 	cfg         *config.Config
@@ -148,7 +148,7 @@ func avatarColorOrDefault(c string) string {
 // streamBaseForRequest picks the split-horizon LAN stream URL when the client
 // connects from a private RFC1918 LAN IP, otherwise the public/default base.
 func (h *Handler) streamBaseForRequest(r *http.Request) string {
-	if h.cfg != nil && h.cfg.LANStreamBaseURL != "" && isLANRequest(r) {
+	if h.cfg != nil && h.cfg.LANStreamBaseURL != "" && h.isLANRequest(r) {
 		return h.cfg.LANStreamBaseURL
 	}
 	if h.cfg != nil {
@@ -157,37 +157,6 @@ func (h *Handler) streamBaseForRequest(r *http.Request) string {
 	return ""
 }
 
-func isLANRequest(r *http.Request) bool {
-	candidates := []string{
-		strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-For"), ",")[0]),
-		strings.TrimSpace(r.Header.Get("X-Real-IP")),
-		r.RemoteAddr,
-	}
-	for _, raw := range candidates {
-		if raw == "" {
-			continue
-		}
-		host := raw
-		if h, _, err := net.SplitHostPort(raw); err == nil {
-			host = h
-		}
-		ip := net.ParseIP(host)
-		if ip == nil {
-			continue
-		}
-		if ip4 := ip.To4(); ip4 != nil {
-			// Private LAN ranges 192.168.0.0/16 and 10.0.0.0/8. CGNAT
-			// (100.64.0.0/10) and loopback are not treated as LAN.
-			if ip4[0] == 192 && ip4[1] == 168 {
-				return true
-			}
-			if ip4[0] == 10 {
-				return true
-			}
-		}
-	}
-	return false
-}
 
 // ---- Shared Immich v3.4.2 DTO converters ----
 

@@ -58,6 +58,12 @@ func main() {
 		err = runAPIKey(os.Args[2:])
 	case "backup":
 		err = runBackup(os.Args[2:])
+	case "migrate":
+		err = runMigrate(os.Args[2:])
+	case "restore":
+		err = runRestore(os.Args[2:])
+	case "apply-staged-restore":
+		err = runApplyStagedRestore(os.Args[2:])
 	case "version", "-version", "--version":
 		fmt.Println(versionLine())
 	case "help", "-h", "--help":
@@ -91,6 +97,9 @@ Usage:
   piclite user list      --config ...
   piclite apikey add     --config ... --email ... --name ...
   piclite backup         --config ... [--secrets ...] [--out /path/or/webdav/path]
+  piclite migrate        --config ...
+  piclite restore        [--config ... | --data-dir ...] [--file /path/to/backup[.gz]]
+  piclite apply-staged-restore [--data-dir ... | --config ...]
   piclite version
 
 Notes:
@@ -100,6 +109,10 @@ Notes:
   --out /absolute/path, ./relative or ~/path writes a local file.
   Any other --out value (or an omitted --out) uploads to the WebDAV backup
   path from config.yml (default: backups/piclite.db.gz).
+  restore and apply-staged-restore replace the database file, so the service
+  must be stopped. apply-staged-restore applies restore-pending.json, which the
+  admin API writes; the unit runs it before ExecStart. --file defaults to the
+  newest backup in <data_dir>/backups and accepts gzipped dumps.
 `, versionLine())
 }
 

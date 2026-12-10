@@ -78,6 +78,9 @@ func New(deps Deps) *Handler {
 		webUI:   deps.WebUI,
 		mux:     newRouteMux(),
 	}
+	if deps.Config != nil {
+		h.trustedProxies = parseTrustedProxies(deps.Config.TrustedProxies)
+	}
 	h.registerRoutes()
 	return h
 }

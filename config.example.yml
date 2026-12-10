@@ -10,6 +10,14 @@ listen_addr: "127.0.0.1:2283"
 # Public origin clients use to reach the API.
 public_url: "https://photos.example.com"
 server_name: "PicLite"
+# Addresses (an IP or a CIDR, one per entry) allowed to speak for the visitor
+# through X-Forwarded-For. Empty means no proxy is trusted and the header is
+# ignored, which is right when clients reach PicLite directly. Behind a proxy,
+# list only the proxy itself, never a whole private range: every address in it
+# could then set the header. The chain is read right-to-left, so a visitor
+# cannot choose their own address by sending X-Forwarded-For.
+# trusted_proxies:
+#   - "127.0.0.1/32"
 
 # --- Storage ------------------------------------------------------------
 # Holds the SQLite database, the thumbnail cache and avatars.

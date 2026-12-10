@@ -2,9 +2,7 @@ package api
 
 import (
 	"compress/gzip"
-	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +11,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"chaonius/piclite/internal/restore"
 )
 
 // Restore is the one operation that cannot finish inside the process: SQLite
@@ -20,18 +20,13 @@ import (
 // a validated copy, writes a marker, and lets the unit's ExecStartPre hook swap it
 // on the next start. The endpoint says exactly that instead of pretending.
 
-const restoreMarkerName = "restore-pending.json"
-const restoreStagedName = "restore-staging.db"
+// The marker name, its shape and the validation that proves a staged file is a
+// piclite database live in internal/restore, because the CLI applies them and a
+// second copy on this side would drift from what the unit runs.
+const restoreMarkerName = restore.MarkerName
+const restoreStagedName = restore.StagedName
 
-type restoreMarker struct {
-	Backup      string `json:"backup"`
-	Staged      string `json:"staged"`
-	RequestedAt string `json:"requestedAt"`
-	RequestedBy string `json:"requestedBy"`
-	// ExpiresAt bounds how long the marker may sit armed. Without it a staged
-	// restore would apply at whatever unrelated restart came next, days later.
-	ExpiresAt string `json:"expiresAt"`
-}
+type restoreMarker = restore.Marker
 
 // w5RestoreWindow is how long a staged restore stays armed.
 const w5RestoreWindow = 30 * time.Minute
@@ -119,22 +114,9 @@ func (h *Handler) w5StageBackup(name string) (string, error) {
 		return "", err
 	}
 
-	db, err := sql.Open("sqlite", "file:"+staged+"?mode=ro")
-	if err != nil {
+	if err := restore.Validate(staged); err != nil {
 		_ = os.Remove(staged)
-		return "", fmt.Errorf("could not open the staged database: %w", err)
-	}
-	defer db.Close()
-	var check string
-	if err := db.QueryRow(`PRAGMA integrity_check`).Scan(&check); err != nil || !strings.EqualFold(check, "ok") {
-		_ = os.Remove(staged)
-		return "", fmt.Errorf("backup failed its integrity check: %s", check)
-	}
-	var tables int
-	if err := db.QueryRow(`SELECT count(*) FROM sqlite_master
-		WHERE type = 'table' AND name IN ('assets', 'users')`).Scan(&tables); err != nil || tables != 2 {
-		_ = os.Remove(staged)
-		return "", errors.New("backup does not look like a piclite database")
+		return "", err
 	}
 	return staged, nil
 }
