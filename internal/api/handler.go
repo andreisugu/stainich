@@ -196,6 +196,7 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("POST /api/assets", h.handleUploadAsset)
 	mux.HandleFunc("POST /api/assets/bulk-upload-check", h.handleBulkUploadCheck)
 	mux.HandleFunc("POST /api/assets/exist", h.handleAssetsExist)
+	mux.HandleFunc("POST /api/assets/jobs", h.handleAssetJobs)
 	mux.HandleFunc("GET /api/assets/device/{deviceId}", h.handleGetDeviceAssets)
 	mux.HandleFunc("GET /api/assets/statistics", h.handleAssetStatistics)
 	mux.HandleFunc("GET /api/assets/{id}", h.handleGetAsset)
@@ -267,8 +268,13 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("GET /api/people", h.handleListPeople)
 	mux.HandleFunc("POST /api/people", h.handleCreatePerson)
 	mux.HandleFunc("PUT /api/people", h.handleUpdatePeople)
+	mux.HandleFunc("DELETE /api/people", h.handleDeletePeople)
+	mux.HandleFunc("GET /api/people/users", h.handleListPersonUsers)
+	mux.HandleFunc("PUT /api/people/users", h.handleUpsertPersonUsers)
+	mux.HandleFunc("DELETE /api/people/users", h.handleDeletePersonUsers)
 	mux.HandleFunc("GET /api/people/{id}", h.handleGetPerson)
 	mux.HandleFunc("PUT /api/people/{id}", h.handleUpdatePerson)
+	mux.HandleFunc("PUT /api/people/{id}/reassign", h.handleReassignFaces)
 	mux.HandleFunc("POST /api/people/merge", h.handleMergePeople)
 	mux.HandleFunc("POST /api/people/{id}/merge", h.handleMergePersonInto)
 	mux.HandleFunc("DELETE /api/people/{id}", h.handleDeletePerson)
@@ -354,6 +360,8 @@ func (h *Handler) handleAssetSubresource(w http.ResponseWriter, r *http.Request)
 		h.handleAssetVideoPlayback(w, r)
 	case "metadata":
 		h.handleGetAssetMetadata(w, r)
+	case "ocr":
+		h.handleAssetOcr(w, r)
 	default:
 		if strings.HasPrefix(action, "metadata/") {
 			h.handleGetAssetMetadataByKey(w, r)

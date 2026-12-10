@@ -7,15 +7,15 @@ diff or a live request, not from reading feature lists.
 Measured on 2026-12-10 against the v3.4.2 OpenAPI document (the same version
 `/api/server/version` reports).
 
-**Current state: 186 routes registered, covering 188 of the 287 operations in
-the spec; 124 are missing.**
+**Current state: 193 routes registered, covering 195 of the 287 operations in
+the spec; 117 are missing.**
 When this document was first written the numbers were 126 and 186. Every
 operation closed since then is listed under "Closed since the first measurement";
 the per-area remainder is the appendix below.
 
 ## How this was measured
 
-1. PicLite's routes, straight from the mux: 186 patterns. Four metadata
+1. PicLite's routes, straight from the mux: 193 patterns. Four metadata
    operations are served through two dispatcher patterns, so the pattern count
    is two lower than the operation count.
 2. Baseline: 287 operations in the v3.4.2 spec (`open-api/immich-openapi-specs.json`
@@ -73,6 +73,8 @@ Each item was implemented, tested and then probed live against a scratch library
 | Asset metadata | 6 | Key-value pairs per asset: upsert one or many, read one or all, delete by key, bulk delete. Values are JSON objects, stored and returned as such. |
 | Shared links (edits) | 4 | Edit a link, add and remove its assets, and the password exchange (`POST /shared-links/login`), which is reachable with the key alone because the password is what is being checked. |
 | Memories | 7 | Create, read, edit and delete, a total count, and asset membership. Stored memories are appended to the list beside the synthesised on-this-day groups, so a created memory appears where it was created from. |
+| Asset extras | 2 | OCR text read (one entry per detected line) and the manual job enqueue, which accepts `refresh-faces` and refuses names this queue cannot run. |
+| People curation | 5 | Reassign faces to another person, bulk delete, and the sharing rows behind `/people/users` (stored, not enforced; this is a one-user box). |
 
 Asset metadata is served over the API but not streamed: `AssetMetadataV1` is
 acknowledged by the sync endpoint and never emitted, so metadata set on one
@@ -83,9 +85,7 @@ then because nothing reads it yet.
 
 ## Still missing, in the order I would take them
 
-1. **People curation** (5): `PUT /people/{id}/reassign` to move faces between
-   people, `/people/users` to share one, and `DELETE /people` for several at once.
-   Reassign is the only one with a screen behind it.
+Nothing left in this tier. What remains is the block below, deliberately skipped.
 
 ## Deliberately not doing
 
@@ -106,12 +106,11 @@ then because nothing reads it yet.
 | Area | Missing operations | Endpoints |
 |---|---|---|
 | `admin` | 28 | `POST /admin/auth/unlink-all`<br>`GET /admin/config`<br>`PUT /admin/config`<br>`GET /admin/config/defaults`<br>`DELETE /admin/database-backups`<br>`GET /admin/database-backups`<br>`POST /admin/database-backups/start-restore`<br>`POST /admin/database-backups/upload`<br>`GET /admin/database-backups/{filename}`<br>`GET /admin/integrity/report`<br>`DELETE /admin/integrity/report/{id}`<br>`GET /admin/integrity/report/{id}/file`<br>`GET /admin/integrity/report/{type}/csv`<br>`GET /admin/integrity/summary`<br>`POST /admin/maintenance`<br>`GET /admin/maintenance/detect-install`<br>`POST /admin/maintenance/login`<br>`GET /admin/maintenance/status`<br>`POST /admin/notifications`<br>`POST /admin/notifications/templates/{name}`<br>`POST /admin/notifications/test-email`<br>`GET /admin/users/{id}`<br>`GET /admin/users/{id}/calendar-heatmap`<br>`GET /admin/users/{id}/preferences`<br>`PUT /admin/users/{id}/preferences`<br>`POST /admin/users/{id}/restore`<br>`GET /admin/users/{id}/sessions`<br>`GET /admin/users/{id}/statistics` |
-| `assets` | 13 | `PUT /assets/copy`<br>`POST /assets/jobs`<br>`DELETE /assets/{id}/edits`<br>`GET /assets/{id}/edits`<br>`PUT /assets/{id}/edits`<br>`GET /assets/{id}/ocr`<br>`GET /assets/{id}/original`<br>`GET /assets/{id}/thumbnail`<br>`GET /assets/{id}/video/playback`<br>`GET /assets/{id}/video/stream/main.m3u8`<br>`DELETE /assets/{id}/video/stream/{sessionId}`<br>`GET /assets/{id}/video/stream/{sessionId}/{variantIndex}/playlist.m3u8`<br>`GET /assets/{id}/video/stream/{sessionId}/{variantIndex}/{filename}` |
+| `assets` | 11 | `PUT /assets/copy`<br>`DELETE /assets/{id}/edits`<br>`GET /assets/{id}/edits`<br>`PUT /assets/{id}/edits`<br>`GET /assets/{id}/original`<br>`GET /assets/{id}/thumbnail`<br>`GET /assets/{id}/video/playback`<br>`GET /assets/{id}/video/stream/main.m3u8`<br>`DELETE /assets/{id}/video/stream/{sessionId}`<br>`GET /assets/{id}/video/stream/{sessionId}/{variantIndex}/playlist.m3u8`<br>`GET /assets/{id}/video/stream/{sessionId}/{variantIndex}/{filename}` |
 | `cluster-groups` | 8 | `GET /cluster-groups/requests`<br>`DELETE /cluster-groups/requests/{id}`<br>`POST /cluster-groups/requests/{id}/accept`<br>`POST /cluster-groups/{id}/leave`<br>`POST /cluster-groups/{id}/regenerate-people`<br>`GET /cluster-groups/{id}/requests`<br>`PUT /cluster-groups/{id}/requests`<br>`GET /cluster-groups/{id}/users` |
 | `passkeys` | 8 | `GET /passkeys`<br>`POST /passkeys/authentication/finish`<br>`POST /passkeys/authentication/start`<br>`POST /passkeys/registration/finish`<br>`POST /passkeys/registration/start`<br>`DELETE /passkeys/{id}`<br>`GET /passkeys/{id}`<br>`PATCH /passkeys/{id}` |
 | `workflows` | 8 | `GET /workflows`<br>`POST /workflows`<br>`GET /workflows/triggers`<br>`DELETE /workflows/{id}`<br>`GET /workflows/{id}`<br>`PUT /workflows/{id}`<br>`GET /workflows/{id}/logs`<br>`GET /workflows/{id}/share` |
 | `libraries` | 7 | `POST /libraries`<br>`DELETE /libraries/{id}`<br>`GET /libraries/{id}`<br>`PUT /libraries/{id}`<br>`POST /libraries/{id}/scan`<br>`GET /libraries/{id}/statistics`<br>`POST /libraries/{id}/validate` |
-| `people` | 5 | `DELETE /people`<br>`DELETE /people/users`<br>`GET /people/users`<br>`PUT /people/users`<br>`PUT /people/{id}/reassign` |
 | `oauth` | 5 | `POST /oauth/backchannel-logout`<br>`POST /oauth/callback`<br>`POST /oauth/link`<br>`GET /oauth/mobile-redirect`<br>`POST /oauth/unlink` |
 | `queues` | 5 | `GET /queues`<br>`GET /queues/{name}`<br>`PUT /queues/{name}`<br>`DELETE /queues/{name}/jobs`<br>`GET /queues/{name}/jobs` |
 | `asset-files` | 4 | `GET /asset-files`<br>`DELETE /asset-files/{id}`<br>`GET /asset-files/{id}`<br>`GET /asset-files/{id}/download` |

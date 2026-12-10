@@ -10,7 +10,7 @@ import (
 
 var sharedLinkColumns = []string{
 	"id", "key", "user_id", "type", "album_id", "description", "password",
-	"expires_at", "allow_upload", "allow_download", "show_metadata", "created_at",
+	"expires_at", "allow_upload", "allow_download", "show_metadata", "slug", "created_at",
 }
 
 var sharedLinkSelectColumns = withPrefix("sl.", sharedLinkColumns)
@@ -23,13 +23,15 @@ func scanSharedLink(sc rowScanner) (*SharedLink, error) {
 		allowUpload int
 		allowDown   int
 		showMeta    int
+		slug        sql.NullString
 		createdAt   string
 	)
 	if err := sc.Scan(&sl.ID, &sl.Key, &sl.UserID, &sl.Type, &albumID,
 		&sl.Description, &sl.Password, &expiresAt, &allowUpload, &allowDown,
-		&showMeta, &createdAt); err != nil {
+		&showMeta, &slug, &createdAt); err != nil {
 		return nil, err
 	}
+	sl.Slug = strPtr(slug)
 	sl.AlbumID = strPtr(albumID)
 	sl.AllowUpload = i2b(allowUpload)
 	sl.AllowDownload = i2b(allowDown)
@@ -76,11 +78,11 @@ func (s *Store) CreateSharedLink(sl *SharedLink) error {
 	defer tx.Rollback()
 	_, err = tx.Exec(`INSERT INTO shared_links (id, "key", user_id, type, album_id,
 			description, password, expires_at, allow_upload, allow_download,
-			show_metadata, created_at)
+			show_metadata, slug, created_at)
 		VALUES (`+placeholders(len(sharedLinkColumns))+`)`,
 		sl.ID, sl.Key, sl.UserID, sl.Type, nullStr(sl.AlbumID), sl.Description,
 		sl.Password, tsPtr(sl.ExpiresAt), b2i(sl.AllowUpload),
-		b2i(sl.AllowDownload), b2i(sl.ShowMetadata), ts(sl.CreatedAt))
+		b2i(sl.AllowDownload), b2i(sl.ShowMetadata), nullStr(sl.Slug), ts(sl.CreatedAt))
 	if err != nil {
 		return fmt.Errorf("store: create shared link: %w", err)
 	}
@@ -267,6 +269,7 @@ type SharedLinkUpdate struct {
 	AllowUpload   *bool
 	AllowDownload *bool
 	ShowMetadata  *bool
+	Slug          *string
 }
 
 // ownedSharedLink resolves a link for an owner, reporting ErrNotFound for
@@ -308,10 +311,17 @@ func (s *Store) UpdateSharedLink(userID, id string, update SharedLinkUpdate) (*S
 	if update.ShowMetadata != nil {
 		link.ShowMetadata = *update.ShowMetadata
 	}
+	if update.Slug != nil {
+		if trimmed := strings.TrimSpace(*update.Slug); trimmed == "" {
+			link.Slug = nil
+		} else {
+			link.Slug = &trimmed
+		}
+	}
 	if _, err := s.db.Exec(`UPDATE shared_links SET description = ?, password = ?, expires_at = ?,
-		allow_upload = ?, allow_download = ?, show_metadata = ? WHERE id = ?`,
+		allow_upload = ?, allow_download = ?, show_metadata = ?, slug = ? WHERE id = ?`,
 		link.Description, link.Password, tsPtr(link.ExpiresAt),
-		b2i(link.AllowUpload), b2i(link.AllowDownload), b2i(link.ShowMetadata), id); err != nil {
+		b2i(link.AllowUpload), b2i(link.AllowDownload), b2i(link.ShowMetadata), nullStr(link.Slug), id); err != nil {
 		return nil, fmt.Errorf("store: update shared link: %w", err)
 	}
 	return s.GetSharedLinkByID(id)

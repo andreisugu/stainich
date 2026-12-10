@@ -399,3 +399,28 @@ func (h *Handler) handleSharedLinkLogin(w http.ResponseWriter, r *http.Request) 
 	}
 	writeJSON(w, http.StatusOK, h.w5SharedLinkDTO(link, nil, true))
 }
+
+// w5StringOrNil turns an optional JSON string into a pointer, treating absence,
+// null and whitespace as "not set" on create.
+func w5StringOrNil(raw json.RawMessage) *string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return nil
+	}
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil
+	}
+	return &value
+}
+
+// strOrNilPtr reports a nullable string the way the response schemas expect.
+func strOrNilPtr(value *string) any {
+	if value == nil || strings.TrimSpace(*value) == "" {
+		return nil
+	}
+	return *value
+}

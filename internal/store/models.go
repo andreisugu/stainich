@@ -230,6 +230,7 @@ type SharedLink struct {
 	AllowUpload   bool       `json:"allowUpload"`
 	AllowDownload bool       `json:"allowDownload"`
 	ShowMetadata  bool       `json:"showMetadata"`
+	Slug          *string    `json:"slug"`
 	CreatedAt     time.Time  `json:"createdAt"`
 	AssetIDs      []string   `json:"assetIds,omitempty"`
 }

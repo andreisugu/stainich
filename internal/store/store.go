@@ -486,6 +486,7 @@ var schemaStatements = []string{
 		allow_upload   INTEGER NOT NULL DEFAULT 0,
 		allow_download INTEGER NOT NULL DEFAULT 1,
 		show_metadata  INTEGER NOT NULL DEFAULT 1,
+		slug           TEXT,
 		created_at     TEXT NOT NULL
 	)`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_shared_links_key ON shared_links("key")`,
@@ -719,6 +720,15 @@ var schemaStatements = []string{
 		asset_id  TEXT NOT NULL,
 		PRIMARY KEY (memory_id, asset_id)
 	)`,
+	// Sharing rows: a person the owner let another user see. The role is
+	// recorded, not enforced; this deployment is one user.
+	`CREATE TABLE IF NOT EXISTS person_users (
+		person_id  TEXT NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+		user_id    TEXT NOT NULL,
+		role       TEXT NOT NULL DEFAULT '',
+		created_at TEXT NOT NULL,
+		PRIMARY KEY (person_id, user_id)
+	)`,
 }
 
 func (s *Store) migrate() error {
@@ -730,6 +740,9 @@ func (s *Store) migrate() error {
 	// Columns added after the initial schema: CREATE TABLE IF NOT EXISTS does not
 	// alter existing tables, so add them idempotently for older databases.
 	if err := s.ensureColumn("users", "pin_code_hash", "TEXT"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("shared_links", "slug", "TEXT"); err != nil {
 		return err
 	}
 	if err := s.ensureColumn("sessions", "is_elevated", "INTEGER NOT NULL DEFAULT 0"); err != nil {
