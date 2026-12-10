@@ -7,15 +7,15 @@ diff or a live request, not from reading feature lists.
 Measured on 2026-12-10 against the v3.4.2 OpenAPI document (the same version
 `/api/server/version` reports).
 
-**Current state: 239 routes registered, covering 221 of the 287 operations in
-the spec; 66 are missing.**
+**Current state: 254 routes registered, covering 236 of the 287 operations in
+the spec; 51 are missing.**
 When this document was first written the numbers were 126 and 186. Every
 operation closed since then is listed under "Closed since the first measurement";
 the per-area remainder is the appendix below.
 
 ## How this was measured
 
-1. PicLite's routes, straight from the mux: 239 patterns. Four metadata
+1. PicLite's routes, straight from the mux: 254 patterns. Four metadata
    operations are served through two dispatcher patterns, so the pattern count
    is two lower than the operation count.
 2. Baseline: 287 operations in the v3.4.2 spec (`open-api/immich-openapi-specs.json`
@@ -84,6 +84,8 @@ Each item was implemented, tested and then probed live against a scratch library
 | Admin reads | 12 | Per-user detail, heatmap, sessions, statistics and preferences; the config this server runs with; maintenance status and toggle; one notification insert; and the unlink-all no-op. |
 | Asset copy | 1 | Copies EXIF, metadata pairs and edits between two assets with inserts only. |
 | Config surface | 7 | `/config`, `/config/defaults`, `/public/config`, `/system-config`, its defaults, the storage-template options, and a `PUT` that refuses writes. The shape is generated from the spec so every section the app deserialises is present. |
+| Libraries | 7 | Library records over a new table, with statistics counted from `assets.library_id`. The scan endpoint records that a scan was asked for rather than walking storage: importing belongs to the periodic scanner. |
+| State and refusals | 8 | The two `/system-metadata` state answers, a reverse geocode that says it is not configured, admin user restore, install detection, and three admin writes that refuse instead of accepting what they would drop. |
 
 Asset metadata and memories now stream: `AssetMetadataV1`, `MemoriesV1`/`V2`
 and `MemoryToAssetsV1` are emitted in checkpoint order, and removals leave
@@ -117,17 +119,14 @@ Nothing left in this tier. What remains is the block below, deliberately skipped
 
 | Area | Missing operations | Endpoints |
 |---|---|---|
-| `admin` | 16 | `PUT /admin/config`<br>`DELETE /admin/database-backups`<br>`GET /admin/database-backups`<br>`POST /admin/database-backups/start-restore`<br>`POST /admin/database-backups/upload`<br>`GET /admin/database-backups/{filename}`<br>`GET /admin/integrity/report`<br>`DELETE /admin/integrity/report/{id}`<br>`GET /admin/integrity/report/{id}/file`<br>`GET /admin/integrity/report/{type}/csv`<br>`GET /admin/integrity/summary`<br>`GET /admin/maintenance/detect-install`<br>`POST /admin/maintenance/login`<br>`POST /admin/notifications/templates/{name}`<br>`POST /admin/notifications/test-email`<br>`POST /admin/users/{id}/restore` |
+| `admin` | 11 | `DELETE /admin/database-backups`<br>`GET /admin/database-backups`<br>`POST /admin/database-backups/start-restore`<br>`POST /admin/database-backups/upload`<br>`GET /admin/database-backups/{filename}`<br>`GET /admin/integrity/report`<br>`DELETE /admin/integrity/report/{id}`<br>`GET /admin/integrity/report/{id}/file`<br>`GET /admin/integrity/report/{type}/csv`<br>`GET /admin/integrity/summary`<br>`POST /admin/notifications/test-email` |
 | `assets` | 7 | `GET /assets/{id}/original`<br>`GET /assets/{id}/thumbnail`<br>`GET /assets/{id}/video/playback`<br>`GET /assets/{id}/video/stream/main.m3u8`<br>`DELETE /assets/{id}/video/stream/{sessionId}`<br>`GET /assets/{id}/video/stream/{sessionId}/{variantIndex}/playlist.m3u8`<br>`GET /assets/{id}/video/stream/{sessionId}/{variantIndex}/{filename}` |
 | `cluster-groups` | 8 | `GET /cluster-groups/requests`<br>`DELETE /cluster-groups/requests/{id}`<br>`POST /cluster-groups/requests/{id}/accept`<br>`POST /cluster-groups/{id}/leave`<br>`POST /cluster-groups/{id}/regenerate-people`<br>`GET /cluster-groups/{id}/requests`<br>`PUT /cluster-groups/{id}/requests`<br>`GET /cluster-groups/{id}/users` |
 | `passkeys` | 8 | `GET /passkeys`<br>`POST /passkeys/authentication/finish`<br>`POST /passkeys/authentication/start`<br>`POST /passkeys/registration/finish`<br>`POST /passkeys/registration/start`<br>`DELETE /passkeys/{id}`<br>`GET /passkeys/{id}`<br>`PATCH /passkeys/{id}` |
 | `workflows` | 8 | `GET /workflows`<br>`POST /workflows`<br>`GET /workflows/triggers`<br>`DELETE /workflows/{id}`<br>`GET /workflows/{id}`<br>`PUT /workflows/{id}`<br>`GET /workflows/{id}/logs`<br>`GET /workflows/{id}/share` |
-| `libraries` | 7 | `POST /libraries`<br>`DELETE /libraries/{id}`<br>`GET /libraries/{id}`<br>`PUT /libraries/{id}`<br>`POST /libraries/{id}/scan`<br>`GET /libraries/{id}/statistics`<br>`POST /libraries/{id}/validate` |
 | `asset-files` | 4 | `GET /asset-files`<br>`DELETE /asset-files/{id}`<br>`GET /asset-files/{id}`<br>`GET /asset-files/{id}/download` |
 | `plugins` | 4 | `GET /plugins`<br>`GET /plugins/methods`<br>`GET /plugins/templates`<br>`GET /plugins/{id}` |
 | `download` | 1 | `POST /download/archive` |
-| `system-metadata` | 2 | `GET /system-metadata/reverse-geocoding-state`<br>`GET /system-metadata/version-check-state` |
-| `map` | 1 | `GET /map/reverse-geocode` |
 
 Counts are per operation, not per path. Read this with the two traps above in
 mind.

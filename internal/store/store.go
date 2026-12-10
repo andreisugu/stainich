@@ -720,6 +720,18 @@ var schemaStatements = []string{
 		asset_id  TEXT NOT NULL,
 		PRIMARY KEY (memory_id, asset_id)
 	)`,
+	// External library records. Assets join through assets.library_id, which the
+	// importer fills; deleting a record never deletes pictures.
+	`CREATE TABLE IF NOT EXISTS libraries (
+		id                 TEXT PRIMARY KEY,
+		owner_id           TEXT NOT NULL,
+		name               TEXT NOT NULL DEFAULT '',
+		import_paths       TEXT NOT NULL DEFAULT '[]',
+		exclusion_patterns TEXT NOT NULL DEFAULT '[]',
+		refreshed_at       TEXT,
+		created_at         TEXT NOT NULL,
+		updated_at         TEXT NOT NULL
+	)`,
 	// Non-destructive edits: the parameter list the app renders from, not a
 	// re-encoded image. One row per edited asset, JSON kept verbatim.
 	`CREATE TABLE IF NOT EXISTS asset_edits (
