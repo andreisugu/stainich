@@ -7,15 +7,15 @@ diff or a live request, not from reading feature lists.
 Measured on 2026-12-10 against the v3.4.2 OpenAPI document (the same version
 `/api/server/version` reports).
 
-**Current state: 233 routes registered, covering 214 of the 287 operations in
-the spec; 73 are missing.**
+**Current state: 239 routes registered, covering 221 of the 287 operations in
+the spec; 66 are missing.**
 When this document was first written the numbers were 126 and 186. Every
 operation closed since then is listed under "Closed since the first measurement";
 the per-area remainder is the appendix below.
 
 ## How this was measured
 
-1. PicLite's routes, straight from the mux: 233 patterns. Four metadata
+1. PicLite's routes, straight from the mux: 239 patterns. Four metadata
    operations are served through two dispatcher patterns, so the pattern count
    is two lower than the operation count.
 2. Baseline: 287 operations in the v3.4.2 spec (`open-api/immich-openapi-specs.json`
@@ -83,6 +83,7 @@ Each item was implemented, tested and then probed live against a scratch library
 | OAuth and album roles | 6 | Callback/link/authorize state that OAuth is not enabled, unlink and logout succeed as no-ops, the mobile redirect hands back the deep link, and a collaborator role can be changed. |
 | Admin reads | 12 | Per-user detail, heatmap, sessions, statistics and preferences; the config this server runs with; maintenance status and toggle; one notification insert; and the unlink-all no-op. |
 | Asset copy | 1 | Copies EXIF, metadata pairs and edits between two assets with inserts only. |
+| Config surface | 7 | `/config`, `/config/defaults`, `/public/config`, `/system-config`, its defaults, the storage-template options, and a `PUT` that refuses writes. The shape is generated from the spec so every section the app deserialises is present. |
 
 Asset metadata and memories now stream: `AssetMetadataV1`, `MemoriesV1`/`V2`
 and `MemoryToAssetsV1` are emitted in checkpoint order, and removals leave
@@ -124,10 +125,7 @@ Nothing left in this tier. What remains is the block below, deliberately skipped
 | `libraries` | 7 | `POST /libraries`<br>`DELETE /libraries/{id}`<br>`GET /libraries/{id}`<br>`PUT /libraries/{id}`<br>`POST /libraries/{id}/scan`<br>`GET /libraries/{id}/statistics`<br>`POST /libraries/{id}/validate` |
 | `asset-files` | 4 | `GET /asset-files`<br>`DELETE /asset-files/{id}`<br>`GET /asset-files/{id}`<br>`GET /asset-files/{id}/download` |
 | `plugins` | 4 | `GET /plugins`<br>`GET /plugins/methods`<br>`GET /plugins/templates`<br>`GET /plugins/{id}` |
-| `system-config` | 3 | `PUT /system-config`<br>`GET /system-config/defaults`<br>`GET /system-config/storage-template-options` |
-| `config` | 2 | `GET /config`<br>`GET /config/defaults` |
 | `download` | 1 | `POST /download/archive` |
-| `public` | 2 | `GET /public/config`<br>`GET /public/config/defaults` |
 | `system-metadata` | 2 | `GET /system-metadata/reverse-geocoding-state`<br>`GET /system-metadata/version-check-state` |
 | `map` | 1 | `GET /map/reverse-geocode` |
 

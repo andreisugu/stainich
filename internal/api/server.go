@@ -240,69 +240,10 @@ func (h *Handler) handleServerAPKLinks(w http.ResponseWriter, r *http.Request) {
 
 // handleSystemConfig returns the admin SystemConfigDto with frugal defaults.
 func (h *Handler) handleSystemConfig(w http.ResponseWriter, r *http.Request) {
-	if auth := h.requireAuth(w, r); auth == nil {
+	if auth := h.requireAdmin(w, r); auth == nil {
 		return
 	}
-	trashDays := 30
-	if h.cfg != nil && h.cfg.TrashDays > 0 {
-		trashDays = h.cfg.TrashDays
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"backup": map[string]any{
-			"database": map[string]any{"enabled": false, "cronExpression": "0 02:00 * * *"},
-		},
-		"ffmpeg": map[string]any{
-			"crf":                 23,
-			"threads":             0,
-			"preset":              "ultrafast",
-			"targetAudioCodec":    "aac",
-			"targetVideoCodec":    "h264",
-			"acceptedAudioCodecs": []string{"aac", "libopus", "mp3"},
-			"acceptedVideoCodecs": []string{"h264", "hevc", "vp9"},
-		},
-		"job": map[string]any{
-			"backgroundTask":      map[string]any{"concurrency": 2},
-			"smartSearch":         map[string]any{"concurrency": 1},
-			"faceDetection":       map[string]any{"concurrency": 1},
-			"facialRecognition":   map[string]any{"concurrency": 1},
-			"ocr":                 map[string]any{"concurrency": 1},
-			"thumbnailGeneration": map[string]any{"concurrency": 1},
-		},
-		"logging": map[string]any{"enabled": false, "level": "log"},
-		"machineLearning": map[string]any{
-			// PicLite has no in-process ML: the fleet's workers do the inference
-			// and talk to the job queue, so the server advertises the capability
-			// with an empty url (there is nothing to reach here).
-			"enabled": true,
-			"url":     "",
-			"facialRecognition": map[string]any{
-				"enabled": true, "modelName": "arcface-w600k-r50", "minScore": 0.5, "maxDistance": 0.6, "minFaces": 3,
-			},
-			"smartSearch": map[string]any{"enabled": true, "modelName": "clip-vit-b32"},
-		},
-		"map":             map[string]any{"enabled": true, "darkStyle": "", "lightStyle": ""},
-		"newVersionCheck": map[string]any{"enabled": false},
-		"nightlyTasks": map[string]any{
-			"databaseCleanup": false, "generateThumbnails": false, "missingThumbnailGeneration": false,
-			"startTime": "0 0 * * *", "syncQuotaUsage": false,
-		},
-		"oauth": map[string]any{
-			"enabled": false, "autoLaunch": false, "autoRegister": false, "buttonText": "",
-			"clientId": "", "clientSecret": "", "defaultStorageQuota": 0, "issuerUrl": "",
-			"mobileOverrideEnabled": false, "mobileRedirectUri": "", "scope": "openid email profile",
-			"signingAlgorithm": "RS256", "storageLabelClaim": "preferred_username",
-			"storageQuotaClaim": "immich_quota",
-		},
-		"passwordLogin":    map[string]any{"enabled": true},
-		"reverseGeocoding": map[string]any{"enabled": false},
-		"server": map[string]any{
-			"externalDomain": "", "loginPageMessage": "", "publicUsers": false,
-		},
-		"storageTemplate": map[string]any{"enabled": false, "hashVerificationEnabled": true, "template": ""},
-		"theme":           map[string]any{"customCss": ""},
-		"trash":           map[string]any{"days": trashDays, "enabled": true},
-		"user":            map[string]any{"deleteDelay": 7},
-	})
+	writeJSON(w, http.StatusOK, h.w5AdminConfig())
 }
 
 func (h *Handler) handleGetAdminOnboarding(w http.ResponseWriter, r *http.Request) {

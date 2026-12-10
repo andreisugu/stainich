@@ -140,26 +140,6 @@ func (h *Handler) handleAdminUpdateUserPreferences(w http.ResponseWriter, r *htt
 	writeJSON(w, http.StatusOK, prefs)
 }
 
-// w5AdminConfig reports what this server is configured to do. Secrets live in a
-// different struct and are never part of this answer.
-func (h *Handler) w5AdminConfig() map[string]any {
-	cfg := h.cfg
-	if cfg == nil {
-		return map[string]any{}
-	}
-	return map[string]any{
-		"serverName":       cfg.ServerName,
-		"publicUrl":        cfg.PublicURL,
-		"listenAddr":       cfg.ListenAddr,
-		"dataDir":          cfg.DataDir,
-		"streamMode":       cfg.DefaultStreamMode,
-		"streamTtlSeconds": cfg.StreamTTLSeconds,
-		"scanIntervalMin":  cfg.ScanIntervalMin,
-		"thumbCacheMaxGb":  cfg.ThumbCacheMaxGB,
-		"trashDays":        cfg.TrashDays,
-	}
-}
-
 func (h *Handler) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 	if auth := h.requireAdmin(w, r); auth == nil {
 		return

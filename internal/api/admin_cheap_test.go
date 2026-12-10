@@ -49,8 +49,12 @@ func TestAdminReadEndpoints(t *testing.T) {
 
 	resp, body = w5DoJSON(t, http.MethodGet, srv.URL+"/api/admin/config", token, nil, nil)
 	w5RequireStatus(t, "admin config", resp, http.StatusOK)
-	if _, ok := w5DecodeMap(t, body)["serverName"]; !ok {
-		t.Fatalf("admin config missing serverName: %s", body)
+	cfg := w5DecodeMap(t, body)
+	if _, ok := cfg["server"]; !ok {
+		t.Fatalf("admin config missing the server section: %s", body)
+	}
+	if _, ok := cfg["ffmpeg"]; !ok {
+		t.Fatalf("admin config missing the ffmpeg section")
 	}
 	resp, _ = w5DoJSON(t, http.MethodGet, srv.URL+"/api/admin/config/defaults", token, nil, nil)
 	w5RequireStatus(t, "admin config defaults", resp, http.StatusOK)
