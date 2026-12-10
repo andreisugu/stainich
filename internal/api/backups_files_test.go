@@ -9,7 +9,26 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"chaonius/piclite/internal/config"
 )
+
+// TestBackupDirIgnoresNASPath guards the bug this endpoint shipped with: the
+// config's backup_nas_path points at the offsite copy, and following it made the
+// listing answer from a directory that never holds the nightly dump.
+func TestBackupDirIgnoresNASPath(t *testing.T) {
+	h := &Handler{cfg: &config.Config{
+		DataDir:       "/data",
+		BackupNASPath: "offsite/backups/piclite.db.gz",
+	}}
+	if got, want := h.backupDir(), filepath.Join("/data", "backups"); got != want {
+		t.Fatalf("backupDir() = %q, want %q", got, want)
+	}
+	h.cfg = nil
+	if got, want := h.backupDir(), filepath.Join(".", "backups"); got != want {
+		t.Fatalf("backupDir() without config = %q, want %q", got, want)
+	}
+}
 
 func TestBackupNameSafety(t *testing.T) {
 	bad := []string{"", ".", "..", "../evil.gz", "dir/evil.gz", `dir\\evil.gz`}

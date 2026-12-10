@@ -13,15 +13,14 @@ import (
 // The two read-mostly surfaces that only need files this server already has:
 // the nightly backups and an asset's files on storage.
 
+// backupDir is <data_dir>/backups: the directory the backup timer writes to.
+// backup_nas_path is deliberately not used here -- it names the offsite copy on
+// the NAS, not the local dumps, and following it made the API list a directory
+// that never holds the nightly file.
 func (h *Handler) backupDir() string {
 	base := "."
-	if h.cfg != nil {
-		if strings.TrimSpace(h.cfg.DataDir) != "" {
-			base = h.cfg.DataDir
-		}
-		if strings.TrimSpace(h.cfg.BackupNASPath) != "" {
-			return filepath.Join(base, filepath.Dir(h.cfg.BackupNASPath))
-		}
+	if h.cfg != nil && strings.TrimSpace(h.cfg.DataDir) != "" {
+		base = h.cfg.DataDir
 	}
 	return filepath.Join(base, "backups")
 }
