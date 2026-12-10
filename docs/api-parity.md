@@ -7,15 +7,15 @@ diff or a live request, not from reading feature lists.
 Measured on 2026-12-10 against the v3.4.2 OpenAPI document (the same version
 `/api/server/version` reports).
 
-**Current state: 261 routes registered, covering 242 of the 287 operations in
-the spec; 45 are missing.**
+**Current state: 262 routes registered, covering 243 of the 287 operations in
+the spec; 44 are missing.**
 When this document was first written the numbers were 126 and 186. Every
 operation closed since then is listed under "Closed since the first measurement";
 the per-area remainder is the appendix below.
 
 ## How this was measured
 
-1. PicLite's routes, straight from the mux: 261 patterns. Four metadata
+1. PicLite's routes, straight from the mux: 262 patterns. Four metadata
    operations are served through two dispatcher patterns, so the pattern count
    is two lower than the operation count.
 2. Baseline: 287 operations in the v3.4.2 spec (`open-api/immich-openapi-specs.json`
@@ -85,7 +85,7 @@ Each item was implemented, tested and then probed live against a scratch library
 | Asset copy | 1 | Copies EXIF, metadata pairs and edits between two assets with inserts only. |
 | Config surface | 7 | `/config`, `/config/defaults`, `/public/config`, `/system-config`, its defaults, the storage-template options, and a `PUT` that refuses writes. The shape is generated from the spec so every section the app deserialises is present. |
 | Libraries | 7 | Library records over a new table, with statistics counted from `assets.library_id`. The scan endpoint records that a scan was asked for rather than walking storage: importing belongs to the periodic scanner. |
-| Backups and asset files | 7 | Lists, deletes and downloads the nightly `.sql.gz` backups from the directory the timer already writes, and exposes an asset's files on storage through the same streaming helper the original route uses. Backup names are validated against traversal before any filesystem call; restore, upload and file delete stay unbuilt. |
+| Backups and asset files | 8 | Lists, deletes and downloads the nightly `.sql.gz` backups from the directory the timer already writes, and exposes an asset's files on storage through the same streaming helper the original route uses. Backup names are validated against traversal before any filesystem call; restore, upload and file delete stay unbuilt. File delete is trash-only: a live asset answers 409 and keeps its bytes. |
 | State and refusals | 8 | The two `/system-metadata` state answers, a reverse geocode that says it is not configured, admin user restore, install detection, and three admin writes that refuse instead of accepting what they would drop. |
 
 Asset metadata and memories now stream: `AssetMetadataV1`, `MemoriesV1`/`V2`
@@ -126,7 +126,6 @@ Nothing left in this tier. What remains is the block below, deliberately skipped
 | `passkeys` | 8 | `GET /passkeys`<br>`POST /passkeys/authentication/finish`<br>`POST /passkeys/authentication/start`<br>`POST /passkeys/registration/finish`<br>`POST /passkeys/registration/start`<br>`DELETE /passkeys/{id}`<br>`GET /passkeys/{id}`<br>`PATCH /passkeys/{id}` |
 | `workflows` | 8 | `GET /workflows`<br>`POST /workflows`<br>`GET /workflows/triggers`<br>`DELETE /workflows/{id}`<br>`GET /workflows/{id}`<br>`PUT /workflows/{id}`<br>`GET /workflows/{id}/logs`<br>`GET /workflows/{id}/share` |
 | `plugins` | 4 | `GET /plugins`<br>`GET /plugins/methods`<br>`GET /plugins/templates`<br>`GET /plugins/{id}` |
-| `asset-files` | 1 | `DELETE /asset-files/{id}` |
 | `download` | 1 | `POST /download/archive` |
 
 Counts are per operation, not per path. Read this with the two traps above in
