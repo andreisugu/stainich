@@ -7,13 +7,13 @@ diff or a live request, not from reading feature lists.
 Measured on 2026-12-10 against the v3.4.2 OpenAPI document (the same version
 `/api/server/version` reports).
 
-**Current state: 159 of 287 operations implemented, 153 missing.**
-When this document was first written the numbers were 126 and 186; the gap closed
-since then is listed under "Closed since the first measurement".
+**Current state: 167 of 287 operations implemented, 145 missing.**
+When this document was first written the numbers were 126 and 186; the 41
+operations closed since then are listed under "Closed since the first measurement".
 
 ## How this was measured
 
-1. PicLite's routes, straight from the mux: 159 operations.
+1. PicLite's routes, straight from the mux: 167 operations.
 2. Baseline: 287 operations in the v3.4.2 spec (`open-api/immich-openapi-specs.json`
    at tag `v3.4.2` of the upstream repo; the vendored DTOs live in
    [`immich-v3.4.2-ref/`](immich-v3.4.2-ref/)).
@@ -63,19 +63,21 @@ Each item was implemented, tested and then probed live against a scratch library
 | Search | 2 | `GET /search/person` and `POST /search/random`. |
 | Duplicates | 4 | Implemented, and honest: PicLite enforces one live asset per (owner, checksum), so the list is empty by design here. |
 | Folder view | 1 | Lists files directly inside a folder, capped by `?size`. |
+| Activities | 4 | Album comments and likes; a repeated like is idempotent. |
+| API keys | 4 | Detail, rename, rotation (old secret stops working) and `/me`. |
 
 ## Still missing, in the order I would take them
 
-1. **Activities** (4): album comments and likes. Needs a table and CRUD; nothing
-   else depends on it.
 2. **API key detail and rotation** (4): `GET/PUT /api-keys/{id}`,
    `POST /api-keys/{id}/rotate`, `GET /api-keys/me`. Small, and rotation is a
    security nicety rather than a screen the phone needs often.
-3. **Asset metadata writes** (6): changing date, description and location. Needs
+1. **Asset metadata writes** (6): changing date, description and location. Needs
    careful EXIF column handling, which is the reason it is not a one-liner.
-4. **Memories writes** (7) and **shared-link edits** (4): both are CRUD on tables
+2. **Memories writes** (7) and **shared-link edits** (4): both are CRUD on tables
    that already exist; mechanical but not free.
-5. **Sessions** (3): revoke or lock another session.
+3. **Sessions** (3): revoke or lock another session.
+4. **People create and statistics** (2): small, but the People screen only needs
+   them for manual curation.
 
 ## Deliberately not doing
 
@@ -105,8 +107,6 @@ Each item was implemented, tested and then probed live against a scratch library
 | `people` | 6 | `DELETE /people`<br>`POST /people`<br>`DELETE /people/users`<br>`GET /people/users`<br>`PUT /people/users`<br>`PUT /people/{id}/reassign` |
 | `oauth` | 5 | `POST /oauth/backchannel-logout`<br>`POST /oauth/callback`<br>`POST /oauth/link`<br>`GET /oauth/mobile-redirect`<br>`POST /oauth/unlink` |
 | `queues` | 5 | `GET /queues`<br>`GET /queues/{name}`<br>`PUT /queues/{name}`<br>`DELETE /queues/{name}/jobs`<br>`GET /queues/{name}/jobs` |
-| `activities` | 4 | `GET /activities`<br>`POST /activities`<br>`GET /activities/statistics`<br>`DELETE /activities/{id}` |
-| `api-keys` | 4 | `GET /api-keys/me`<br>`GET /api-keys/{id}`<br>`PUT /api-keys/{id}`<br>`POST /api-keys/{id}/rotate` |
 | `asset-files` | 4 | `GET /asset-files`<br>`DELETE /asset-files/{id}`<br>`GET /asset-files/{id}`<br>`GET /asset-files/{id}/download` |
 | `faces` | 4 | `GET /faces`<br>`POST /faces`<br>`DELETE /faces/{id}`<br>`PUT /faces/{id}` |
 | `plugins` | 4 | `GET /plugins`<br>`GET /plugins/methods`<br>`GET /plugins/templates`<br>`GET /plugins/{id}` |
@@ -124,6 +124,5 @@ Each item was implemented, tested and then probed live against a scratch library
 | `map` | 1 | `GET /map/reverse-geocode` |
 | `search` | 1 | `POST /search/large-assets` |
 
-Counts are per operation, not per path: a path with `GET` and `PATCH` where only
-`GET` is implemented contributes one entry. Read this with the two traps above in
+Counts are per operation, not per path. Read this with the two traps above in
 mind.
