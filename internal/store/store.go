@@ -553,6 +553,10 @@ var schemaStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_jobs_claim ON jobs(status, type, created_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_jobs_queued ON jobs(created_at) WHERE status = 'queued'`,
 	`CREATE INDEX IF NOT EXISTS idx_jobs_expired ON jobs(lease_until) WHERE status = 'claimed'`,
+	// Backfill asks "does this asset already have a pending job of this type"
+	// once per candidate asset; without the asset column that question scanned
+	// every queued job of the type.
+	`CREATE INDEX IF NOT EXISTS idx_jobs_type_status_asset ON jobs(type, status, asset_id)`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_asset ON jobs(type, asset_id)`,
 	// Face recognition data. Kept in side tables so the face DTO/upsert paths
 	// (and the 109k imported faces) do not change shape.

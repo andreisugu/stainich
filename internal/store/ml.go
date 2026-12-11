@@ -277,30 +277,36 @@ func (s *Store) BackfillJobs(jobType string, limit int) (queued, remaining int, 
 	if limit <= 0 || limit > 2000 {
 		limit = 500
 	}
-	// Which assets already carry a result for this worker type.
-	var doneSubquery string
+	// What counts as "this asset already has a result for this worker type".
+	// EXISTS with an index probe, not NOT IN over a set: with eleven thousand
+	// ids in the subquery, the NOT IN form re-checked the whole set per asset
+	// and one backfill call took 110 seconds.
+	var doneExists string
 	switch jobType {
 	case "ocr":
-		doneSubquery = `SELECT asset_id FROM asset_ocr`
+		doneExists = `SELECT 1 FROM asset_ocr d WHERE d.asset_id = a.id`
 	case "clip":
-		doneSubquery = `SELECT asset_id FROM asset_embeddings`
+		doneExists = `SELECT 1 FROM asset_embeddings d WHERE d.asset_id = a.id`
 	case "face":
-		doneSubquery = `SELECT DISTINCT asset_id FROM asset_faces WHERE source_type = 'machine-learning'`
+		doneExists = `SELECT 1 FROM asset_faces d WHERE d.asset_id = a.id AND d.source_type = 'machine-learning'`
 	case "face-embed":
-		doneSubquery = `SELECT DISTINCT f.asset_id FROM asset_faces f JOIN face_embeddings e ON e.face_id = f.id`
+		doneExists = `SELECT 1 FROM asset_faces f JOIN face_embeddings e ON e.face_id = f.id
+			WHERE f.asset_id = a.id`
 	default:
 		return 0, 0, fmt.Errorf("store: unknown backfill type %q", jobType)
 	}
 	// face-embed works per asset-with-faces, the others per image asset.
 	typeFilter := "a.type = 'IMAGE'"
 	if jobType == "face-embed" {
-		typeFilter = `a.id IN (SELECT DISTINCT asset_id FROM asset_faces WHERE deleted_at IS NULL)`
+		typeFilter = `EXISTS (SELECT 1 FROM asset_faces x WHERE x.asset_id = a.id AND x.deleted_at IS NULL)`
 	}
-	rows, err := s.db.Query(`SELECT a.id FROM assets a
-		WHERE a.deleted_at IS NULL AND a.visibility <> 'locked' AND `+typeFilter+`
-		  AND a.id NOT IN (`+doneSubquery+`)
-		  AND a.id NOT IN (SELECT asset_id FROM jobs WHERE type = ? AND status IN ('queued','claimed'))
-		ORDER BY a.file_created_at DESC LIMIT ?`, jobType, limit)
+	where := `WHERE a.deleted_at IS NULL AND a.visibility <> 'locked' AND ` + typeFilter + `
+		  AND NOT EXISTS (` + doneExists + `)
+		  AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.asset_id = a.id AND j.type = ?
+			AND j.status IN ('queued','claimed'))`
+
+	rows, err := s.db.Query(`SELECT a.id FROM assets a `+where+
+		` ORDER BY a.file_created_at DESC LIMIT ?`, jobType, limit)
 	if err != nil {
 		return 0, 0, fmt.Errorf("store: backfill select: %w", err)
 	}
@@ -322,12 +328,7 @@ func (s *Store) BackfillJobs(jobType string, limit int) (queued, remaining int, 
 		}
 	}
 	var left int
-	err = s.reader().QueryRow(`SELECT COUNT(*) FROM assets a
-		WHERE a.deleted_at IS NULL AND a.visibility <> 'locked' AND `+typeFilter+`
-		  AND a.id NOT IN (`+doneSubquery+`)
-		  AND a.id NOT IN (SELECT asset_id FROM jobs WHERE type = ? AND status IN ('queued','claimed'))`,
-		jobType).Scan(&left)
-	if err != nil {
+	if err := s.reader().QueryRow(`SELECT COUNT(*) FROM assets a `+where, jobType).Scan(&left); err != nil {
 		return queued, 0, fmt.Errorf("store: backfill remaining: %w", err)
 	}
 	return queued, left, nil
