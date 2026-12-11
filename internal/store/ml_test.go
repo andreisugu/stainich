@@ -279,3 +279,33 @@ func TestRequeuedClipJobReappliesEmbedding(t *testing.T) {
 		t.Fatalf("restored embedding = %d dims (%v), want the third run's vector", len(got), err)
 	}
 }
+
+// TestFinalizeImportKeepsOCRText guards the bulk FTS rebuild: it deletes and
+// re-inserts every row of assets_fts, so a column it forgets to select is a
+// column silently lost from search. OCR is the one an import would drop, since
+// no other rebuild covers it.
+func TestFinalizeImportKeepsOCRText(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+	u, _ := s.CreateUser("import@example.com", "Import", "password123", false, "")
+	receipt := newMLTestAsset(t, s, u.ID, "invoice.jpg")
+	other := newMLTestAsset(t, s, u.ID, "invoice-copy.jpg")
+
+	if err := s.ApplyOCRResult(receipt.ID, `{"text":"TOTAL DUE 1492 RON","lines":[]}`); err != nil {
+		t.Fatalf("apply ocr: %v", err)
+	}
+	if err := s.FinalizeImport(); err != nil {
+		t.Fatalf("finalize import: %v", err)
+	}
+
+	found, total, err := s.QueryAssets(AssetFilter{OwnerID: u.ID, Query: "1492"})
+	if err != nil {
+		t.Fatalf("search after import: %v", err)
+	}
+	if total != 1 || len(found) != 1 || found[0].ID != receipt.ID {
+		t.Fatalf("OCR text lost by the import rebuild: %d/%d hits", len(found), total)
+	}
+	if found, _, _ := s.QueryAssets(AssetFilter{OwnerID: u.ID, Query: "invoice"}); len(found) != 2 {
+		t.Fatalf("filename search after import = %d, want 2 (incl. %s)", len(found), other.ID[:8])
+	}
+}

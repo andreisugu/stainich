@@ -134,9 +134,11 @@ func (s *Store) FinalizeImport() error {
 				COALESCE(e.country,'') || ' ' ||
 				COALESCE(e.make,'') || ' ' ||
 				COALESCE(e.model,'') || ' ' ||
-				COALESCE(e.lens_model,'')
+				COALESCE(e.lens_model,'') || ' ' ||
+				COALESCE(oc.text,'')
 			)
-			FROM assets a LEFT JOIN asset_exif e ON e.asset_id = a.id`)
+			FROM assets a LEFT JOIN asset_exif e ON e.asset_id = a.id
+			LEFT JOIN asset_ocr oc ON oc.asset_id = a.id`)
 		_ = tx.Commit()
 	}
 	return s.SetForeignKeys(true)
