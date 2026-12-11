@@ -1067,7 +1067,15 @@ func (h *Handler) w5ServeThumbnail(w http.ResponseWriter, r *http.Request, asset
 		writeError(w, http.StatusNotFound, "thumbnail not available")
 		return
 	}
-	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	// An image thumbnail is derived from immutable bytes, so it can be cached for
+	// a year. A video thumbnail cannot: it may have been a card before a decoder
+	// existed, or before the original became readable, and an immutable response
+	// would keep that card on the phone forever.
+	if asset.Type == "VIDEO" {
+		w.Header().Set("Cache-Control", "private, max-age=300")
+	} else {
+		w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	}
 	if file, ok := h.thumbs.Exists(asset.ID, size); ok {
 		http.ServeFile(w, r, file)
 		return
@@ -1085,6 +1093,8 @@ func (h *Handler) w5ServeThumbnail(w http.ResponseWriter, r *http.Request, asset
 			http.ServeFile(w, r, file)
 			return
 		}
+		// A live card is a fallback, not a result: do not let a client store it.
+		w.Header().Set("Cache-Control", "no-store")
 		body, err := media.RenderVideoPlaceholder(size)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "could not render thumbnail")
