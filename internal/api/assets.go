@@ -975,11 +975,24 @@ func (h *Handler) videoFrameThumbnail(ctx context.Context, asset *store.Asset, s
 	}
 	defer release()
 
-	stream, _, _, err := h.dav.OpenStream(ctx, asset.OriginalPath)
+	// Only the containers the demuxer reads are worth spooling. An AVI or an
+	// MTS would download in full and then fail, which measured 14 s of a request
+	// to produce a card it could have drawn immediately.
+	switch strings.ToLower(strings.TrimSpace(asset.OriginalMimeType)) {
+	case "video/mp4", "video/quicktime", "video/x-matroska":
+	default:
+		return "", false
+	}
+
+	stream, contentLength, _, err := h.dav.OpenStream(ctx, asset.OriginalPath)
 	if err != nil {
 		return "", false
 	}
 	defer stream.Close()
+	const maxVideoBytes = 512 << 20
+	if contentLength > maxVideoBytes {
+		return "", false
+	}
 
 	// The demuxer seeks, so the sample has to be a real file. Videos are spooled
 	// to the temp directory and removed as soon as the frame is out.
@@ -989,7 +1002,7 @@ func (h *Handler) videoFrameThumbnail(ctx context.Context, asset *store.Asset, s
 	}
 	spooled := spool.Name()
 	defer os.Remove(spooled)
-	written, copyErr := io.Copy(spool, io.LimitReader(stream, 512<<20))
+	written, copyErr := io.Copy(spool, io.LimitReader(stream, maxVideoBytes))
 	closeErr := spool.Close()
 	if copyErr != nil || closeErr != nil || written == 0 {
 		return "", false
