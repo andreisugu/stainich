@@ -68,7 +68,7 @@ Matroska and FLV rotations are not read at all.
 | Transcoding / HLS | H.264/VP9 renditions, adaptive playback | none, by decision; originals served as stored |
 | Video thumbnails | ffmpeg, every supported container | one H.264 keyframe, mp4/mkv/flv only |
 | Motion photos (Live Photos) | split into still + video, `livePhotoVideoId` set | not split; the pair is imported as two assets |
-| XMP sidecars | read and written | `.xmp` read on upload; nothing written back |
+| XMP sidecars | read and written | `.xmp` read on upload; written back on edit, deleted with the asset, behind `sidecar_write_back` (off) |
 | HEIC in a browser | converted to JPEG on the fly | original served as-is; browsers cannot render it |
 | Undecodable image | thumbnail failure shown per asset | thumbnail request answers 500, no placeholder |
 | Video rotation | honoured from the display matrix | honoured from `tkhd` for mp4/mov/m4v/3gp, quarter turns only |
@@ -158,15 +158,18 @@ Ordered by files affected in this library, cheapest first.
    entry. Revisit when the share moves: an iPhone uploading HEVC by default
    would put camera originals in the 10-100 MB stratum, and that is the number
    to check, not this one.
-2. **XMP sidecar import** — done 2026-12-11, no codec work and no new
-   dependency. `POST /api/assets` reads the `sidecarData` part through
+2. **XMP sidecars** — done 2026-12-11, no codec work and no new dependency.
+   `POST /api/assets` reads the `sidecarData` part through
    `media.ParseSidecarXMP` (`encoding/xml`, stdlib) and puts `dc:description`,
    `xmp:Rating` and `exif:GPSLatitude`/`GPSLongitude` on the asset's exif row,
    the sidecar winning over the embedded values for the fields it carries.
    `features.sidecar` is now true, which is what makes the app send the part at
-   all. The packet is *not* copied into the library: nothing reads one back yet,
-   so a copy would be one extra WebDAV object per upload for no reader. Writing
-   a packet back on metadata edits is still open; see `release-todo.md`.
+   all. The packet is *not* copied into the library on upload: nothing reads one
+   back yet, so a copy would be one extra WebDAV object per upload for no
+   reader. The other direction landed the same day behind an off-by-default
+   flag: `media.EncodeSidecarXMP` writes the same fields to
+   `<original path>.xmp` when an edit changes them, and the purge path deletes
+   that packet. Numbers below.
 3. **FLV wiring** — done 2026-12-11, no new dependency: the demuxer already
    read it, the guard now accepts AVC, and `.flv` is classified as video so the
    thumbnail path reaches it. Numbers below. A handful of files.
@@ -223,6 +226,70 @@ Service after deploy, settled 45 s after the restart:
 `MemoryMax=402,653,184`; the same unit before the change read 289,202,176 /
 337,616,896 / 402,653,184. The peak is unchanged within the noise of the OCR
 and smart-search queues, so nothing here moves the cgroup headroom.
+
+## XMP write-back numbers (2026-12-11)
+
+Measured on the same tree, `CGO_ENABLED=0 -tags vthumb`, deployed to the
+2-core host. The switch is `sidecar_write_back` and it ships off.
+
+| What | Number |
+| --- | --- |
+| Binary, before / after | 14,270,648 / 14,278,840 bytes (+8,192) |
+| New dependencies | none: `encoding/xml` was already linked for the import half |
+| Packet, caption + rating + GPS | 638 bytes |
+| Encode that packet | 1.85 µs/op, 1,190 B/op, 4 allocs/op |
+| Encode and parse it back | 11.6 µs/op, 5,864 B/op, 110 allocs/op |
+| Requests per changed edit | one `PUT` to `<original path>.xmp`, no `stat` |
+| Requests per permanent delete | one `DELETE` of the same derived path, `404` is success |
+| Requests with the flag off | none, and no extra row read |
+
+`PUT` is idempotent, which is what removes the `stat` from the design: the packet
+goes to the derived path whether or not one is already there. One request per
+changed edit, one per permanent delete, no queue, no goroutine, no read-back and
+no sweep — the purge deletes the packet in the same loop that deletes the
+original, so nothing can outlive its asset. The write runs under a 3 s timeout,
+because the edit is already stored by then: a failed or timed-out `PUT` is
+logged and the client still gets its `200`. `DeleteFile` already treats `404` and
+`410` as success, so the missing-packet case is not even logged.
+
+The only requests that are not the `PUT` itself are the `MKCOL`s `PutStream`
+sends for the collections the original already lives in; a host answers them
+"already exists" without touching the file. `EncodeSidecarXMP` writes a minimal
+packet — the packet pseudo-instruction, `x:xmpmeta`, one `rdf:Description` with
+`xmp:Rating` and the two `exif:GPS*` attributes, and the caption inside
+`dc:description/rdf:Alt` — so it is 638 bytes with something in every field, and
+its output parses back through `ParseSidecarXMP` unchanged, `&`, `<`, quotes and
+non-ASCII included. A caption long enough to push the packet past the 1 MiB cap
+is dropped and the packet rebuilt with the rating and location, because a packet
+the parser refuses is worse than one without a caption.
+
+Scope, stated plainly: the hook sits on `w5ApplyAssetUpdate`, which is the only
+writer of description, rating and GPS in this server, and on `w5HardDelete`,
+which is the force-delete and empty-trash path. Deleting *just the file* of a
+trashed asset keeps the row and therefore keeps the packet. External assets and
+read-only libraries are skipped, and so is an upload: the import half's contract
+that an upload writes no `.xmp` still holds.
+
+Live on the real library, flag off (the shipped state): an 850-byte JPEG went up
+(the client saw `HTTP 000` on a 120 s timeout while the storage `PUT` had in fact
+landed, and the retry answered `200 duplicate`), a description, rating and GPS
+edit answered `200` with `description: "Write-back probe 2026-12-11"`,
+`rating: 3`, `latitude: 48.858333`, `longitude: 2.35`, and a `PROPFIND` on
+`.../xmpwb-probe.jpg.xmp` answered `404` while the original answered `207`. No
+`sidecar` line appeared in the journal, which is what "no request" looks like.
+A no-change edit answered `200` in 16.2 s and a rating-only edit in 16.3 s —
+this host's own handler cost, which the flag-off path cannot touch, since it
+adds one boolean test and no query — and the description edit that reindexes FTS
+took 28.0 s. The probe was force-deleted afterwards: `204` in 7.7 s, the asset
+then `404`, and both the original and the derived path `404` on the storage host.
+
+Service after deploy, settled 45 s after the restart:
+`MemoryCurrent=207,032,320`, `MemoryPeak=299,200,512`,
+`MemoryMax=402,653,184`; the same unit before the change read 212,987,904 /
+337,354,752 / 402,653,184. The post-restart peak reset is why the peak is lower
+rather than higher, and 20 minutes later the same unit read 259,174,400 current
+against the untouched 299,200,512 peak, which is the OCR and smart-search
+queues filling their own cache, not the edit path.
 
 ## FLV numbers (2026-12-11)
 

@@ -45,7 +45,18 @@ type w5MockDAV struct {
 	mu    sync.Mutex
 	files map[string][]byte
 	types map[string]string
+	// calls records every request the mock served, method, path and the status
+	// it answered with, so a test can count exactly what a code path asked the
+	// storage host for instead of inferring it from the file tree.
+	calls []w5DAVCall
 	srv   *httptest.Server
+}
+
+// w5DAVCall is one request the mock WebDAV server served.
+type w5DAVCall struct {
+	Method string
+	Path   string
+	Status int
 }
 
 func w5NewMockDAV() *w5MockDAV {
@@ -55,6 +66,26 @@ func w5NewMockDAV() *w5MockDAV {
 }
 
 func (m *w5MockDAV) handle(w http.ResponseWriter, r *http.Request) {
+	recorder := &w5StatusRecorder{ResponseWriter: w, status: http.StatusOK}
+	m.serve(recorder, r)
+	m.mu.Lock()
+	m.calls = append(m.calls, w5DAVCall{Method: r.Method, Path: r.URL.Path, Status: recorder.status})
+	m.mu.Unlock()
+}
+
+// w5StatusRecorder remembers the status a handler wrote, because the mock needs
+// to log a 404 the caller is expected to tolerate.
+type w5StatusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *w5StatusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (m *w5MockDAV) serve(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case "MKCOL":
 		w.WriteHeader(http.StatusCreated)
@@ -87,9 +118,16 @@ func (m *w5MockDAV) handle(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(body)
 	case "DELETE":
 		m.mu.Lock()
+		_, existed := m.files[r.URL.Path]
 		delete(m.files, r.URL.Path)
 		delete(m.types, r.URL.Path)
 		m.mu.Unlock()
+		// A real host answers 404 for an object that is already gone, which is
+		// the answer every delete path here has to tolerate.
+		if !existed {
+			http.NotFound(w, r)
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 	case "PROPFIND":
 		w.Header().Set("Content-Type", `application/xml; charset="utf-8"`)
@@ -110,6 +148,34 @@ func (m *w5MockDAV) countSuffix(suffix string) int {
 		}
 	}
 	return count
+}
+
+// w5Calls returns every request the mock served so far.
+func (m *w5MockDAV) w5Calls() []w5DAVCall {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]w5DAVCall, len(m.calls))
+	copy(out, m.calls)
+	return out
+}
+
+// countCalls reports how many requests used method on a path with the suffix.
+func (m *w5MockDAV) countCalls(method, suffix string) int {
+	count := 0
+	for _, call := range m.w5Calls() {
+		if call.Method == method && strings.HasSuffix(call.Path, suffix) {
+			count++
+		}
+	}
+	return count
+}
+
+// file returns one object the mock holds.
+func (m *w5MockDAV) file(path string) ([]byte, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	body, ok := m.files[path]
+	return body, ok
 }
 
 func (m *w5MockDAV) close() { m.srv.Close() }

@@ -42,6 +42,11 @@ scan_interval_min: 60
 thumb_cache_max_gb: 10
 # Days an asset stays in the trash before it can be purged. Default: 30
 trash_days: 30
+# Write an XMP packet to "<original path>.xmp" when a description, rating or
+# location edit changes those fields, and delete that packet on a permanent
+# delete. One request per changed edit, one per purge; a failure is logged and
+# never fails the edit. Default: false, which makes no WebDAV request at all
+sidecar_write_back: false
 
 # --- Backup -------------------------------------------------------------
 # WebDAV path for the SQLite snapshot when `piclite backup` gets no --out.

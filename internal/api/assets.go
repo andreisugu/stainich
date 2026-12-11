@@ -702,7 +702,7 @@ func (h *Handler) handleUpdateAsset(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	asset, err := h.w5ApplyAssetUpdate(auth.User.ID, id, &req)
+	asset, err := h.w5ApplyAssetUpdate(r.Context(), auth.User.ID, id, &req)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "asset not found")
@@ -746,7 +746,7 @@ func (h *Handler) handleUpdateAssets(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]map[string]any, 0, len(req.IDs))
 	for _, id := range req.IDs {
-		asset, err := h.w5ApplyAssetUpdate(auth.User.ID, id, &update)
+		asset, err := h.w5ApplyAssetUpdate(r.Context(), auth.User.ID, id, &update)
 		if err != nil {
 			continue
 		}
@@ -755,7 +755,7 @@ func (h *Handler) handleUpdateAssets(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-func (h *Handler) w5ApplyAssetUpdate(ownerID, id string, req *w5UpdateAssetRequest) (*store.Asset, error) {
+func (h *Handler) w5ApplyAssetUpdate(ctx context.Context, ownerID, id string, req *w5UpdateAssetRequest) (*store.Asset, error) {
 	visibility := req.Visibility
 	if visibility != nil {
 		switch *visibility {
@@ -777,8 +777,19 @@ func (h *Handler) w5ApplyAssetUpdate(ownerID, id string, req *w5UpdateAssetReque
 			dateTimeOriginal = &parsed
 		}
 	}
-	return h.st.UpdateAssetFields(ownerID, id, req.IsFavorite, visibility, req.Description,
+	// The row before the edit is read only for the sidecar comparison, so with
+	// the flag off an edit costs exactly the queries it always did.
+	var before *store.Asset
+	if h.sidecarWriteBack() {
+		before, _ = h.st.GetAsset(id)
+	}
+	asset, err := h.st.UpdateAssetFields(ownerID, id, req.IsFavorite, visibility, req.Description,
 		req.Latitude, req.Longitude, req.Rating, dateTimeOriginal)
+	if err != nil {
+		return nil, err
+	}
+	h.w5WriteSidecarPacket(ctx, before, asset)
+	return asset, nil
 }
 
 func (h *Handler) handleDeleteAssets(w http.ResponseWriter, r *http.Request) {
@@ -827,6 +838,7 @@ func (h *Handler) w5HardDelete(ctx context.Context, ownerID string, ids []string
 		}
 		if h.dav != nil && asset.OriginalPath != "" {
 			_ = h.dav.DeleteFile(ctx, asset.OriginalPath)
+			h.w5DeleteSidecarPacket(ctx, asset)
 		}
 		if h.thumbs != nil {
 			_ = os.Remove(h.thumbs.PathFor(asset.ID, "thumbnail"))

@@ -37,6 +37,88 @@ var xmpMarkers = [][]byte{
 	[]byte("rdf:Description"),
 }
 
+// ErrNoSidecar is returned when there is nothing to encode. Write-back only
+// reaches the encoder for an asset whose description, rating or location
+// changed, so a nil sidecar is a caller bug and not an empty packet that would
+// overwrite a curated .xmp with nothing.
+var ErrNoSidecar = errors.New("media: no sidecar to encode")
+
+// xmpPacketOpen and xmpPacketClose are the minimal wrapper every reader recognises: the packet
+// pseudo-instruction, the x:xmpmeta element and the rdf:RDF document. It is
+// byte-for-byte the shape darktable and Lightroom write, minus their tool
+// attributes, so a packet PicLite writes looks like one the curator could have.
+const (
+	xmpPacketOpen = `<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>` + "\n" +
+		`<x:xmpmeta xmlns:x="adobe:ns:meta/">` + "\n" +
+		` <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">` + "\n" +
+		`  <rdf:Description rdf:about=""` + "\n" +
+		`    xmlns:dc="http://purl.org/dc/elements/1.1/"` + "\n" +
+		`    xmlns:xmp="http://ns.adobe.com/xap/1.0/"` + "\n" +
+		`    xmlns:exif="http://ns.adobe.com/exif/1.0/"`
+	xmpPacketClose = "  </rdf:Description>\n" +
+		" </rdf:RDF>\n" +
+		"</x:xmpmeta>\n" +
+		`<?xpacket end="w"?>` + "\n"
+)
+
+// EncodeSidecarXMP writes the packet that sits beside an original: the display
+// fields a curator edits, in a form ParseSidecarXMP reads back unchanged. Only
+// dc:description, xmp:Rating and the two exif GPS attributes are written, so the
+// packet stays a few hundred bytes and nothing this server does not own (the
+// camera fields, the history) is invented into it.
+func EncodeSidecarXMP(s *Sidecar) ([]byte, error) {
+	if s == nil {
+		return nil, ErrNoSidecar
+	}
+	out := encodeSidecarXMP(*s)
+	if len(out) <= MaxSidecarBytes {
+		return out, nil
+	}
+	// A caption this long cannot be a packet a reader accepts, since the parser
+	// refuses anything over the cap. The rating and the location still belong
+	// beside the file, so the packet is rebuilt without the caption.
+	slim := *s
+	slim.Description = ""
+	return encodeSidecarXMP(slim), nil
+}
+
+func encodeSidecarXMP(s Sidecar) []byte {
+	var buf bytes.Buffer
+	buf.WriteString(xmpPacketOpen)
+	if s.Rating != nil {
+		buf.WriteString(` xmp:Rating="`)
+		buf.WriteString(strconv.Itoa(*s.Rating))
+		buf.WriteString(`"`)
+	}
+	// Six decimals is under a decimetre of ground: finer than any camera
+	// records and exactly what the parser reads back.
+	for _, coord := range []struct {
+		attr  string
+		value *float64
+	}{
+		{attr: "exif:GPSLatitude", value: s.Latitude},
+		{attr: "exif:GPSLongitude", value: s.Longitude},
+	} {
+		if coord.value == nil {
+			continue
+		}
+		buf.WriteString("\n    ")
+		buf.WriteString(coord.attr)
+		buf.WriteString(`="`)
+		buf.WriteString(strconv.FormatFloat(*coord.value, 'f', 6, 64))
+		buf.WriteString(`"`)
+	}
+	buf.WriteString(">\n")
+	if s.Description != "" {
+		buf.WriteString("   <dc:description>\n    <rdf:Alt>\n" +
+			`     <rdf:li xml:lang="x-default">`)
+		_ = xml.EscapeText(&buf, []byte(s.Description))
+		buf.WriteString("</rdf:li>\n    </rdf:Alt>\n   </dc:description>\n")
+	}
+	buf.WriteString(xmpPacketClose)
+	return buf.Bytes()
+}
+
 // ParseSidecarXMP reads the fields PicLite stores from an XMP packet. Parsing is
 // lenient: a truncated packet keeps whatever was read before the break, because
 // half a caption is still better than none. What is not lenient is the packet

@@ -100,3 +100,89 @@ func TestParseSidecarXMPToleratesTruncatedPacket(t *testing.T) {
 		t.Fatalf("rating = %v, want 3", meta.Rating)
 	}
 }
+
+// The packet PicLite writes must be one it can read back, or write-back would
+// replace a curated .xmp with a file the parser silently drops. Every case here
+// is already in the parser's canonical form (single spaces, no leading or
+// trailing blank), which is the form a parsed packet hands to the encoder.
+func TestEncodeSidecarXMPRoundTrips(t *testing.T) {
+	lat, lon := 48.858333, 2.350000
+	neg, zero := -33.868800, 0.0
+	rating := func(n int) *int { return &n }
+	for _, tc := range []struct {
+		name string
+		in   Sidecar
+	}{
+		{name: "description only", in: Sidecar{Description: "Ridge at dawn"}},
+		{name: "markup in the caption", in: Sidecar{Description: `a & b < c d > e "f" 'g'`}},
+		{name: "non-ASCII caption", in: Sidecar{Description: "Été à Tromsø — 霧の谷 4×5"}},
+		{name: "rating zero", in: Sidecar{Rating: rating(0)}},
+		{name: "rating five", in: Sidecar{Rating: rating(5)}},
+		{name: "rating minus one", in: Sidecar{Rating: rating(-1)}},
+		{name: "gps north east", in: Sidecar{Latitude: &lat, Longitude: &lon}},
+		{name: "gps south east", in: Sidecar{Latitude: &neg, Longitude: &lon}},
+		{name: "gps zero", in: Sidecar{Latitude: &zero, Longitude: &zero}},
+		{name: "everything", in: Sidecar{
+			Description: `Kiosk & "shutter" <test> 霧`,
+			Rating:      rating(3),
+			Latitude:    &lat,
+			Longitude:   &lon,
+		}},
+		{name: "empty sidecar", in: Sidecar{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			packet, err := EncodeSidecarXMP(&tc.in)
+			if err != nil {
+				t.Fatalf("encode %q: %v", tc.name, err)
+			}
+			if len(packet) == 0 || len(packet) > MaxSidecarBytes {
+				t.Fatalf("packet is %d bytes, want 1..%d", len(packet), MaxSidecarBytes)
+			}
+			back, err := ParseSidecarXMP(packet)
+			if err != nil {
+				t.Fatalf("parse our own packet %q: %v", tc.name, err)
+			}
+			if back.Description != tc.in.Description {
+				t.Fatalf("description round-trip = %q, want %q (packet %s)",
+					back.Description, tc.in.Description, packet)
+			}
+			switch {
+			case tc.in.Rating == nil && back.Rating != nil:
+				t.Fatalf("rating round-trip = %d, want absent", *back.Rating)
+			case tc.in.Rating != nil && (back.Rating == nil || *back.Rating != *tc.in.Rating):
+				t.Fatalf("rating round-trip = %v, want %d", back.Rating, *tc.in.Rating)
+			}
+			for _, axis := range []struct {
+				name string
+				in   *float64
+				out  *float64
+				slop float64
+			}{
+				{name: "latitude", in: tc.in.Latitude, out: back.Latitude, slop: 0.0000005},
+				{name: "longitude", in: tc.in.Longitude, out: back.Longitude, slop: 0.0000005},
+			} {
+				if axis.in == nil {
+					if axis.out != nil {
+						t.Fatalf("%s round-trip = %v, want absent", axis.name, *axis.out)
+					}
+					continue
+				}
+				if axis.out == nil {
+					t.Fatalf("%s round-trip absent, want %v", axis.name, *axis.in)
+				}
+				if math.Abs(*axis.out-*axis.in) > axis.slop {
+					t.Fatalf("%s round-trip = %v, want %v", axis.name, *axis.out, *axis.in)
+				}
+			}
+		})
+	}
+}
+
+// A nil sidecar is a programming error, not an empty packet: the caller decides
+// whether an edit is worth writing, and an empty packet would overwrite a
+// curated one with nothing.
+func TestEncodeSidecarXMPRejectsNil(t *testing.T) {
+	if packet, err := EncodeSidecarXMP(nil); err == nil {
+		t.Fatalf("EncodeSidecarXMP(nil) = %d bytes, want an error", len(packet))
+	}
+}

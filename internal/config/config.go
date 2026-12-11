@@ -84,6 +84,11 @@ type Config struct {
 	ThumbCacheMaxGB   int             `yaml:"thumb_cache_max_gb"`   // soft limit on the disk thumb cache
 	TrashDays         int             `yaml:"trash_days"`           // default 30
 	Libraries         []LibraryConfig `yaml:"libraries"`
+	// SidecarWriteBack mirrors a description, rating or location edit into an
+	// ".xmp" packet beside the original, and removes that packet on a permanent
+	// delete. Off by default: the storage holds no packets yet, and with the
+	// flag off an edit costs no WebDAV request at all.
+	SidecarWriteBack bool `yaml:"sidecar_write_back"`
 
 	// PathPrefixes maps original Immich path prefixes to WebDAV prefixes for
 	// import-immich; the longest matching prefix wins. The importer already
@@ -199,6 +204,14 @@ func (c *Config) GetScanWorkers() int {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return clampScanWorkers(c.ScanWorkers)
+}
+
+// GetSidecarWriteBack reports whether an edit is mirrored into an XMP packet
+// beside the original. False when unset, which is the shipped default.
+func (c *Config) GetSidecarWriteBack() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.SidecarWriteBack
 }
 
 // normalizeStreamMode lowercases the mode and maps the empty value to auto.

@@ -85,7 +85,8 @@ inside the `.mp4` files that are 22,907 of the 23,134 videos, while `.webm` is 3
 files, `.mts` 51 and `.avi` 41, counted on 2026-12-11. That placement rested on an
 untested guess — the guess was that a third of the library was HEVC. The census
 of 2026-12-11 says 0.82%, 190 of 23,134, and HEVC is now settled below rather
-than waiting to be built.
+than waiting to be built. XMP write-back is settled there too, on the same day,
+and the long tail is what is left.
 
 - [x] **HEVC video thumbnails. Measured 2026-12-11, not built.** The census is
   in [`format-parity.md`](format-parity.md): 0.82% of the live videos are HEVC,
@@ -103,22 +104,23 @@ than waiting to be built.
   reopening trigger is not a code change but a library change: camera originals
   landing in the 10-100 MB stratum at iPhone rates. HEIC/HEIF stills are a
   separate question and still zero files.
-- **XMP sidecars: write-back.** Nothing writes a packet back into the library,
-  so a description edited in PicLite never reaches a `.xmp` and no `.xmp` is
-  ever created. The import half landed on 2026-12-11 (see
-  [`format-parity.md`](format-parity.md)) and that is the half that loses data
-  when it is missing. Decision settled 2026-12-11: neither of the two costs is
-  real. `PUT` is idempotent, so no `stat` is needed — the packet goes to
-  `<original path>.xmp` in one request, and only when description, rating or GPS
-  actually changed. The orphan pile cannot form either: the permanent-delete
-  path already knows the path, so it issues one `DELETE` for the same derived
-  path and treats `404` as success, and no packet outlives its asset. It is
-  gated behind a config flag that defaults to off, because the storage holds no
-  `.xmp` at all (0 rows, measured 2026-12-11) and 3,260 of 221,309 assets carry
-  a description, so with the flag off the cost is exactly zero. Note what this
-  is for: Immich's mobile flow sends the packet as an upload part, which the
-  import half already reads, so write-back serves external tools and other
-  servers, not PicLite itself.
+- [x] **XMP sidecars: write-back.** Done 2026-12-11: a description, rating or
+  GPS edit writes one packet to `<original path>.xmp`, and the permanent-delete
+  path deletes that packet, both behind `sidecar_write_back`, which ships off.
+  Numbers in [`format-parity.md`](format-parity.md). Nothing wrote a packet back
+  before this, so a description edited in PicLite never reached a `.xmp` and no
+  `.xmp` was ever created; the import half landed on 2026-12-11 and is the half
+  that loses data when it is missing. Neither cost turned out to be real. `PUT`
+  is idempotent, so no `stat` is needed — the packet goes out in one request, and
+  only when description, rating or GPS actually changed. The orphan pile cannot
+  form either: the permanent-delete path already knows the path, so it issues one
+  `DELETE` for the same derived path and treats `404` as success, and no packet
+  outlives its asset. The flag defaults to off, because the storage holds no
+  `.xmp` at all (0 rows, measured 2026-12-11) and 3,260 of 221,309 assets carry a
+  description, so with the flag off the cost is exactly zero. Note what this is
+  for: Immich's mobile flow sends the packet as an upload part, which the import
+  half already reads, so write-back serves external tools and other servers, not
+  PicLite itself.
 - [x] **FLV.** Done 2026-12-11: the H.264 guard accepts FLV and the serving
   path admits `video/x-flv`; numbers in [`format-parity.md`](format-parity.md).
 - **VP8/VP9 for WebM.** Container support is already there via Matroska; the
