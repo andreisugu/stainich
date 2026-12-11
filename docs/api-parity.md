@@ -7,8 +7,8 @@ diff or a live request, not from reading feature lists.
 Measured on 2026-12-10 against the v3.4.2 OpenAPI document (the same version
 `/api/server/version` reports).
 
-**Current state: 263 routes registered, covering 244 of the 287 operations in
-the spec; 43 are missing.**
+**Current state: 264 routes registered, covering 245 of the 287 operations in
+the spec; 42 are missing.**
 When this document was first written the numbers were 126 and 186. Every
 operation closed since then is listed under "Closed since the first measurement";
 the per-area remainder is the appendix below.
@@ -87,6 +87,7 @@ Each item was implemented, tested and then probed live against a scratch library
 | Libraries | 7 | Library records over a new table, with statistics counted from `assets.library_id`. The scan endpoint records that a scan was asked for rather than walking storage: importing belongs to the periodic scanner. |
 | Backups and asset files | 8 | Lists, deletes and downloads the nightly `.sql.gz` backups from the directory the timer already writes, and exposes an asset's files on storage through the same streaming helper the original route uses. Backup names are validated against traversal before any filesystem call; restore, upload and file delete stay unbuilt. File delete is trash-only: a live asset answers 409 and keeps its bytes. Restore stages a validated copy and hands the swap to an ExecStartPre hook, since SQLite cannot replace its own file. |
 | State and refusals | 8 | The two `/system-metadata` state answers, a reverse geocode that says it is not configured, admin user restore, install detection, and three admin writes that refuse instead of accepting what they would drop. |
+| Download archive | 1 | `POST /download/archive` streams the originals as a store-only zip, one entry per asset named after `originalFileName` and disambiguated rather than overwritten. Ids are filtered exactly as `/download/info` filters them (unknown, foreign and trashed dropped), and more than 1000 in one request is refused before the first storage read. |
 
 Asset metadata and memories now stream: `AssetMetadataV1`, `MemoriesV1`/`V2`
 and `MemoryToAssetsV1` are emitted in checkpoint order, and removals leave
@@ -98,9 +99,31 @@ Still not streamed: partners, stacks, OCR and edits. Those tables have no
 `update_id` of their own, so each needs a derived ordering before it can join the
 stream; nothing there is more than a page of work once that exists.
 
+The archive streams for the same reason and at the same cost: a selection holds
+one 64 KiB buffer and one storage read at a time, and nothing is re-encoded.
+Measured live on 2026-12-11: twelve originals totalling 73,275,823 bytes became a
+73,277,711-byte zip in 28.2 s behind a 0.24 s first byte (2.6 MB/s off the WebDAV
+mount), with the process at 65 MB live and a 132.7 MB peak for the transfer; the
+264 MB it sat at a minute later is the background thumbnail scanner, which was
+decoding frames throughout. Two originals of 327,412 bytes took 0.83 s behind a
+0.29 s first byte, and the archive's entry sizes summed to exactly the `totalSize`
+`/download/info` had just quoted. The 1001-id refusal answered in 0.39 s, before
+touching storage. `archive/zip` costs 53,248 bytes of binary (14,303,416 ->
+14,356,664) and no dependency.
+
+Who this is for: the browser, not the phone. The v3.4.2 Flutter app's
+`download.service.dart` is 181 lines of per-asset `getAssetMedia` and never calls
+`/download/archive`, so what closed here is the web client's selection download,
+which asks `/download/info` for the size and then for the zip. The `key`/`slug`
+query pair a shared link would send is not honoured — this route wants the
+account key — so shared-link zips are still unbuilt. `edited` is accepted and
+answered with the original, which is what Immich returns for an asset that has no
+edited version; this server keeps edits as parameters and re-encodes nothing.
+
 ## Still missing, in the order I would take them
 
-Nothing left in this tier. What remains is the block below, deliberately skipped.
+Nothing. Every operation still absent is named in the block below and was
+declined there; the appendix is a ledger, not a queue.
 
 ## Deliberately not doing
 
@@ -126,7 +149,6 @@ Nothing left in this tier. What remains is the block below, deliberately skipped
 | `passkeys` | 8 | `GET /passkeys`<br>`POST /passkeys/authentication/finish`<br>`POST /passkeys/authentication/start`<br>`POST /passkeys/registration/finish`<br>`POST /passkeys/registration/start`<br>`DELETE /passkeys/{id}`<br>`GET /passkeys/{id}`<br>`PATCH /passkeys/{id}` |
 | `workflows` | 8 | `GET /workflows`<br>`POST /workflows`<br>`GET /workflows/triggers`<br>`DELETE /workflows/{id}`<br>`GET /workflows/{id}`<br>`PUT /workflows/{id}`<br>`GET /workflows/{id}/logs`<br>`GET /workflows/{id}/share` |
 | `plugins` | 4 | `GET /plugins`<br>`GET /plugins/methods`<br>`GET /plugins/templates`<br>`GET /plugins/{id}` |
-| `download` | 1 | `POST /download/archive` |
 
 Counts are per operation, not per path. Read this with the two traps above in
 mind.

@@ -1,8 +1,14 @@
 package api
 
 import (
+	"archive/zip"
 	"errors"
+	"fmt"
+	"io"
+	"log"
 	"net/http"
+	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,6 +20,11 @@ import (
 
 // w5LargeAssetBytes is the size above which the app calls an asset large.
 const w5LargeAssetBytes = 100 << 20
+
+// w5ArchiveMaxAssets bounds one archive request. The zip streams with a single
+// 64 KiB buffer, so the cost of an asset is one serial storage read, not memory:
+// the cap is there to refuse a request that would pin the box for an hour.
+const w5ArchiveMaxAssets = 1000
 
 // w5QueueTypes maps Immich's queue names onto this server's job types.
 var w5QueueTypes = map[string]string{
@@ -133,6 +144,141 @@ func (h *Handler) handleDownloadInfo(w http.ResponseWriter, r *http.Request) {
 		"archives":  []map[string]any{{"assetIds": kept, "size": total}},
 		"totalSize": total,
 	})
+}
+
+// handleDownloadArchive streams the originals of the requested assets as a zip:
+// the second half of the flow POST /download/info sizes. It filters ids exactly
+// as the estimate does, so the ids the client was told to ask for are the ids it
+// gets back.
+func (h *Handler) handleDownloadArchive(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	var req struct {
+		ArchiveName string   `json:"archiveName"`
+		AssetIDs    []string `json:"assetIds"`
+		Edited      bool     `json:"edited"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if len(req.AssetIDs) == 0 {
+		writeError(w, http.StatusBadRequest, "assetIds is required")
+		return
+	}
+	if len(req.AssetIDs) > w5ArchiveMaxAssets {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf(
+			"at most %d assets per archive, got %d", w5ArchiveMaxAssets, len(req.AssetIDs)))
+		return
+	}
+	if h.dav == nil {
+		writeError(w, http.StatusNotFound, "storage is not configured")
+		return
+	}
+
+	// Resolve before the first byte goes out: a bad id has to fail as a JSON
+	// error, not as half a zip. Unknown, foreign and trashed ids are dropped the
+	// way AssetSizes drops them; locked-folder assets stay behind the session.
+	assets := make([]*store.Asset, 0, len(req.AssetIDs))
+	seen := make(map[string]struct{}, len(req.AssetIDs))
+	for _, id := range req.AssetIDs {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		asset, err := h.st.GetAsset(id)
+		if err != nil {
+			continue
+		}
+		if asset.OriginalPath == "" || asset.DeletedAt != nil || !h.w5CanReadAsset(auth, asset) {
+			continue
+		}
+		assets = append(assets, asset)
+	}
+	if len(assets) == 0 {
+		writeError(w, http.StatusNotFound, "no downloadable assets")
+		return
+	}
+
+	// `edited` asks for edited pixels where they exist. This server keeps edits
+	// as parameters and re-encodes nothing, so the original is the honest answer
+	// and the same one Immich gives an asset with no edited version.
+
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition",
+		fmt.Sprintf("attachment; filename=%q", w5ArchiveFileName(req.ArchiveName)))
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+
+	zw := zip.NewWriter(w)
+	// One buffer and one entry in flight: the archive never holds a whole asset.
+	buf := make([]byte, 64<<10)
+	used := make(map[string]bool, len(assets))
+	for _, asset := range assets {
+		stream, _, _, err := h.dav.OpenStream(r.Context(), asset.OriginalPath)
+		if err != nil {
+			// Nothing was written for this entry, so dropping it leaves a valid
+			// zip; the scanner owns the missing file.
+			log.Printf("download archive: skipped %s: %v", asset.ID, err)
+			continue
+		}
+		header := &zip.FileHeader{
+			Name:   w5ArchiveEntryName(asset, used),
+			Method: zip.Store, // the payload is already compressed
+		}
+		if !asset.FileCreatedAt.IsZero() {
+			header.Modified = asset.FileCreatedAt
+		}
+		entry, err := zw.CreateHeader(header)
+		if err != nil {
+			_ = stream.Close()
+			log.Printf("download archive: stopped at %s: %v", asset.ID, err)
+			return
+		}
+		_, copyErr := io.CopyBuffer(entry, stream, buf)
+		closeErr := stream.Close()
+		if copyErr != nil || closeErr != nil {
+			// Bytes for this entry are already on the wire, so the archive is
+			// short: stop instead of writing a header over a partial entry.
+			log.Printf("download archive: stopped mid-entry %s: copy=%v close=%v",
+				asset.ID, copyErr, closeErr)
+			return
+		}
+	}
+	if err := zw.Close(); err != nil {
+		log.Printf("download archive: close: %v", err)
+	}
+}
+
+// w5ArchiveFileName turns the client's archiveName into a download name that
+// cannot escape the attachment directory.
+func w5ArchiveFileName(name string) string {
+	name = strings.TrimSpace(name)
+	name = strings.TrimSuffix(name, ".zip")
+	name = strings.TrimSpace(path.Base(strings.ReplaceAll(name, `\`, "/")))
+	if name == "" || name == "." || name == ".." || name == "/" {
+		return "immich-download-" + time.Now().UTC().Format("20060102T150405Z") + ".zip"
+	}
+	return name + ".zip"
+}
+
+// w5ArchiveEntryName gives each entry the asset's original name, falling back to
+// its id, and disambiguates repeats instead of overwriting them.
+func w5ArchiveEntryName(asset *store.Asset, used map[string]bool) string {
+	name := path.Base(strings.ReplaceAll(asset.OriginalFileName, `\`, "/"))
+	if name == "" || name == "." || name == ".." || name == "/" {
+		name = asset.ID
+	}
+	ext := path.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	candidate := name
+	for i := 1; used[candidate]; i++ {
+		candidate = stem + "-" + strconv.Itoa(i) + ext
+	}
+	used[candidate] = true
+	return candidate
 }
 
 func (h *Handler) w5QueueDTO(name, jobType string) map[string]any {
