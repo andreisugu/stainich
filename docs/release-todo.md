@@ -76,11 +76,14 @@ The measured list lives in [`format-parity.md`](format-parity.md); this is the
 backlog derived from it, ordered by files affected.
 
 The unattended parity run works this list in **cost order**, not the order the
-bullets appear: FLV, video rotation, XMP write-back, then the decoder and
-container work (VP8/VP9, HEVC, `.mts`, RAW). The cheap ones are small diffs with
-no new dependency and no measured memory risk, so they land first and prove the
-loop; decoder work stays behind until then, because a mistake there is a
-per-asset crash path rather than a missing feature.
+bullets appear: FLV, video rotation, HEVC, XMP write-back, then the long tail
+(VP8/VP9, `.mts`, `.avi`, RAW). Cheap diffs with no new dependency land first and
+prove the loop, and decoder work stays behind them because a mistake there is a
+per-asset crash path rather than a missing feature. Cost is weighed against
+*files affected*, which is why HEVC now precedes the container tail: it hides
+inside the `.mp4` files that are 22,907 of the 23,134 videos, while `.webm` is 39
+files, `.mts` 51 and `.avi` 41, counted on 2026-12-11. A decoder each for under a
+hundred files is not worth the risk; one for a third of the library is.
 
 - **HEVC video thumbnails.** `gen2brain/h265`, added to `internal/vthumb` the
   same way H.264 was: one keyframe through the low-level decoder, never the
