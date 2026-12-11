@@ -101,9 +101,10 @@ per-asset crash path rather than a missing feature.
   path admits `video/x-flv`; numbers in [`format-parity.md`](format-parity.md).
 - **VP8/VP9 for WebM.** Container support is already there via Matroska; the
   decoder is not.
-- **Video rotation.** The display matrix in `tkhd` is ignored, so a
-  landscape-coded portrait video would come out sideways. Every sampled file
-  was 0°, so nothing is visibly wrong today.
+- [x] **Video rotation.** Done 2026-12-11: the `tkhd` display matrix is parsed
+  off the existing `ReaderAt` and a clean 0/90/180/270 quarter turn is applied to
+  the decoded keyframe; anything tilted, scaled or mirrored stays as coded.
+  Numbers in [`format-parity.md`](format-parity.md).
 - **MPO, JPEG 2000, PSD, `.raw`, `.rw2`** are accepted by Immich and not
   advertised here. RAW needs libraw-class decoding, which a `CGO_ENABLED=0`
   binary cannot carry.
