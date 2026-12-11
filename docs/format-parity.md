@@ -162,37 +162,6 @@ Measured on the same tree, `CGO_ENABLED=0 -tags vthumb`, deployed to the
 | What | Number |
 | --- | --- |
 | Binary, before / after | 14,225,592 / 14,266,552 bytes (+40,960) |
-| New dependencies | none: the flv reader was already in the pinned `gen2brain/demux` |
-| Decode, 4,824-byte 64×48 FLV | 205 µs/op, 178 KB/op, 168 allocs/op (`-benchtime=50x`) |
-| Live thumbnail, first / cached | 251 ms / 94 ms, 1,659-byte 64×48 JPEG |
-| Upload / force delete | 38.8 s / 17.8 s (both dominated by the WebDAV host) |
-
-The guard still refuses non-AVC FLV: a synthetic codec-12 file fails
-`h264Track` before any sample is read. Indexing reads tag headers through the
-same `ReaderAt` as the other containers, so nothing buffers a whole video; the
-fixture's 4,824 bytes were simply all header and one sample.
-
-Live on the real library: a 4,824-byte H.264 FLV (`h264_aac.flv` from the
-demux testdata) uploaded with `video/x-flv` came back `201`; the first
-thumbnail request answered `200 image/jpeg`, 1,659 bytes, `64×48`, in 251 ms,
-and the log line was `thumbnail: decoded a video frame ... (read 4824 bytes of
-4824)`. The asset was force-deleted afterwards (`204`, then `404`).
-
-Service after deploy, settled 45 s after the restart:
-`MemoryCurrent=194,076,672`, `MemoryPeak=288,899,072`,
-`MemoryMax=402,653,184`; the same unit before the change read 181,157,888 /
-337,604,608 / 402,653,184. The peak counter resets on restart, so the
-after-restart figure is the comparable one, and it stays well under the
-402.7 MB cap.
-
-## FLV numbers (2026-12-11)
-
-Measured on the same tree, `CGO_ENABLED=0 -tags vthumb`, deployed to the
-2-core host.
-
-| What | Number |
-| --- | --- |
-| Binary, before / after | 14,225,592 / 14,266,552 bytes (+40,960) |
 | New dependencies | none: the `flv` reader was already in the pinned `gen2brain/demux` module, previously unlinked |
 | Decode, 4,824-byte 64x48 H.264 FLV | 205 µs/op, 179 KB/op, 168 allocs/op |
 | Thumbnail request, first / cached | 251 ms / 94 ms (1,659-byte 64x48 JPEG) |
