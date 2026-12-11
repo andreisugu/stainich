@@ -161,8 +161,30 @@ class OcrEngine:
                 "rapidocr-onnxruntime is missing; install it with\n"
                 "  uv pip install rapidocr-onnxruntime pillow"
             ) from exc
-        self.engine = RapidOCR()
+        # One engine per thread: sharing a single onnxruntime session across
+        # threads serialises inference, which turns eight workers into one.
+        self.local = threading.local()
+        self.first = self._new_engine()
         self.min_confidence = min_confidence
+
+    def _engine(self):
+        engine = getattr(self.local, "engine", None)
+        if engine is None:
+            engine = self.first if self._claimed_first() else self._new_engine()
+            self.local.engine = engine
+        return engine
+
+    @staticmethod
+    def _new_engine():
+        # One onnxruntime thread per session: the pool is the outer thread count,
+        # and letting each session spawn its own threads makes them thrash.
+        return RapidOCR(intra_op_num_threads=1)
+
+    def _claimed_first(self) -> bool:
+        if getattr(self.local, "used_first", False):
+            return False
+        self.local.used_first = True
+        return True
 
     def run(self, image_bytes: bytes) -> str:
         from io import BytesIO
@@ -171,7 +193,7 @@ class OcrEngine:
 
         with Image.open(BytesIO(image_bytes)) as img:
             width, height = img.size
-        result, _ = self.engine(image_bytes)
+        result, _ = self._engine()(image_bytes)
         lines = []
         for box, text, score in result or []:
             if float(score) < self.min_confidence or not text.strip():
@@ -220,13 +242,14 @@ class ClipEngine:
             model_name, pretrained=pretrained)
         self.model.eval()
         self.tokenizer = open_clip.get_tokenizer(model_name)
-        self.lock = threading.Lock()
         self.model_name = model_name
         self.pretrained = pretrained
 
     def _encode(self, tensor):
         torch = self.torch
-        with self.lock, torch.no_grad():
+        # No lock: each thread gets its own forward pass and torch releases the
+        # GIL there. A shared lock made four workers behave like one.
+        with torch.no_grad():
             features = self.model.encode_image(tensor)
             features = features / features.norm(dim=-1, keepdim=True)
         return features[0].tolist()
@@ -244,7 +267,7 @@ class ClipEngine:
     def text(self, query: str) -> str:
         tokens = self.tokenizer([query])
         torch = self.torch
-        with self.lock, torch.no_grad():
+        with torch.no_grad():
             features = self.model.encode_text(tokens)
             features = features / features.norm(dim=-1, keepdim=True)
         return json.dumps({"embedding": features[0].tolist(),
