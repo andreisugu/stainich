@@ -111,7 +111,9 @@ and the long tail is what is left.
   before this, so a description edited in PicLite never reached a `.xmp` and no
   `.xmp` was ever created; the import half landed on 2026-12-11 and is the half
   that loses data when it is missing. Neither cost turned out to be real. `PUT`
-  is idempotent, so no `stat` is needed — the packet goes out in one request, and
+  is idempotent, so no `stat` is needed — the packet goes out in one request
+  (through `PutStreamExisting`, because the original's directory already exists
+  and the collection walk cost five extra `MKCOL`s), and
   only when description, rating or GPS actually changed. The orphan pile cannot
   form either: the permanent-delete path already knows the path, so it issues one
   `DELETE` for the same derived path and treats `404` as success, and no packet

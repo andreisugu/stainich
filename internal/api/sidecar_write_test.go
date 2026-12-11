@@ -156,6 +156,26 @@ func TestEditWritesOnePacketForARealChange(t *testing.T) {
 	}
 }
 
+// The packet write costs exactly one request. A MKCOL per path segment would be
+// pure overhead: the packet's directory is the original's, and that exists
+// because the original is in it.
+func TestEditWritesPacketInOneRequest(t *testing.T) {
+	f := newWriteBackFixture(t, true)
+	id := f.upload(t, "WRITE_0003.jpg", 30)
+	original := f.originalPath(t, id)
+
+	before := len(f.dav.w5Calls())
+	f.edit(t, id, map[string]any{"description": "one request"})
+	calls := f.dav.w5Calls()[before:]
+
+	if len(calls) != 1 {
+		t.Fatalf("a changed edit made %d storage requests, want 1: %v", len(calls), calls)
+	}
+	if calls[0].Method != "PUT" || calls[0].Path != "/"+original+".xmp" {
+		t.Fatalf("the one request was %s %s, want PUT /%s.xmp", calls[0].Method, calls[0].Path, original)
+	}
+}
+
 // Re-sending the same values is not a change, and it must not cost a request:
 // the same PUT with the same body would be pure noise on the storage host.
 func TestEditWritesNoPacketWithoutAChange(t *testing.T) {

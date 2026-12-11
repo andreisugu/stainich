@@ -553,13 +553,27 @@ func (c *Client) OpenStream(ctx context.Context, relPath string) (io.ReadCloser,
 
 // PutStream streams r into relPath, creating parent collections first.
 func (c *Client) PutStream(ctx context.Context, relPath string, r io.Reader, size int64, contentType string) error {
+	return c.putStream(ctx, relPath, r, size, contentType, true)
+}
+
+// PutStreamExisting streams r into relPath without creating the parent
+// collections. It is for an object written beside one already stored, where
+// MkcolAll would spend a MKCOL per path segment to learn what the caller
+// already knows: the directory is there, because the original is in it.
+func (c *Client) PutStreamExisting(ctx context.Context, relPath string, r io.Reader, size int64, contentType string) error {
+	return c.putStream(ctx, relPath, r, size, contentType, false)
+}
+
+func (c *Client) putStream(ctx context.Context, relPath string, r io.Reader, size int64, contentType string, createParents bool) error {
 	clean, err := cleanRelPath(relPath)
 	if err != nil {
 		return err
 	}
-	if dir := path.Dir(clean); dir != "." && dir != "/" {
-		if err := c.MkcolAll(ctx, dir); err != nil {
-			return err
+	if createParents {
+		if dir := path.Dir(clean); dir != "." && dir != "/" {
+			if err := c.MkcolAll(ctx, dir); err != nil {
+				return err
+			}
 		}
 	}
 	if contentType == "" {

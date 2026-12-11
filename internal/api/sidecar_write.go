@@ -112,7 +112,7 @@ func (h *Handler) w5WriteSidecarPacket(ctx context.Context, before, after *store
 	dest := xmpSidecarPath(after.OriginalPath)
 	ctx, cancel := context.WithTimeout(ctx, sidecarWriteTimeout)
 	defer cancel()
-	if err := h.dav.PutStream(ctx, dest, bytes.NewReader(packet), int64(len(packet)), xmpSidecarMimeType); err != nil {
+	if err := h.dav.PutStreamExisting(ctx, dest, bytes.NewReader(packet), int64(len(packet)), xmpSidecarMimeType); err != nil {
 		log.Printf("sidecar: could not write %q: %v", dest, err)
 	}
 }

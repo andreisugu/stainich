@@ -239,7 +239,7 @@ Measured on the same tree, `CGO_ENABLED=0 -tags vthumb`, deployed to the
 | Packet, caption + rating + GPS | 638 bytes |
 | Encode that packet | 1.85 µs/op, 1,190 B/op, 4 allocs/op |
 | Encode and parse it back | 11.6 µs/op, 5,864 B/op, 110 allocs/op |
-| Requests per changed edit | one `PUT` to `<original path>.xmp`, no `stat` |
+| Requests per changed edit | one `PUT` to `<original path>.xmp`, no `stat`, no `MKCOL` |
 | Requests per permanent delete | one `DELETE` of the same derived path, `404` is success |
 | Requests with the flag off | none, and no extra row read |
 
@@ -252,9 +252,13 @@ because the edit is already stored by then: a failed or timed-out `PUT` is
 logged and the client still gets its `200`. `DeleteFile` already treats `404` and
 `410` as success, so the missing-packet case is not even logged.
 
-The only requests that are not the `PUT` itself are the `MKCOL`s `PutStream`
-sends for the collections the original already lives in; a host answers them
-"already exists" without touching the file. `EncodeSidecarXMP` writes a minimal
+The `PUT` is the only request. `PutStream` creates parent collections first,
+which costs a `MKCOL` per path segment — six requests for a library path, on a
+write whose directory is the original's and therefore already exists — so the
+packet goes through `PutStreamExisting`, the same write without the collection
+walk. `TestEditWritesPacketInOneRequest` counts every request the mock storage
+host served and asks for exactly one; against `PutStream` it reports the six
+(`MKCOL` x5 plus the `PUT`), so the guard is not cosmetic. `EncodeSidecarXMP` writes a minimal
 packet — the packet pseudo-instruction, `x:xmpmeta`, one `rdf:Description` with
 `xmp:Rating` and the two `exif:GPS*` attributes, and the caption inside
 `dc:description/rdf:Alt` — so it is 638 bytes with something in every field, and
