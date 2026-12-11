@@ -133,8 +133,11 @@ anyway would move the estimate to 2.25%, which is the pessimistic bound and not
 the measurement.
 
 The shape is the finding. HEVC is not spread through the library, it is
-concentrated in the tail: nothing under 10 MB, 2.5% of 10–100 MB, 30% of the
-324 files over 100 MB. A decoder would therefore be reached almost only by the
+concentrated in the tail: none in the sample under 10 MB, 2.5% of 10–100 MB, 30%
+of the 324 files over 100 MB. Those rows are samples, not totals, and one
+counterexample is already known — `2fa2848f-3aca-42eb-9aab-d64c3a7d72bf` is a
+5.9 MB `hvc1` original the service refused — so read the 0% as "rare below
+10 MB", not as zero. A decoder would therefore be reached almost only by the
 files that are expensive to read — a 300 MB HEVC original is exactly the case
 where a thumbnail must not cost a wide read — and the 22,915 mp4s that make up
 the bulk of the library are H.264 and already render.
@@ -146,9 +149,9 @@ Ordered by files affected in this library, cheapest first.
 1. **HEVC video thumbnails** — measured 2026-12-11 and **not taken**: HEVC is
    0.82% of the library (190 of 23,134, 90% interval 0.28-1.62%), so the census
    gate is what settled this bullet, not a decode. The shape is what makes it a
-   no rather than a close call — nothing under 10 MB is HEVC, and what is HEVC
-   sits in the 324 files over 100 MB, which is where a keyframe decode costs the
-   widest read. `gen2brain/h265` through the low-level single-picture decoder
+   no rather than a close call — HEVC is rare below 10 MB and most of it sits in
+   the 324 files over 100 MB, which is where a keyframe decode costs the widest
+   read. `gen2brain/h265` through the low-level single-picture decoder
    remains the only acceptable path if the tail ever grows: the buffered reader
    measured 106-149 MB peak against 12 MB for one IDR, which is why the stub in
    `internal/vthumb` refuses `hvc1`/`hev1` up front and costs only the sample

@@ -90,7 +90,8 @@ than waiting to be built.
 - [x] **HEVC video thumbnails. Measured 2026-12-11, not built.** The census is
   in [`format-parity.md`](format-parity.md): 0.82% of the live videos are HEVC,
   190 of 23,134, 90% interval 0.28-1.62%, from 140 typed assets and 10.8 MiB of
-  ranged reads. Nothing under 10 MB is HEVC; the share is 2.5% of 10-100 MB and
+  ranged reads. None of the sample below 10 MB was HEVC (one 5.9 MB
+  counterexample is known); the share is 2.5% of 10-100 MB and
   30% of the 324 files over 100 MB, so a decoder would be reached almost only by
   the files whose keyframe is most expensive to read. Under the 2% gate that is
   a no, and the 1.5 MB of binary it would add buys nothing the library can see.
