@@ -39,7 +39,10 @@ PicLite stores more than it can render. That is the whole gap.
 Thumbnails come from one keyframe, decoded in-tree
 (`internal/vthumb`, build tag `vthumb`). Containers are read by
 `gen2brain/demux`, which ships **mp4, mkv, avi, flv, ivf** readers; the codec
-decoder is **H.264 only**.
+decoder is **H.264 only**. The display matrix in `tkhd` is read for ISO base
+media (mp4, mov, m4v, 3gp) and a clean 0/90/180/270 quarter turn is applied to
+the decoded frame; a tilted, scaled or mirrored matrix is treated as 0°, and
+Matroska and FLV rotations are not read at all.
 
 | Format | Extensions | Immich | Advertised | Thumbnails | Note |
 | --- | --- | :---: | :---: | :---: | --- |
@@ -68,7 +71,7 @@ decoder is **H.264 only**.
 | XMP sidecars | read and written | `.xmp` read on upload; nothing written back |
 | HEIC in a browser | converted to JPEG on the fly | original served as-is; browsers cannot render it |
 | Undecodable image | thumbnail failure shown per asset | thumbnail request answers 500, no placeholder |
-| Video rotation | honoured from the display matrix | ignored; the coded frame is used as-is |
+| Video rotation | honoured from the display matrix | honoured from `tkhd` for mp4/mov/m4v/3gp, quarter turns only |
 | Video duration | ffprobe | parsed from `mvhd` (pure Go), already correct |
 
 ## What this library actually holds (2026-12-11)
@@ -104,12 +107,16 @@ Ordered by files affected in this library, cheapest first.
 3. **FLV wiring** — done 2026-12-11, no new dependency: the demuxer already
    read it, the guard now accepts AVC, and `.flv` is classified as video so the
    thumbnail path reaches it. Numbers below. A handful of files.
-4. **WEBM/VP8-VP9** — needs a VP8/VP9 decoder; the Matroska reader already
+4. **Video rotation** — done 2026-12-11, no new dependency: the `tkhd` matrix is
+   parsed off the existing `ReaderAt` and a clean quarter turn is applied to the
+   one decoded keyframe, so a landscape-coded portrait video is no longer shown
+   sideways. Zero files in this library need it today; numbers below.
+5. **WEBM/VP8-VP9** — needs a VP8/VP9 decoder; the Matroska reader already
    handles the container.
-5. **HEIC/HEIF, AVIF, JPEG XL, JPEG 2000, SVG stills** — one decoder each. Zero
+6. **HEIC/HEIF, AVIF, JPEG XL, JPEG 2000, SVG stills** — one decoder each. Zero
    files today; matters the day an iPhone uploads HEIC.
-6. **MTS/MPEG-TS** — a new container reader plus H.264-only decode; 51 files.
-7. **RAW/RW2/DNG, PSD, AVI, MPEG-2, WMV, MXF** — cgo libraw, or decoders that do
+7. **MTS/MPEG-TS** — a new container reader plus H.264-only decode; 51 files.
+8. **RAW/RW2/DNG, PSD, AVI, MPEG-2, WMV, MXF** — cgo libraw, or decoders that do
    not exist in usable pure-Go form. Out of scope for a `CGO_ENABLED=0` binary.
 
 Explicitly not planned: transcoding/HLS, motion-photo splitting, browser-side
@@ -184,3 +191,63 @@ Service after deploy, settled: `MemoryCurrent=194,076,672`,
 read 181,157,888 / 337,604,608 / 402,653,184. The post-restart peak reset is
 why the peak is lower rather than higher; the +40 KB of text is the FLV reader
 and does not move the cgroup headroom.
+
+## Video rotation numbers (2026-12-11)
+
+Measured on the same tree, `CGO_ENABLED=0 -tags vthumb`, deployed to the
+2-core host.
+
+| What | Number |
+| --- | --- |
+| Binary, before / after | 14,266,552 / 14,270,648 bytes (+4,096) |
+| New dependencies | none: nine big-endian int32 read off the existing `ReaderAt` |
+| Decode, 5,216-byte 64x48 H.264 mp4, 0° matrix | 55.3 µs/op, 98,757 B/op, 89 allocs/op |
+| Decode, same file with a 90° matrix | 67.9 µs/op, 111,070 B/op, 91 allocs/op |
+| Quarter turn on a real 1080p keyframe | one extra RGBA buffer, 8,294,400 bytes, one pass |
+| Thumbnail request, rotated fixture | 685 ms cold, 84-109 ms cached (642-byte 48x64 JPEG) |
+| Upload | 93.4 s (WebDAV dominated) |
+
+The 4 KB is the matrix reader: the boxes of the movie box are walked a header
+at a time and the first 96 bytes of one track header are read, so no media data
+is touched and nothing is buffered beyond that. Those reads land inside blocks
+the sample index has already fetched, so the ranged WebDAV reader issues no
+extra request: two live mp4s thumbnailed after the deploy logged `read 1048576
+bytes of 1106214` and `read 1041511 bytes of 1041511`, one 1 MiB block each.
+The matrix maps the coded frame onto the display — `x' = a*x + c*y`,
+`y' = b*x + d*y` — so only `matrix[0]`, `[1]`, `[3]` and `[4]` are consulted,
+and only the four exact quarter turns (16.16 fixed point, ±65536) are applied.
+Anything tilted, scaled or mirrored is shown as coded rather than guessed at.
+
+The cost of a turn is one RGBA buffer of the coded frame and one pass over it.
+For 1080p video that is the 8.3 MB row above, transient and freed with the
+picture; for the 64x48 fixture it is the 12,288-byte difference between the two
+decode rows. A 0° file — every sampled file in this library — allocates
+nothing extra and runs the pass zero times, which is why the decision to leave
+`internal/vthumb`'s single-keyframe path untouched matters: the buffered reader
+it replaces measured 106-149 MB peak, and rotation does not change that
+reasoning.
+
+Live on the real library, against a real 0° asset (`198f0c29-7c61-4a11-9406-22ae9dd73153`,
+a WhatsApp mp4 whose `tkhd` matrix was read as `[1, 0, 0; 0, 1, 0]` before the
+deploy): `200 image/jpeg`, 5,275 bytes in 105 ms before and 5,275 bytes in
+82-372 ms after, byte-identical to the pre-deploy body — the sample the library
+actually holds renders exactly as it did. The slow end of that range is the
+first request after each of the two restarts, not a decode.
+
+The rotation path was proven live with a synthesised 5,216-byte 64x48 mp4
+carrying a 90° matrix (asset `14ae691d-5e86-4cfe-9a1a-7a9065723f65`, left by the
+run rather than deleted): upload `201`, log line `thumbnail: decoded a video
+frame for 14ae691d-… (read 5216 bytes of 5216)`, thumbnail `200 image/jpeg`
+642 bytes at **48x64**, the coded dimensions swapped, dark top row (56) and
+light bottom row (205) — the coded left half became the top, so the frame was
+turned clockwise. The same fixture is the repository test: it is built in Go
+from I_PCM macroblocks, because no H.264 sample belongs in the tree.
+
+Service after deploy, settled 45 s after the restart:
+`MemoryCurrent=192,843,776`, `MemoryPeak=192,843,776`,
+`MemoryMax=402,653,184`; the unit before the change read 171,048,960 /
+337,227,776 / 402,653,184. The measurement was taken before any rotated frame
+had been decoded — the fixture above was thumbnailed two minutes later — so no
+part of it can be this change's extra buffer, and the peak is the post-restart
+reset the FLV measurement already saw. 4 KB of matrix parsing does not move the
+cgroup headroom.
