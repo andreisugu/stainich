@@ -72,7 +72,11 @@ and no external assets.
   the level and the registered passkey routes disagree.
 - **No transcoding.** There is no ffmpeg and no HLS. Videos play as stored; a
   separate pre-encoded tree (`encoded_video_prefix`) is served when present.
-  Nothing is converted on demand.
+  Nothing is converted on demand. A build with `-tags vthumb` additionally
+  renders video thumbnails from the first H.264 keyframe: one frame through the
+  low-level decoder costs ~12 MB and ~25 ms, where the library's buffered reader
+  measured 106-149 MB. Without the tag, and for HEVC/iPhone footage the H.264
+  decoder cannot read, the drawn placeholder card is served instead.
 - **Search is metadata, not semantics.** `/api/search/smart` is answered from
   the same structured filters as metadata search. There are no embeddings.
 - **Some routes are shape-compatible placeholders.** Partners, stacks, tags,
@@ -209,6 +213,10 @@ substitute for trying your app version against your deployment.
 ## Deployment notes
 
 **One binary, no sidecars.** `CGO_ENABLED=0 go build` produces a static binary.
+The optional video-thumbnail decoder is opt-in: `go build -tags vthumb` adds
+about 0.6 MiB and the `gen2brain/h264` + `demux` modules. It carries an H.264
+patent caveat, which is why it is not in the default build; run
+`go mod tidy` with `GOFLAGS=-tags=vthumb` or the modules are pruned again.
 The Makefile adds `-trimpath -ldflags="-s -w"`. Local builds measured 11.3 MiB
 (`linux/arm64`) and 12.2 MiB (`linux/amd64`), against the 16 MiB design budget
 in `ARCHITECTURE.md`.

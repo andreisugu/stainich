@@ -1,8 +1,10 @@
 module chaonius/piclite
 
-go 1.22.2
+go 1.25.0
 
 require (
+	github.com/gen2brain/demux v0.1.2
+	github.com/gen2brain/h264 v0.1.3
 	github.com/google/uuid v1.6.0
 	golang.org/x/crypto v0.26.0
 	golang.org/x/image v0.21.0

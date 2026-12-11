@@ -1,5 +1,9 @@
 github.com/dustin/go-humanize v1.0.1 h1:GzkhY7T5VNhEkwH0PVJgjz+fX1rhBrR7pRT3mDkpeCY=
 github.com/dustin/go-humanize v1.0.1/go.mod h1:Mu1zIs6XwVuF/gI1OepvI0qD18qycQx+mFykh5fBlto=
+github.com/gen2brain/demux v0.1.2 h1:0Rz3z+Z4tjw6+3oN8MiAdZWvmoJ6W+zVsaIebLDlttU=
+github.com/gen2brain/demux v0.1.2/go.mod h1:vw1dmx8Vipgl17Ve86wNwQ3Gyxf4teGKsOhrzcZ55+4=
+github.com/gen2brain/h264 v0.1.3 h1:28hApifqD3iUBUyolFZnCOTB1wQ4ZjqgL+tsC2y5HtU=
+github.com/gen2brain/h264 v0.1.3/go.mod h1:KXHPdkhx7LcfN0qfuZQydq6iOETljsdRIDHPk/iUv6w=
 github.com/google/pprof v0.0.0-20240409012703-83162a5b38cd h1:gbpYu9NMq8jhDVbvlGkMFWCjLFlqqEZjEmObmhUy6Vo=
 github.com/google/pprof v0.0.0-20240409012703-83162a5b38cd/go.mod h1:kf6iHlnVGwgKolg33glAes7Yg/8iWP8ukqeldJSO7jw=
 github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=

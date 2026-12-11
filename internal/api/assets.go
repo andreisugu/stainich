@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path"
@@ -20,6 +21,7 @@ import (
 	"chaonius/piclite/internal/config"
 	"chaonius/piclite/internal/media"
 	"chaonius/piclite/internal/store"
+	"chaonius/piclite/internal/vthumb"
 )
 
 // ---------------------------------------------------------------------------
@@ -957,6 +959,54 @@ func w5NormalizeThumbSize(size string) string {
 	}
 }
 
+// videoFrameThumbnail renders a thumbnail from the first frame of a video. It
+// reports false whenever that is not possible — this build has no decoder, the
+// original is unreachable, the file is too large to spool, or the decode fails —
+// and the caller draws the placeholder card instead. One video frame costs about
+// 12 MB and 25 ms, so it runs under the same decode slot as images.
+func (h *Handler) videoFrameThumbnail(ctx context.Context, asset *store.Asset, size string) (string, bool) {
+	if !vthumb.Enabled() || h.dav == nil || asset.OriginalPath == "" {
+		return "", false
+	}
+	release, ok := w5AcquireDecode(ctx)
+	if !ok {
+		return "", false
+	}
+	defer release()
+
+	stream, _, _, err := h.dav.OpenStream(ctx, asset.OriginalPath)
+	if err != nil {
+		return "", false
+	}
+	defer stream.Close()
+
+	// The demuxer seeks, so the sample has to be a real file. Videos are spooled
+	// to the temp directory and removed as soon as the frame is out.
+	spool, err := os.CreateTemp("", "piclite-vthumb-*")
+	if err != nil {
+		return "", false
+	}
+	spooled := spool.Name()
+	defer os.Remove(spooled)
+	written, copyErr := io.Copy(spool, io.LimitReader(stream, 512<<20))
+	closeErr := spool.Close()
+	if copyErr != nil || closeErr != nil || written == 0 {
+		return "", false
+	}
+
+	img, err := vthumb.Frame(spooled)
+	if err != nil {
+		return "", false
+	}
+	file, err := h.thumbs.GenerateFromVideoFrame(img, asset.ID, size, "")
+	if err != nil {
+		return "", false
+	}
+	// Rare enough to be worth a line: once cached, this never runs again.
+	log.Printf("thumbnail: decoded a video frame for %s", asset.ID)
+	return file, true
+}
+
 func (h *Handler) w5ServeThumbnail(w http.ResponseWriter, r *http.Request, asset *store.Asset, size string) {
 	if h.thumbs == nil {
 		writeError(w, http.StatusNotFound, "thumbnail not available")
@@ -976,6 +1026,10 @@ func (h *Handler) w5ServeThumbnail(w http.ResponseWriter, r *http.Request, asset
 	}
 
 	if asset.Type == "VIDEO" {
+		if file, ok := h.videoFrameThumbnail(r.Context(), asset, size); ok {
+			http.ServeFile(w, r, file)
+			return
+		}
 		file, err := h.thumbs.GenerateVideoPlaceholder(asset.ID, size, asset.OriginalFileName)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "could not render thumbnail")

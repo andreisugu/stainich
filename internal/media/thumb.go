@@ -252,6 +252,13 @@ func exifJPEGThumbnail(data []byte) []byte {
 	return append([]byte(nil), thumb...)
 }
 
+// GenerateFromVideoFrame caches a thumbnail rendered from a decoded video frame.
+// The frame carries its own display size, so nothing is declared here.
+func (c *ThumbCache) GenerateFromVideoFrame(img image.Image, assetID, size, orientation string) (string, error) {
+	path, _, _, _, err := c.render(img, 0, 0, assetID, size, orientation)
+	return path, err
+}
+
 // GenerateVideoPlaceholder renders a dark cinema card with a white play glyph.
 // No ffmpeg, no external assets: the badge is drawn pixel by pixel.
 func (c *ThumbCache) GenerateVideoPlaceholder(assetID, size, label string) (string, error) {
