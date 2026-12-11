@@ -16,11 +16,18 @@ claiming "face" from this script is refused rather than failed silently.
 image embeddings (clip) and query embeddings (clip-text) must come from the
 same model, otherwise the vectors are not comparable and smart search ranks
 noise. Keep --clip-model/--clip-pretrained identical on both sides.
+
+A worker that can reach the storage backend directly should say so with
+--storage-base: reading the original from the NAS costs milliseconds on a LAN,
+where making the server render a preview of every asset costs seconds and puts
+image decoding on the one machine that must stay small. The API stays the
+fallback, so a worker on a laptop still works without storage access.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import signal
@@ -28,6 +35,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
@@ -40,12 +48,13 @@ STOP = threading.Event()
 
 
 class Client:
-    def __init__(self, base: str, key: str, timeout: float = 300.0) -> None:
+    def __init__(self, base: str, key: str, timeout: float = 300.0, retries: int = 8) -> None:
         self.base = base.rstrip("/")
         self.key = key
         self.timeout = timeout
+        self.retries = retries
 
-    def _request(self, path: str, payload=None, method: str | None = None):
+    def _send(self, path: str, payload=None, method: str | None = None) -> bytes:
         url = self.base + path
         data = None
         headers = {"x-api-key": self.key, "accept": "application/json"}
@@ -55,8 +64,26 @@ class Client:
         req = urllib.request.Request(url, data=data, headers=headers,
                                      method=method or ("POST" if data else "GET"))
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            body = resp.read()
-        return json.loads(body) if body else {}
+            return resp.read()
+
+    def _request(self, path: str, payload=None, method: str | None = None):
+        # A restart, a tailnet blip or a 502 must not end an overnight run: the
+        # server comes back in seconds and every call here is safe to repeat.
+        delay = 1.0
+        for attempt in range(self.retries):
+            try:
+                body = self._send(path, payload, method)
+                return json.loads(body) if body else {}
+            except urllib.error.HTTPError as exc:
+                if exc.code < 500 or attempt == self.retries - 1:
+                    raise
+            except (urllib.error.URLError, TimeoutError, ConnectionError):
+                if attempt == self.retries - 1:
+                    raise
+            if STOP.wait(delay):
+                raise SystemExit("stopping")
+            delay = min(delay * 2, 30.0)
+        raise RuntimeError("unreachable")
 
     def get(self, path: str):
         return self._request(path)
@@ -65,14 +92,62 @@ class Client:
         return self._request(path, payload)
 
     def image(self, path: str) -> bytes:
-        req = urllib.request.Request(self.base + path, headers={"x-api-key": self.key})
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            return resp.read()
+        return self._send(path)
+
+    def asset_path(self, asset_id: str) -> str:
+        detail = self.get("/api/assets/%s" % asset_id)
+        return detail.get("originalPath") or ""
+
+
+class StorageClient:
+    """Direct WebDAV reads of the original file, for a worker on the LAN.
+
+    Immich-shaped libraries store one file per asset under a path the server
+    knows, so the worker asks the API for that path and does the transfer
+    itself. A local read is about a thousand times faster than asking the server
+    to decode a preview, and it keeps the decode off the capped host.
+    """
+
+    def __init__(self, base: str, user: str, password: str, max_bytes: int,
+                 timeout: float = 120.0) -> None:
+        self.base = base.rstrip("/")
+        self.auth = base64.b64encode(("%s:%s" % (user, password)).encode()).decode()
+        self.max_bytes = max_bytes
+        self.timeout_seconds = timeout
+
+    def fetch(self, path: str) -> bytes:
+        quoted = urllib.parse.quote(path)
+        req = urllib.request.Request(self.base + "/" + quoted,
+                                     headers={"Authorization": "Basic " + self.auth})
+        with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+            data = resp.read(self.max_bytes + 1)
+        if len(data) > self.max_bytes:
+            raise ValueError("original exceeds %d bytes" % self.max_bytes)
+        return data
 
 
 # --------------------------------------------------------------------------
 # OCR
 # --------------------------------------------------------------------------
+
+
+def downscale(data: bytes, max_side: int) -> bytes:
+    """Re-encode to a bounded JPEG: OCR and CLIP do not need 12 megapixels, and
+    a 4K original makes every quad in the detector slower for no recall."""
+    from io import BytesIO
+
+    from PIL import Image, UnidentifiedImageError
+
+    try:
+        with Image.open(BytesIO(data)) as img:
+            img.draft("RGB", (max_side, max_side))
+            img.thumbnail((max_side, max_side))
+            flat = img.convert("RGB")
+    except UnidentifiedImageError:
+        return data
+    out = BytesIO()
+    flat.save(out, "JPEG", quality=90)
+    return out.getvalue()
 
 
 class OcrEngine:
@@ -186,6 +261,9 @@ class Worker:
         self.client = client
         self.args = args
         self.worker_id = args.worker_id
+        self.storage = (StorageClient(args.storage_base, args.storage_user,
+                                      args.storage_pass, args.max_image_bytes)
+                        if args.storage_base else None)
         self.ocr = OcrEngine(args.min_confidence) if "ocr" in args.types else None
         self.clip = (ClipEngine(args.clip_model, args.clip_pretrained)
                      if {"clip", "clip-text"} & set(args.types) else None)
@@ -220,13 +298,22 @@ class Worker:
                 return
             raise
 
+    def _image(self, job: dict) -> bytes:
+        """Original straight from storage when reachable, server preview otherwise."""
+        if self.storage is not None:
+            try:
+                path = self.client.asset_path(job["assetId"])
+                if path:
+                    return downscale(self.storage.fetch(path), self.args.image_max_side)
+            except Exception as exc:  # noqa: BLE001 - fall back to the server
+                print("storage miss %s: %s" % (job["assetId"][:8], exc), flush=True)
+        return self.client.image("/api/jobs/%s/image?size=preview" % job["id"])
+
     def _result_for(self, job_type: str, job: dict) -> str:
         if job_type == "ocr":
-            image = self.client.image("/api/jobs/%s/image?size=preview" % job["id"])
-            return self.ocr.run(image)
+            return self.ocr.run(self._image(job))
         if job_type == "clip":
-            image = self.client.image("/api/jobs/%s/image?size=preview" % job["id"])
-            return self.clip.image(image)
+            return self.clip.image(self._image(job))
         if job_type == "clip-text":
             detail = self.client.get("/api/jobs/%s" % job["id"])
             query = (detail.get("payload") or {}).get("query") or ""
@@ -303,6 +390,12 @@ def main() -> int:
     parser.add_argument("--lease", type=int, default=300)
     parser.add_argument("--until-empty", action="store_true")
     parser.add_argument("--min-confidence", type=float, default=0.3)
+    parser.add_argument("--storage-base", default=os.environ.get("PICLITE_STORAGE_BASE"),
+                        help="WebDAV base URL reachable from this machine, e.g. http://192.0.2.10:8080")
+    parser.add_argument("--storage-user", default=os.environ.get("PICLITE_STORAGE_USER"))
+    parser.add_argument("--storage-pass", default=os.environ.get("PICLITE_STORAGE_PASS"))
+    parser.add_argument("--max-image-bytes", type=int, default=64 << 20)
+    parser.add_argument("--image-max-side", type=int, default=1600)
     parser.add_argument("--clip-model", default="ViT-B-32")
     parser.add_argument("--clip-pretrained", default="laion2b_s34b_b79k")
     args = parser.parse_args()
