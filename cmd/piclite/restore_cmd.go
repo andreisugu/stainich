@@ -45,6 +45,7 @@ func runRestore(args []string) error {
 	configPath := fs.String("config", "/etc/piclite/config.yml", "path to config.yml")
 	dataDir := fs.String("data-dir", "", "override the data directory from config")
 	file := fs.String("file", "", "backup to restore (default: the newest in <data_dir>/backups)")
+	verify := fs.Bool("verify", false, "also run PRAGMA integrity_check (slow: minutes on a large database)")
 	fs.Parse(args)
 
 	dir, err := resolveDataDir(*dataDir, *configPath)
@@ -60,20 +61,21 @@ func runRestore(args []string) error {
 	}
 	fmt.Printf("piclite restore: replacing the database in %s with %s\n", dir, src)
 	fmt.Println("piclite restore: the service must be stopped; the current database is kept as restore-backup-<time>.db")
-	return restore.ApplyFile(dir, src, time.Now().UTC(), printfLog)
+	return restore.ApplyFile(dir, src, time.Now().UTC(), printfLog, restore.Options{FullCheck: *verify})
 }
 
 func runApplyStagedRestore(args []string) error {
 	fs := flag.NewFlagSet("apply-staged-restore", flag.ExitOnError)
 	configPath := fs.String("config", "/etc/piclite/config.yml", "path to config.yml")
 	dataDir := fs.String("data-dir", "", "override the data directory from config")
+	verify := fs.Bool("verify", false, "also run PRAGMA integrity_check (slow: minutes on a large database)")
 	fs.Parse(args)
 
 	dir, err := resolveDataDir(*dataDir, *configPath)
 	if err != nil {
 		return err
 	}
-	applied, err := restore.ApplyStaged(dir, time.Now().UTC(), printfLog)
+	applied, err := restore.ApplyStaged(dir, time.Now().UTC(), printfLog, restore.Options{FullCheck: *verify})
 	if err != nil {
 		// Non-zero exit stops the unit from starting on a half-applied database,
 		// which is the whole point of running this before ExecStart.

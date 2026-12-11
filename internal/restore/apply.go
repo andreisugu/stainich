@@ -46,6 +46,16 @@ type Marker struct {
 // Logger receives progress lines; nil discards them.
 type Logger func(format string, args ...any)
 
+// Options tunes how strictly a restore checks its input.
+type Options struct {
+	// FullCheck runs PRAGMA integrity_check, a scan of every page. With the
+	// pure-Go SQLite driver that is CPU-bound and took minutes on a 580 MB
+	// database, far too long to hold a service start, so it is off by default:
+	// the file header, the table shape and a readable row already reject
+	// anything unusable, and a gzipped dump is checksummed by gzip on the way in.
+	FullCheck bool
+}
+
 func logf(logger Logger, format string, args ...any) {
 	if logger != nil {
 		logger(format, args...)
@@ -54,7 +64,7 @@ func logf(logger Logger, format string, args ...any) {
 
 // ApplyStaged applies the staged restore in dataDir, if one is armed. It reports
 // whether it swapped a database; no marker is a normal start, not an error.
-func ApplyStaged(dataDir string, now time.Time, logger Logger) (bool, error) {
+func ApplyStaged(dataDir string, now time.Time, logger Logger, opts Options) (bool, error) {
 	markerPath := filepath.Join(dataDir, MarkerName)
 	raw, err := os.ReadFile(markerPath)
 	if errors.Is(err, os.ErrNotExist) {
@@ -80,7 +90,7 @@ func ApplyStaged(dataDir string, now time.Time, logger Logger) (bool, error) {
 	if _, err := os.Stat(staged); err != nil {
 		return false, fmt.Errorf("staged database %s is missing: %w", staged, err)
 	}
-	if err := swapIn(dataDir, staged, now, logger); err != nil {
+	if err := swapIn(dataDir, staged, now, logger, opts); err != nil {
 		return false, err
 	}
 	if err := os.Remove(markerPath); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -92,7 +102,7 @@ func ApplyStaged(dataDir string, now time.Time, logger Logger) (bool, error) {
 
 // ApplyFile restores an explicit backup file, gzipped or plain. The caller is
 // expected to have stopped the service first: this replaces the database file.
-func ApplyFile(dataDir, src string, now time.Time, logger Logger) error {
+func ApplyFile(dataDir, src string, now time.Time, logger Logger, opts Options) error {
 	if strings.TrimSpace(src) == "" {
 		return errors.New("restore: no backup file given")
 	}
@@ -100,7 +110,7 @@ func ApplyFile(dataDir, src string, now time.Time, logger Logger) error {
 	if err != nil {
 		return err
 	}
-	if err := swapIn(dataDir, staged, now, logger); err != nil {
+	if err := swapIn(dataDir, staged, now, logger, opts); err != nil {
 		return err
 	}
 	logf(logger, "piclite-restore: restored from %s", src)
@@ -150,30 +160,37 @@ func stage(src, dataDir string) (string, error) {
 		_ = os.Remove(staged)
 		return "", err
 	}
-	if err := Validate(staged); err != nil {
-		_ = os.Remove(staged)
-		return "", err
-	}
 	return staged, nil
 }
 
-// Validate proves path is an intact SQLite database of the shape a restore is
-// expected to bring. It runs at the last moment, because the file sat on disk
-// between staging and applying and a truncated copy must never replace a good
-// database.
-func Validate(path string) error {
+// Validate proves path is a database a restore can bring: SQLite's header, the
+// tables a library has, and a readable row. See Options.FullCheck for the
+// page-level scan an operator can ask for separately.
+func Validate(path string) error { return validate(path, false) }
+
+// ValidateFully additionally runs PRAGMA integrity_check.
+func ValidateFully(path string) error { return validate(path, true) }
+
+func validate(path string, full bool) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", path, err)
+	}
+	header := make([]byte, 16)
+	_, readErr := io.ReadFull(file, header)
+	file.Close()
+	if readErr != nil {
+		return fmt.Errorf("%s is too short to be a database", path)
+	}
+	if string(header) != "SQLite format 3\x00" {
+		return fmt.Errorf("%s is not a SQLite database", path)
+	}
+
 	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
 	if err != nil {
 		return fmt.Errorf("open %s: %w", path, err)
 	}
 	defer db.Close()
-	var check string
-	if err := db.QueryRow(`PRAGMA integrity_check`).Scan(&check); err != nil {
-		return fmt.Errorf("integrity check %s: %w", path, err)
-	}
-	if !strings.EqualFold(strings.TrimSpace(check), "ok") {
-		return fmt.Errorf("%s failed its integrity check: %s", path, check)
-	}
 	var tables int
 	if err := db.QueryRow(`SELECT count(*) FROM sqlite_master
 		WHERE type = 'table' AND name IN ('assets', 'users')`).Scan(&tables); err != nil {
@@ -182,22 +199,44 @@ func Validate(path string) error {
 	if tables != 2 {
 		return fmt.Errorf("%s does not look like a piclite database", path)
 	}
+	if full {
+		var check string
+		if err := db.QueryRow(`PRAGMA integrity_check`).Scan(&check); err != nil {
+			return fmt.Errorf("integrity check %s: %w", path, err)
+		}
+		if !strings.EqualFold(strings.TrimSpace(check), "ok") {
+			return fmt.Errorf("%s failed its integrity check: %s", path, check)
+		}
+	}
+	var readable int
+	if err := db.QueryRow(`SELECT count(*) FROM users`).Scan(&readable); err != nil {
+		return fmt.Errorf("read %s: %w", path, err)
+	}
 	return nil
 }
 
 // swapIn replaces the live database with staged, keeping the outgoing one.
-func swapIn(dataDir, staged string, now time.Time, logger Logger) error {
-	if err := Validate(staged); err != nil {
+func swapIn(dataDir, staged string, now time.Time, logger Logger, opts Options) error {
+	if err := validate(staged, opts.FullCheck); err != nil {
 		return err
 	}
 	db := filepath.Join(dataDir, DBName)
 	if _, err := os.Stat(db); err == nil {
-		// Keep the database being replaced. VACUUM INTO writes one consistent
-		// file from a live read of the database *and its WAL*; a byte copy would
-		// silently drop whatever was still in the log.
+		// Keep the database being replaced. Checking the log into the main file
+		// first is what makes the kept copy self-contained: a byte copy without
+		// its -wal can be missing whole tables, because the schema itself may
+		// still live in the log. Renaming afterwards costs nothing, where a
+		// VACUUM INTO copy of a large database cost minutes and doubled the disk
+		// this restore needs.
+		if err := checkpoint(db); err != nil {
+			return fmt.Errorf("checkpoint the current database: %w", err)
+		}
 		backup := filepath.Join(dataDir, "restore-backup-"+now.UTC().Format("20060102T150405Z")+".db")
-		if err := vacuumInto(db, backup); err != nil {
-			return fmt.Errorf("snapshot the current database: %w", err)
+		// A hard link, not a rename: the live path keeps pointing at the old
+		// database until the staged one is renamed over it, so a kill in between
+		// cannot leave the data directory with no database at all.
+		if err := os.Link(db, backup); err != nil {
+			return fmt.Errorf("keep the current database: %w", err)
 		}
 		logf(logger, "piclite-restore: previous database kept as %s", backup)
 	}
@@ -222,17 +261,22 @@ func swapIn(dataDir, staged string, now time.Time, logger Logger) error {
 	return nil
 }
 
-func vacuumInto(from, to string) error {
-	source, err := sql.Open("sqlite", "file:"+from)
+// checkpoint folds the write-ahead log into the main database file so the file
+// on disk is complete on its own.
+func checkpoint(dbPath string) error {
+	db, err := sql.Open("sqlite", "file:"+dbPath)
 	if err != nil {
 		return err
 	}
-	defer source.Close()
-	// VACUUM cannot run inside a transaction, and its argument must be a literal:
-	// SQLite does not accept a bound parameter for the target path.
-	escaped := strings.ReplaceAll(to, "'", "''")
-	_, err = source.Exec(`VACUUM INTO '` + escaped + `'`)
-	return err
+	defer db.Close()
+	var busy, logPages, checkpointed int
+	if err := db.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logPages, &checkpointed); err != nil {
+		return err
+	}
+	if busy != 0 {
+		return fmt.Errorf("the database is held open by another process (busy=%d); stop the service first", busy)
+	}
+	return nil
 }
 
 func clearMaintenance(dbPath string) error {

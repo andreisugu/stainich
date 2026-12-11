@@ -81,7 +81,7 @@ func TestApplyStagedSwapsDBAndKeepsPrevious(t *testing.T) {
 		ExpiresAt: now.Add(30 * time.Minute).Format(time.RFC3339),
 	})
 
-	applied, err := ApplyStaged(dir, now, nil)
+	applied, err := ApplyStaged(dir, now, nil, Options{})
 	if err != nil {
 		t.Fatalf("ApplyStaged: %v", err)
 	}
@@ -111,7 +111,7 @@ func TestApplyStagedWithoutMarkerIsNormalStart(t *testing.T) {
 	dir := t.TempDir()
 	makeDB(t, filepath.Join(dir, DBName), "current")
 
-	applied, err := ApplyStaged(dir, time.Now().UTC(), nil)
+	applied, err := ApplyStaged(dir, time.Now().UTC(), nil, Options{})
 	if err != nil {
 		t.Fatalf("ApplyStaged: %v", err)
 	}
@@ -136,7 +136,7 @@ func TestApplyStagedDiscardsExpiredMarker(t *testing.T) {
 		ExpiresAt: now.Add(-time.Minute).Format(time.RFC3339),
 	})
 
-	applied, err := ApplyStaged(dir, now, nil)
+	applied, err := ApplyStaged(dir, now, nil, Options{})
 	if err != nil {
 		t.Fatalf("ApplyStaged: %v", err)
 	}
@@ -166,7 +166,7 @@ func TestApplyStagedRefusesGarbage(t *testing.T) {
 	}
 	writeMarker(t, dir, Marker{Backup: "bad", Staged: staged})
 
-	if _, err := ApplyStaged(dir, time.Now().UTC(), nil); err == nil {
+	if _, err := ApplyStaged(dir, time.Now().UTC(), nil, Options{}); err == nil {
 		t.Fatalf("ApplyStaged accepted a non-database staged file")
 	}
 	if got := readMeta(t, live, "test.tag"); got != "current" {
@@ -202,7 +202,7 @@ func TestApplyFileAcceptsGzippedBackup(t *testing.T) {
 		t.Fatalf("close gz: %v", err)
 	}
 
-	if err := ApplyFile(dir, gzPath, time.Now().UTC(), nil); err != nil {
+	if err := ApplyFile(dir, gzPath, time.Now().UTC(), nil, Options{}); err != nil {
 		t.Fatalf("ApplyFile: %v", err)
 	}
 	if got := readMeta(t, filepath.Join(dir, DBName), "test.tag"); got != "from-gzip" {
@@ -228,5 +228,57 @@ func TestValidateRejectsForeignDatabase(t *testing.T) {
 
 	if err := Validate(path); err == nil || !strings.Contains(err.Error(), "does not look like") {
 		t.Fatalf("Validate(foreign) = %v, want a shape rejection", err)
+	}
+}
+
+// TestApplyFileRefusesForeignBackup: a file that is not a piclite database must
+// be rejected before the live one is touched, however the operator got it.
+func TestApplyFileRefusesForeignBackup(t *testing.T) {
+	dir := t.TempDir()
+	live := filepath.Join(dir, DBName)
+	makeDB(t, live, "current")
+
+	foreign := filepath.Join(t.TempDir(), "notes.db")
+	db, err := sql.Open("sqlite", "file:"+foreign)
+	if err != nil {
+		t.Fatalf("open foreign: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE notes (body TEXT)`); err != nil {
+		t.Fatalf("create foreign: %v", err)
+	}
+	db.Close()
+
+	if err := ApplyFile(dir, foreign, time.Now().UTC(), nil, Options{}); err == nil {
+		t.Fatalf("ApplyFile accepted a foreign database")
+	}
+	if got := readMeta(t, live, "test.tag"); got != "current" {
+		t.Fatalf("live database changed despite the refusal")
+	}
+}
+
+// TestValidateRejectsTruncatedFile: a half-written or truncated dump must be
+// refused by the cheap check, without a full page scan.
+func TestValidateRejectsTruncatedFile(t *testing.T) {
+	dir := t.TempDir()
+	full := filepath.Join(dir, "full.db")
+	makeDB(t, full, "current")
+	raw, err := os.ReadFile(full)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	cut := filepath.Join(dir, "cut.db")
+	if err := os.WriteFile(cut, raw[:len(raw)/2], 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := Validate(cut); err == nil {
+		t.Fatalf("Validate accepted a truncated database")
+	}
+
+	empty := filepath.Join(dir, "empty.db")
+	if err := os.WriteFile(empty, []byte("SQL"), 0o600); err != nil {
+		t.Fatalf("write empty: %v", err)
+	}
+	if err := Validate(empty); err == nil {
+		t.Fatalf("Validate accepted a file shorter than a header")
 	}
 }
