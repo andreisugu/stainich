@@ -93,7 +93,16 @@ func (h *Handler) w5SearchFilter(auth *AuthContext, req *w5SearchRequest) store.
 }
 
 func (h *Handler) handleSearchMetadata(w http.ResponseWriter, r *http.Request) {
-	h.w5SearchResponse(w, r)
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	var req w5SearchRequest
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	h.w5SearchReply(w, auth, &req)
 }
 
 func (h *Handler) handleSearchSmart(w http.ResponseWriter, r *http.Request) {
@@ -109,7 +118,7 @@ func (h *Handler) handleSearchSmart(w http.ResponseWriter, r *http.Request) {
 	query := strings.TrimSpace(req.Query)
 	if query == "" {
 		// Smart search without a query is a plain listing, as in Immich.
-		h.w5SearchResponse(w, r)
+		h.w5SearchReply(w, auth, &req)
 		return
 	}
 	// CLIP text embeddings come from an online worker; the first search may fall
@@ -138,20 +147,14 @@ func (h *Handler) handleSearchSmart(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	h.w5SearchResponse(w, r)
+	// No embeddings yet: answer from the text index. The parsed body has to be
+	// carried over, because a second read of r.Body yields nothing and an empty
+	// request means an unfiltered listing, which returned the whole library.
+	h.w5SearchReply(w, auth, &req)
 }
 
-func (h *Handler) w5SearchResponse(w http.ResponseWriter, r *http.Request) {
-	auth := h.requireUser(w, r)
-	if auth == nil || auth.User == nil {
-		return
-	}
-	var req w5SearchRequest
-	if err := readJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-	filter := h.w5SearchFilter(auth, &req)
+func (h *Handler) w5SearchReply(w http.ResponseWriter, auth *AuthContext, req *w5SearchRequest) {
+	filter := h.w5SearchFilter(auth, req)
 	assets, total, err := h.st.QueryAssets(filter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "search failed")

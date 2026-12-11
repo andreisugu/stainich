@@ -372,7 +372,14 @@ var schemaStatements = []string{
 	// Place browsing starts from the handful of rows that carry a city and asks
 	// only for ownership, so the probe from asset_exif never has to open a
 	// 590 MB table page. See GetDistinctCities.
-	`CREATE INDEX IF NOT EXISTS idx_assets_id_owner_live ON assets(id, owner_id, deleted_at)`,
+	//
+	// The same index answers a full-text search. A text query yields an id set
+	// (30k ids for "screenshot", 139k for "img"), and without visibility and the
+	// date in the index every hit costs a table page: the count measured 35 s
+	// against 3 s covered, and a page 53 s against 2 s.
+	`DROP INDEX IF EXISTS idx_assets_id_owner_live`,
+	`CREATE INDEX IF NOT EXISTS idx_assets_id_owner_vis
+		ON assets(id, owner_id, deleted_at, visibility, file_created_at)`,
 	// Stacks are rare: a partial index keeps GET /stacks an index scan instead of a
 	// 221k-row table scan, and it only carries rows that are actually stacked.
 	`CREATE INDEX IF NOT EXISTS idx_assets_stack ON assets(owner_id, stack_id)
