@@ -482,7 +482,9 @@ def main() -> int:
             if remaining <= 0:
                 break
     else:
-        worker.drain(stop_when_empty=args.until_empty)
+        # --watch is "never exit on an empty queue", which implies looping after
+        # a batch as well; without it the watcher stops at the first job.
+        worker.drain(stop_when_empty=args.until_empty or args.watch)
     print("stopped: %(done)d done, %(failed)d failed, %(lost)d lost" % worker.counts, flush=True)
     return 0
 
