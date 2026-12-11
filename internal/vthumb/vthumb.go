@@ -22,6 +22,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/gen2brain/demux/mkv"
 	"github.com/gen2brain/demux/mp4"
 	"github.com/gen2brain/h264/avc"
 )
@@ -67,33 +68,72 @@ func Frame(path string) (image.Image, error) {
 	if err != nil {
 		return nil, err
 	}
-	movie, err := mp4.Open(file, info.Size())
-	if err != nil {
-		// Some exports append junk after the last box: WhatsApp files carry a
-		// proprietary "beam" box and trailing bytes, which makes the demuxer
-		// reject an otherwise readable file. Retrying against the end of the
-		// last well-formed box recovers them.
-		prefix := validPrefix(file, info.Size())
-		if prefix <= 0 || prefix >= info.Size() {
-			return nil, fmt.Errorf("vthumb: read container: %w", err)
-		}
-		movie, err = mp4.Open(io.NewSectionReader(file, 0, prefix), prefix)
-		if err != nil {
-			return nil, fmt.Errorf("vthumb: read container: %w", err)
-		}
-	}
-	track := movie.Video()
-	if track == nil || track.Len() == 0 {
-		return nil, errors.New("vthumb: no video track")
-	}
-	// The container tells us the codec before any sample is read, so a HEVC or
-	// VP9 file fails here instead of after a decode attempt.
-	switch track.Codec {
-	case "avc1", "avc3":
-	default:
-		return nil, fmt.Errorf("vthumb: unsupported codec %q", track.Codec)
+
+	candidates := []struct {
+		reader io.ReaderAt
+		size   int64
+	}{{file, info.Size()}}
+	// Some exports append junk after the last box: WhatsApp files carry a
+	// proprietary "beam" box and trailing bytes, which makes the MP4 demuxer
+	// reject an otherwise readable file. Retrying against the end of the last
+	// well-formed box recovers them, and costs nothing when it does not.
+	if prefix := validPrefix(file, info.Size()); prefix > 0 && prefix < info.Size() {
+		candidates = append(candidates, struct {
+			reader io.ReaderAt
+			size   int64
+		}{io.NewSectionReader(file, 0, prefix), prefix})
 	}
 
+	var lastErr error
+	for _, candidate := range candidates {
+		track, err := h264Track(candidate.reader, candidate.size)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		img, err := firstFrame(track)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		return img, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("vthumb: no readable video track")
+	}
+	return nil, lastErr
+}
+
+// h264Track opens whichever container this file is and returns its H.264 track.
+// The two demuxers label the same stream differently — a fourcc in MP4, a codec
+// ID in Matroska — so both are tried and each is checked before any sample is
+// read, which keeps HEVC and VP9 files from costing a decode attempt.
+func h264Track(r io.ReaderAt, size int64) (avc.Samples, error) {
+	if movie, err := mp4.Open(r, size); err == nil {
+		if track := movie.Video(); track != nil && track.Len() > 0 {
+			switch track.Codec {
+			case "avc1", "avc3":
+				return track, nil
+			default:
+				return nil, fmt.Errorf("vthumb: unsupported codec %q", track.Codec)
+			}
+		}
+	}
+	if movie, err := mkv.Open(r, size); err == nil {
+		if track := movie.Video(); track != nil && track.Len() > 0 {
+			switch track.Codec {
+			case "V_MPEG4/ISO/AVC", "V_MPEG4/ISO/AVC1":
+				return track, nil
+			default:
+				return nil, fmt.Errorf("vthumb: unsupported codec %q", track.Codec)
+			}
+		}
+	}
+	return nil, errors.New("vthumb: no video track")
+}
+
+// firstFrame decodes exactly one picture from the track and releases the rest.
+func firstFrame(track avc.Samples) (image.Image, error) {
 	// The first keyframe is sample 0 for most files, but a stream may open with
 	// frames that cannot stand alone.
 	index := -1
