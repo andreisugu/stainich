@@ -18,6 +18,10 @@ When this document was first written the numbers were 126 and 186. Every
 operation closed since then is listed under "Closed since the first measurement";
 the per-area remainder is the appendix below.
 
+Parity says an operation answers; it does not say it answers quickly. The
+latency of the endpoints the app polls is measured and recorded separately in
+[performance.md](performance.md).
+
 ## How this was measured
 
 1. PicLite's routes, straight from the mux: 263 patterns. Four metadata

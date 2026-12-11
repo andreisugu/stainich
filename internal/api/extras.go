@@ -281,22 +281,46 @@ func w5ArchiveEntryName(asset *store.Asset, used map[string]bool) string {
 	return candidate
 }
 
+// w5JobCountsDTO is the jobCounts/statistics object. Immich's job surfaces are
+// read by the mobile client by key, so the six keys and their names are fixed.
+func w5JobCountsDTO(stats store.QueueStats) map[string]any {
+	return map[string]any{
+		"active":    stats.Active,
+		"completed": stats.Completed,
+		"failed":    stats.Failed,
+		"delayed":   stats.Delayed,
+		"waiting":   stats.Waiting,
+		"paused":    stats.Paused,
+	}
+}
+
+// w5PausedTypes turns the paused-queue names into a lookup, so a response that
+// lists every queue pays one meta query rather than one per queue.
+func w5PausedTypes(names []string) map[string]bool {
+	out := make(map[string]bool, len(names))
+	for _, name := range names {
+		out[name] = true
+	}
+	return out
+}
+
 func (h *Handler) w5QueueDTO(name, jobType string) map[string]any {
 	stats, err := h.st.QueueStatistics(jobType)
 	if err != nil {
 		stats = store.QueueStats{}
 	}
+	return w5QueueDTOFrom(name, stats, h.st.IsQueuePaused(jobType))
+}
+
+// w5QueueDTOFrom renders one queue from counts the caller already has.
+func w5QueueDTOFrom(name string, stats store.QueueStats, paused bool) map[string]any {
+	if paused {
+		stats.Paused = stats.Waiting
+	}
 	return map[string]any{
-		"name":     name,
-		"isPaused": h.st.IsQueuePaused(jobType),
-		"statistics": map[string]any{
-			"active":    stats.Active,
-			"completed": stats.Completed,
-			"failed":    stats.Failed,
-			"delayed":   stats.Delayed,
-			"waiting":   stats.Waiting,
-			"paused":    stats.Paused,
-		},
+		"name":       name,
+		"isPaused":   paused,
+		"statistics": w5JobCountsDTO(stats),
 	}
 }
 
@@ -305,9 +329,18 @@ func (h *Handler) handleListQueues(w http.ResponseWriter, r *http.Request) {
 	if auth == nil || auth.User == nil {
 		return
 	}
+	// One scan of jobs and one meta query answer all three queues; the loop this
+	// replaced issued a count and two pause lookups per queue and measured 69 s
+	// against the live library.
+	counts, err := h.st.QueueCounts()
+	if err != nil {
+		counts = nil
+	}
+	paused := w5PausedTypes(h.st.QueuePausedNames())
 	out := make([]map[string]any, 0, len(w5QueueTypes))
 	for _, name := range []string{"faceDetection", "ocr", "smartSearch"} {
-		out = append(out, h.w5QueueDTO(name, w5QueueTypes[name]))
+		jobType := w5QueueTypes[name]
+		out = append(out, w5QueueDTOFrom(name, counts[jobType], paused[jobType]))
 	}
 	writeJSON(w, http.StatusOK, out)
 }

@@ -65,6 +65,12 @@ type Store struct {
 // place fixtures beside the database; nothing else needs it.
 func (s *Store) Path() string { return s.path }
 
+// SQLiteDriver is the registered database/sql driver the store opens. It is a
+// variable only so a test can install a counting wrapper and assert how many
+// statements an endpoint issues, which is a stable guard where wall clock is
+// not. Nothing in the server changes it at runtime.
+var SQLiteDriver = "sqlite"
+
 // reader returns the bounded read pool. Read-only queries must use it so a long
 // listing cannot hold the writer and stall the API.
 func (s *Store) reader() *sql.DB { return s.rdb }
@@ -161,7 +167,7 @@ func Open(dbPath string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open(SQLiteDriver, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("store: open sqlite: %w", err)
 	}
@@ -200,7 +206,7 @@ func (s *Store) openReaders(dbPath string) error {
 	if err != nil {
 		return err
 	}
-	rdb, err := sql.Open("sqlite", dsn)
+	rdb, err := sql.Open(SQLiteDriver, dsn)
 	if err != nil {
 		return fmt.Errorf("store: open sqlite reader: %w", err)
 	}

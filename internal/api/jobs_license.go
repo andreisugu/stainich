@@ -12,25 +12,25 @@ import (
 // new storage: licences and onboarding are meta keys, and the job commands map
 // onto the queue controls that already exist.
 
-func (h *Handler) w5LegacyQueue(name, jobType string) map[string]any {
+func (h *Handler) w5LegacyQueue(jobType string) map[string]any {
 	stats, err := h.st.QueueStatistics(jobType)
 	if err != nil {
 		stats = store.QueueStats{}
 	}
+	return w5LegacyQueueDTO(stats, h.st.IsQueuePaused(jobType))
+}
+
+// w5LegacyQueueDTO renders one queue from counts the caller already has, so a
+// multi-queue answer does not query per queue.
+func w5LegacyQueueDTO(stats store.QueueStats, paused bool) map[string]any {
 	status := "active"
-	if h.st.IsQueuePaused(jobType) {
+	if paused {
 		status = "paused"
+		stats.Paused = stats.Waiting
 	}
 	return map[string]any{
 		"queueStatus": status,
-		"jobCounts": map[string]any{
-			"active":    stats.Active,
-			"completed": stats.Completed,
-			"failed":    stats.Failed,
-			"delayed":   stats.Delayed,
-			"waiting":   stats.Waiting,
-			"paused":    stats.Paused,
-		},
+		"jobCounts":   w5JobCountsDTO(stats),
 	}
 }
 
@@ -39,9 +39,17 @@ func (h *Handler) handleListJobsLegacy(w http.ResponseWriter, r *http.Request) {
 	if auth == nil || auth.User == nil {
 		return
 	}
+	// One scan of jobs answers every queue, and one meta query answers every
+	// pause flag: the loop this replaced issued a count and two pause lookups
+	// per queue, and the live library measured that at 62 s.
+	counts, err := h.st.QueueCounts()
+	if err != nil {
+		counts = nil
+	}
+	paused := w5PausedTypes(h.st.QueuePausedNames())
 	out := make(map[string]any, len(w5QueueTypes))
 	for name, jobType := range w5QueueTypes {
-		out[name] = h.w5LegacyQueue(name, jobType)
+		out[name] = w5LegacyQueueDTO(counts[jobType], paused[jobType])
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -117,7 +125,7 @@ func (h *Handler) handleQueueCommandLegacy(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "unknown queue command")
 		return
 	}
-	writeJSON(w, http.StatusOK, h.w5LegacyQueue(name, jobType))
+	writeJSON(w, http.StatusOK, h.w5LegacyQueue(jobType))
 }
 
 // ---- licences ----
