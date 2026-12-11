@@ -222,6 +222,12 @@ func (s *Store) SmartSearch(ownerID string, textEmbedding []float32, limit int) 
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
+	// The bucketed index answers in milliseconds and is what a 200k library
+	// needs; the scan below is the fallback for a small library, a missing
+	// index, or a model change the index has not caught up with.
+	if ids, ok, err := s.SmartSearchIndexed(ownerID, textEmbedding, limit); err == nil && ok {
+		return ids, nil
+	}
 	query := normalizeVector(textEmbedding)
 	rows, err := s.reader().Query(`SELECT asset_id, embedding FROM asset_embeddings WHERE owner_id = ?`, ownerID)
 	if err != nil {

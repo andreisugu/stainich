@@ -58,6 +58,8 @@ func main() {
 		err = runAPIKey(os.Args[2:])
 	case "backup":
 		err = runBackup(os.Args[2:])
+	case "clip-index":
+		err = runClipIndex(os.Args[2:])
 	case "migrate":
 		err = runMigrate(os.Args[2:])
 	case "restore":

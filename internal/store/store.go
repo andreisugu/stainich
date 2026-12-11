@@ -650,6 +650,29 @@ var schemaStatements = []string{
 		embedding BLOB NOT NULL,
 		updated_at TEXT NOT NULL
 	)`,
+	// Smart search cannot scan the float32 vectors: 221k assets at 512 dims is
+	// 453 MB of blobs, which is seconds of I/O per query under a 192 MB cap. The
+	// index keeps the same vectors quantised to 512 B, tagged with the centroid
+	// they are nearest to, so a query reads clipProbeBuckets buckets instead of
+	// the whole library. clip_centroid holds the centroids themselves.
+	`CREATE TABLE IF NOT EXISTS clip_index (
+		owner_id TEXT NOT NULL,
+		bucket   INTEGER NOT NULL,
+		asset_id TEXT NOT NULL,
+		vector   BLOB NOT NULL,
+		PRIMARY KEY (owner_id, bucket, asset_id)
+	) WITHOUT ROWID`,
+	`CREATE TABLE IF NOT EXISTS clip_centroid (
+		bucket INTEGER PRIMARY KEY,
+		vector BLOB NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS clip_index_state (
+		id       INTEGER PRIMARY KEY CHECK (id = 1),
+		dims     INTEGER NOT NULL,
+		buckets  INTEGER NOT NULL,
+		indexed  INTEGER NOT NULL,
+		built_at TEXT NOT NULL
+	)`,
 	`CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(asset_id UNINDEXED, text, tokenize='unicode61 remove_diacritics 2')`,
 	// asset_month_counts is the timeline's monthly aggregate. Keeping it in the
 	// database turns the bucket query from a 220k-row index scan into a lookup of
