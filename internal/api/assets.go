@@ -966,6 +966,12 @@ func w5NormalizeThumbSize(size string) string {
 // and the caller draws the placeholder card instead. One video frame costs about
 // 12 MB and 25 ms, so it runs under the same decode slot as images.
 func (h *Handler) videoFrameThumbnail(ctx context.Context, asset *store.Asset, size string) (string, bool) {
+	// Failures are logged with their reason: a video that keeps showing the card
+	// is otherwise indistinguishable from one nobody asked about.
+	fail := func(format string, args ...any) (string, bool) {
+		log.Printf("thumbnail: no video frame for %s: "+format, append([]any{asset.ID}, args...)...)
+		return "", false
+	}
 	if !vthumb.Enabled() || h.dav == nil || asset.OriginalPath == "" {
 		return "", false
 	}
@@ -983,40 +989,40 @@ func (h *Handler) videoFrameThumbnail(ctx context.Context, asset *store.Asset, s
 	// family with different mime labels, and the library has a few of each.
 	case "video/mp4", "video/quicktime", "video/3gpp", "video/x-m4v", "video/m4v":
 	default:
-		return "", false
+		return fail("container %q is not read by the demuxer", asset.OriginalMimeType)
 	}
 
 	stream, contentLength, _, err := h.dav.OpenStream(ctx, asset.OriginalPath)
 	if err != nil {
-		return "", false
+		return fail("open original: %v", err)
 	}
 	defer stream.Close()
 	const maxVideoBytes = 512 << 20
 	if contentLength > maxVideoBytes {
-		return "", false
+		return fail("file is %d bytes, over the %d cap", contentLength, maxVideoBytes)
 	}
 
 	// The demuxer seeks, so the sample has to be a real file. Videos are spooled
 	// to the temp directory and removed as soon as the frame is out.
 	spool, err := os.CreateTemp("", "piclite-vthumb-*")
 	if err != nil {
-		return "", false
+		return fail("temp file: %v", err)
 	}
 	spooled := spool.Name()
 	defer os.Remove(spooled)
 	written, copyErr := io.Copy(spool, io.LimitReader(stream, maxVideoBytes))
 	closeErr := spool.Close()
 	if copyErr != nil || closeErr != nil || written == 0 {
-		return "", false
+		return fail("spool %d bytes: copy=%v close=%v", written, copyErr, closeErr)
 	}
 
 	img, err := vthumb.Frame(spooled)
 	if err != nil {
-		return "", false
+		return fail("%v", err)
 	}
 	file, err := h.thumbs.GenerateFromVideoFrame(img, asset.ID, size, "")
 	if err != nil {
-		return "", false
+		return fail("cache frame: %v", err)
 	}
 	// Rare enough to be worth a line: once cached, this never runs again.
 	log.Printf("thumbnail: decoded a video frame for %s", asset.ID)
