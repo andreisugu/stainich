@@ -15,7 +15,16 @@ func TestFrameDecodesFixture(t *testing.T) {
 	if path == "" {
 		t.Skip("set PICLITE_VTHUMB_FIXTURE to a video file to run this")
 	}
-	img, err := Frame(path)
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("open %q: %v", path, err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		t.Fatalf("stat %q: %v", path, err)
+	}
+	img, err := Frame(file, info.Size())
 	if err != nil {
 		t.Fatalf("Frame(%q): %v", path, err)
 	}
@@ -36,7 +45,12 @@ func TestFrameRejectsGarbage(t *testing.T) {
 	if err := os.WriteFile(path, []byte("definitely not an mp4 container"), 0o600); err != nil {
 		t.Fatalf("write: %v", err)
 	}
-	if _, err := Frame(path); err == nil {
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer file.Close()
+	if _, err := Frame(file, int64(len("definitely not an mp4 container"))); err == nil {
 		t.Fatalf("Frame accepted a non-video file")
 	}
 }

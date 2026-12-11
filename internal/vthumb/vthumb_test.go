@@ -13,7 +13,7 @@ func TestDisabledBuildReportsUnsupported(t *testing.T) {
 	if Enabled() {
 		t.Fatalf("Enabled() = true in a build without the vthumb tag")
 	}
-	img, err := Frame("/nonexistent.mp4")
+	img, err := Frame(nil, 0)
 	if !errors.Is(err, ErrDisabled) {
 		t.Fatalf("Frame error = %v, want ErrDisabled", err)
 	}

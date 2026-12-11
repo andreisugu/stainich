@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"image"
 	"io"
-	"os"
 
 	"github.com/gen2brain/demux/mkv"
 	"github.com/gen2brain/demux/mp4"
@@ -56,32 +55,24 @@ func validPrefix(r io.ReaderAt, size int64) int64 {
 	return pos
 }
 
-// Frame decodes the first keyframe of the H.264 stream at path. It returns at
-// most one picture, so the caller never holds a decoded queue.
-func Frame(path string) (image.Image, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return nil, err
-	}
-
+// Frame decodes the first keyframe of the H.264 stream behind reader. It returns
+// at most one picture, so the caller never holds a decoded queue, and it reads
+// through the caller's ReaderAt so a ranged reader can fetch only what the
+// container header and the first sample need.
+func Frame(reader io.ReaderAt, size int64) (image.Image, error) {
 	candidates := []struct {
 		reader io.ReaderAt
 		size   int64
-	}{{file, info.Size()}}
+	}{{reader, size}}
 	// Some exports append junk after the last box: WhatsApp files carry a
 	// proprietary "beam" box and trailing bytes, which makes the MP4 demuxer
 	// reject an otherwise readable file. Retrying against the end of the last
 	// well-formed box recovers them, and costs nothing when it does not.
-	if prefix := validPrefix(file, info.Size()); prefix > 0 && prefix < info.Size() {
+	if prefix := validPrefix(reader, size); prefix > 0 && prefix < size {
 		candidates = append(candidates, struct {
 			reader io.ReaderAt
 			size   int64
-		}{io.NewSectionReader(file, 0, prefix), prefix})
+		}{io.NewSectionReader(reader, 0, prefix), prefix})
 	}
 
 	var lastErr error

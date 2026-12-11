@@ -5,6 +5,7 @@ package vthumb
 import (
 	"errors"
 	"image"
+	"io"
 )
 
 // ErrDisabled is returned when the binary was built without the vthumb tag.
@@ -14,4 +15,4 @@ var ErrDisabled = errors.New("vthumb: this build has no video decoder")
 func Enabled() bool { return false }
 
 // Frame is the no-decoder build's stub: callers fall back to the placeholder.
-func Frame(string) (image.Image, error) { return nil, ErrDisabled }
+func Frame(io.ReaderAt, int64) (image.Image, error) { return nil, ErrDisabled }

@@ -981,18 +981,35 @@ func (h *Handler) videoFrameThumbnail(ctx context.Context, asset *store.Asset, s
 	}
 	defer release()
 
-	// Only the containers the demuxer reads are worth spooling. An AVI or an
-	// MTS would download in full and then fail, which measured 14 s of a request
-	// to produce a card it could have drawn immediately.
-	switch strings.ToLower(strings.TrimSpace(asset.OriginalMimeType)) {
 	// Containers the demuxers read: ISO base media (mp4, quicktime, 3gp, m4v —
-	// the same family under different mime labels) and Matroska.
+	// the same family under different mime labels) and Matroska. An AVI or an
+	// MTS would cost a download and then fail.
+	switch strings.ToLower(strings.TrimSpace(asset.OriginalMimeType)) {
 	case "video/mp4", "video/quicktime", "video/3gpp", "video/x-m4v", "video/m4v",
 		"video/x-matroska", "video/matroska":
 	default:
 		return fail("container %q is not read by the demuxer", asset.OriginalMimeType)
 	}
 
+	// Preferred path: read only the container header and the first sample. A
+	// 111 MB trailer then costs a few hundred kilobytes instead of a download
+	// the phone gives up waiting for.
+	if ranged, err := h.dav.OpenRange(ctx, asset.OriginalPath); err == nil {
+		defer ranged.Close()
+		img, decodeErr := vthumb.Frame(ranged, ranged.Size())
+		if decodeErr != nil {
+			// Same bytes as the spool would give: retrying cannot help.
+			return fail("%v", decodeErr)
+		}
+		file, cacheErr := h.thumbs.GenerateFromVideoFrame(img, asset.ID, size, "")
+		if cacheErr != nil {
+			return fail("cache frame: %v", cacheErr)
+		}
+		log.Printf("thumbnail: decoded a video frame for %s (read %d bytes of %d)", asset.ID, ranged.BytesFetched(), ranged.Size())
+		return file, true
+	}
+
+	// Fallback for servers without byte ranges: spool the whole file.
 	stream, contentLength, _, err := h.dav.OpenStream(ctx, asset.OriginalPath)
 	if err != nil {
 		return fail("open original: %v", err)
@@ -1002,9 +1019,6 @@ func (h *Handler) videoFrameThumbnail(ctx context.Context, asset *store.Asset, s
 	if contentLength > maxVideoBytes {
 		return fail("file is %d bytes, over the %d cap", contentLength, maxVideoBytes)
 	}
-
-	// The demuxer seeks, so the sample has to be a real file. Videos are spooled
-	// to the temp directory and removed as soon as the frame is out.
 	spool, err := os.CreateTemp("", "piclite-vthumb-*")
 	if err != nil {
 		return fail("temp file: %v", err)
@@ -1016,18 +1030,21 @@ func (h *Handler) videoFrameThumbnail(ctx context.Context, asset *store.Asset, s
 	if copyErr != nil || closeErr != nil || written == 0 {
 		return fail("spool %d bytes: copy=%v close=%v", written, copyErr, closeErr)
 	}
-
-	img, err := vthumb.Frame(spooled)
+	file, err := os.Open(spooled)
+	if err != nil {
+		return fail("open spool: %v", err)
+	}
+	defer file.Close()
+	img, err := vthumb.Frame(file, written)
 	if err != nil {
 		return fail("%v", err)
 	}
-	file, err := h.thumbs.GenerateFromVideoFrame(img, asset.ID, size, "")
+	cached, err := h.thumbs.GenerateFromVideoFrame(img, asset.ID, size, "")
 	if err != nil {
 		return fail("cache frame: %v", err)
 	}
-	// Rare enough to be worth a line: once cached, this never runs again.
-	log.Printf("thumbnail: decoded a video frame for %s", asset.ID)
-	return file, true
+	log.Printf("thumbnail: decoded a video frame for %s (spooled %d bytes)", asset.ID, written)
+	return cached, true
 }
 
 func (h *Handler) w5ServeThumbnail(w http.ResponseWriter, r *http.Request, asset *store.Asset, size string) {
