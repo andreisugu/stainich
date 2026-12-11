@@ -68,6 +68,15 @@ var textExtensions = map[string]bool{
 	".html": true,
 	".json": true,
 	".txt":  true,
+	// Worker and deployment samples carry the same identifiers as the product,
+	// and they were the one place a personal home path could sit unscanned: a
+	// systemd unit is a .service, and the workers are .py. A pre-publish scan
+	// that skips the files most likely to quote a real host is not a scan.
+	".py":      true,
+	".service": true,
+	".example": true,
+	".env":     true,
+	".toml":    true,
 }
 
 // skipDirs are never walked.

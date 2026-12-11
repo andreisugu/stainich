@@ -150,3 +150,10 @@ justify an ffmpeg dependency, and each was declined on purpose.
   the supported app version.
 - Enable private vulnerability reporting on the repository, as `SECURITY.md`
   assumes it.
+- Publish only after `go test ./internal/releasecheck` is green on the exact
+  tree being pushed. It now walks 187 product files instead of 181: `.py`,
+  `.service`, `.example`, `.env` and `.toml` were outside the scan, which is
+  where the three remaining personal identifiers had collected — an absolute
+  home path in the shipped face-worker unit, a LAN address in the worker's help
+  text, and the author's email in a curl example. A scan that skips the files
+  most likely to quote a real host is not a scan.

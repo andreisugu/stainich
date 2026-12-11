@@ -17,7 +17,7 @@ lightweight control plane: it only stores a few queue rows and applies results.
 Create a **scoped** API key on the server (never a full-access key):
 ```sh
 piclite apikey add --config /etc/piclite/config.yml \
-  --email andreisugu@gmail.com --name face-worker --permissions worker.jobs
+  --email you@example.com --name face-worker --permissions worker.jobs
 ```
 Store the printed secret in a `chmod 600` file on the worker. It is the only
 credential used; nothing is printed by the worker.
