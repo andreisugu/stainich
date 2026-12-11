@@ -1,0 +1,108 @@
+# Format and extension parity with Immich
+
+What Immich accepts and produces, what PicLite does today, and where the gaps
+are. Status measured against Immich's published list
+(`docs.immich.app/features/supported-formats` plus
+`server/src/utils/mime-types.ts`) and against this tree on 2026-12-11.
+
+Three different questions are easy to confuse, so they are separated here:
+
+1. **Advertised** — what `/api/server/media-types` tells the app it accepts.
+2. **Stored** — the upload is accepted and the row exists.
+3. **Thumbnailed** — a picture can be rendered for it.
+
+PicLite stores more than it can render. That is the whole gap.
+
+## Images
+
+| Format | Extensions | Immich | Advertised | Thumbnails | Note |
+| --- | --- | :---: | :---: | :---: | --- |
+| JPEG | `.jpg` `.jpeg` `.jfif` `.jpe` | yes | yes | **yes** | `image/jpeg` |
+| PNG | `.png` | yes | yes | **yes** | `image/png` |
+| GIF | `.gif` | yes | yes | **yes** (first frame) | `image/gif` |
+| WEBP | `.webp` | yes | yes | **yes** | `x/image/webp` |
+| BMP | `.bmp` | yes | yes | **yes** | `x/image/bmp` |
+| TIFF | `.tif` `.tiff` | yes | yes | **yes** | `x/image/tiff` |
+| MPO | `.mpo` | yes | no | probably | JPEG container: `image/jpeg` likely reads picture 1. Untested. |
+| HEIC | `.heic` | yes | yes | **no** | no decoder; thumbnail request answers 500 |
+| HEIF | `.heif` | yes | yes | **no** | same as HEIC |
+| AVIF | `.avif` | yes | yes | **no** | no decoder |
+| JPEG XL | `.jxl` | yes | yes | **no** | no decoder |
+| SVG | `.svg` | yes | yes | **no** | needs a rasteriser |
+| DNG / RAW | `.dng` `.raw` | yes | dng only | **no** | needs libraw-class decoding (cgo) |
+| RW2 | `.rw2` | yes | no | **no** | Panasonic raw |
+| JPEG 2000 | `.jp2` | yes | no | **no** | no decoder |
+| PSD | `.psd` | yes | no | **no** | needs a PSD reader |
+
+## Videos
+
+Thumbnails come from one keyframe, decoded in-tree
+(`internal/vthumb`, build tag `vthumb`). Containers are read by
+`gen2brain/demux`, which ships **mp4, mkv, avi, flv, ivf** readers; the codec
+decoder is **H.264 only**.
+
+| Format | Extensions | Immich | Advertised | Thumbnails | Note |
+| --- | --- | :---: | :---: | :---: | --- |
+| MP4 | `.mp4` | yes | yes | **H.264 only** | container read; HEVC refused by codec guard |
+| QuickTime | `.mov` | yes | yes | **H.264 only** | same ISO-BMFF path |
+| M4V | `.m4v` | yes | yes | **H.264 only** | same family |
+| 3GPP | `.3gp` `.3gpp` | yes | yes | **H.264 only** | same family |
+| Matroska | `.mkv` | yes | yes | **H.264 only** | second container reader, already wired |
+| WEBM | `.webm` | yes | yes | **no** | VP8/VP9 codec, no decoder (MKV reader could carry it) |
+| AVI | `.avi` | yes | yes | **no** | AVI reader exists; codec is usually DivX/Xvid/MJPEG — no decoder |
+| FLV | `.flv` | yes | yes | **no** | FLV reader exists; H.264 inside would work if wired |
+| MP2T | `.mts` `.m2ts` `.m2t` `.ts` | yes | no | **no** | no MPEG-TS reader at all |
+| MPEG-1/2 | `.mpg` `.mpeg` `.mpe` | yes | yes | **no** | no MPEG-2 decoder |
+| WMV | `.wmv` | yes | yes | **no** | no VC-1 decoder |
+| OGG | `.ogv` | no | yes | **no** | we advertise something Immich does not list |
+| MXF | `.mxf` | yes | no | **no** | broadcast container |
+| INSTA360 | `.insv` | yes | no | **no** | dual-fisheye container |
+
+## Behaviour that is not about a codec
+
+| Area | Immich | PicLite |
+| --- | --- | --- |
+| Transcoding / HLS | H.264/VP9 renditions, adaptive playback | none, by decision; originals served as stored |
+| Video thumbnails | ffmpeg, every supported container | one H.264 keyframe, mp4/mkv family only |
+| Motion photos (Live Photos) | split into still + video, `livePhotoVideoId` set | not split; the pair is imported as two assets |
+| XMP sidecars | read and written | `.xmp` advertised in media-types, no import or export |
+| HEIC in a browser | converted to JPEG on the fly | original served as-is; browsers cannot render it |
+| Undecodable image | thumbnail failure shown per asset | thumbnail request answers 500, no placeholder |
+| Video rotation | honoured from the display matrix | ignored; the coded frame is used as-is |
+| Video duration | ffprobe | parsed from `mvhd` (pure Go), already correct |
+
+## What this library actually holds (2026-12-11)
+
+Images: 183,269 jpeg, 14,301 png, 299 gif, 191 webp, 30 svg, 19 bmp, 7 avif,
+45 octet-stream. **Zero HEIC/HEIF, zero DNG/RAW, zero JXL, zero JP2, zero PSD.**
+The only affected images are 7 AVIF and 30 SVG.
+
+Videos, 23,133 total: 22,906 mp4, 60 mkv, 51 mts, 41 avi, 39 webm, 17 3gp,
+8 m4v, 6 mpg, 2 mov.
+
+Codec sampling (2026-12-11, seven MP4/MOV and five MKV files pulled from the
+library): every WhatsApp and Google-Takeout MP4 was **H.264**, while 2 of 6
+camera MP4s and 3 of 5 MKVs were **HEVC**. So HEVC is not theoretical here, it
+is roughly a third of camera-originated video; the WhatsApp bulk is H.264.
+
+## What closing each gap would take
+
+Ordered by files affected in this library, cheapest first.
+
+1. **HEVC video thumbnails** — `gen2brain/h265`, same single-picture approach as
+   `internal/vthumb`. Unknown memory; measure one keyframe with
+   `/usr/bin/time -v` before wiring. Covers camera MP4s and most MKVs.
+2. **XMP sidecars** — no codec work, metadata only.
+3. **FLV wiring** — the demuxer already reads it; only the codec guard would
+   need the H.264 check. A handful of files.
+4. **WEBM/VP8-VP9** — needs a VP8/VP9 decoder; the Matroska reader already
+   handles the container.
+5. **HEIC/HEIF, AVIF, JPEG XL, JPEG 2000, SVG stills** — one decoder each. Zero
+   files today; matters the day an iPhone uploads HEIC.
+6. **MTS/MPEG-TS** — a new container reader plus H.264-only decode; 51 files.
+7. **RAW/RW2/DNG, PSD, AVI, MPEG-2, WMV, MXF** — cgo libraw, or decoders that do
+   not exist in usable pure-Go form. Out of scope for a `CGO_ENABLED=0` binary.
+
+Explicitly not planned: transcoding/HLS, motion-photo splitting, browser-side
+HEIC conversion. The first two are the reason ffmpeg would otherwise be needed,
+and both were declined on purpose.

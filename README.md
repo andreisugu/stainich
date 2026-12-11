@@ -310,6 +310,7 @@ holds one reference verifier; nothing in PicLite depends on it.
 | `docs/immich-v3.4.2-ref/` | Vendored Immich 3.4.2 DTOs and controllers used as the API reference |
 | `docs/release-todo.md` | Deferred work and recorded decisions before a public release |
 | `docs/api-parity.md` | Measured Immich API parity: what the mobile app cannot do yet |
+| `docs/format-parity.md` | File formats and extensions: what Immich handles, what we store, what we can thumbnail |
 | `CONTRIBUTING.md` | Build, test, gate commands, identifier rule, commit style |
 | `SECURITY.md` | Private vulnerability reporting and hardening checklist |
 | `contrib/router-lighttpd/` | Optional lighttpd verifier for signed URLs |
