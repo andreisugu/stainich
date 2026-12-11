@@ -106,7 +106,7 @@ func TestIsLANRequestRanges(t *testing.T) {
 	cases := map[string]bool{
 		"10.20.30.40:1234": true,
 		"10.4.5.6:1234":       true,
-		"100.64.0.10:1234":   false, // CGNAT / tailnet is not LAN
+		"100.64.10.20:1234":   false, // CGNAT is not LAN
 		"127.0.0.1:1234":      false, // loopback is not LAN
 		"203.0.113.9:1234":    false,
 	}

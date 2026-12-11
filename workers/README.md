@@ -97,7 +97,7 @@ What the trigger guarantees:
 
 A freshly provisioned Colab VM sits on the public internet. It cannot route to
 `100.x.y.z` (a mesh-VPN CGNAT range) or to a LAN address, so pointing the worker at
-`PICLITE_URL=http://100.64.0.10:2283` only produces connect timeouts after the
+`PICLITE_URL=http://piclite.example:2283` only produces connect timeouts after the
 GPU has already been rented. That is why `--colab-public-url` exists and why the
 trigger refuses to wake without it: measured on a real Colab runtime, both
 `/api/server/ping` and `/api/server/version` on the private address time out.
@@ -207,7 +207,7 @@ After=network-online.target
 [Service]
 Type=oneshot
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-Environment=PICLITE_URL=http://100.64.0.10:2283
+Environment=PICLITE_URL=http://piclite.example:2283
 ExecStart=%h/Projects/piclite/workers/ondemand.py \
   --key-file %h/.config/piclite/worker.key --type clip --high 100 --low 10 \
   --colab-gpu T4 --colab-public-url https://<colab-reachable host> \

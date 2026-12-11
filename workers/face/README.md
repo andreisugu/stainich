@@ -24,7 +24,7 @@ credential used; nothing is printed by the worker.
 
 ## Run
 ```sh
-export PICLITE_URL=http://100.64.0.10:2283
+export PICLITE_URL=http://piclite.example:2283
 export PICLITE_KEY_FILE=/path/to/key   # or PICLITE_KEY=...
 .venv/bin/python worker.py
 ```

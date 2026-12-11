@@ -43,6 +43,7 @@ var identifiers = []string{
 	"tailscale",
 	"ts.net",
 	"100.75.",
+	"100.78.",
 }
 
 // lanLiteral is the one private-address form allowed in product files: the
