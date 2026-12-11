@@ -3,6 +3,7 @@
 package vthumb
 
 import (
+	"bytes"
 	"os"
 	"testing"
 )
@@ -37,5 +38,38 @@ func TestFrameRejectsGarbage(t *testing.T) {
 	}
 	if _, err := Frame(path); err == nil {
 		t.Fatalf("Frame accepted a non-video file")
+	}
+}
+
+// TestValidPrefixStopsAtTrailingJunk: WhatsApp exports end with a proprietary
+// box and stray bytes; the retry must cut at the last complete box.
+func TestValidPrefixStopsAtTrailingJunk(t *testing.T) {
+	var buf []byte
+	add := func(kind string, size int) {
+		box := make([]byte, size)
+		box[0] = byte(size >> 24)
+		box[1] = byte(size >> 16)
+		box[2] = byte(size >> 8)
+		box[3] = byte(size)
+		copy(box[4:8], kind)
+		buf = append(buf, box...)
+	}
+	add("ftyp", 24)
+	add("moov", 16)
+	good := len(buf)
+	add("mdat", 32)
+	good += 32
+	// trailing bytes that claim to be an enormous box
+	buf = append(buf, 0x72, 0xd6, 0xbc, 0xe0, 0x00, 0x00, 0x00, 0x01)
+	buf = append(buf, make([]byte, 16)...)
+
+	got := validPrefix(bytes.NewReader(buf), int64(len(buf)))
+	if int(got) != good {
+		t.Fatalf("validPrefix = %d, want %d", got, good)
+	}
+
+	broken := []byte{0xff, 0xff, 0xff, 0xff, 'j', 'u', 'n', 'k', 1, 2, 3, 4}
+	if got := validPrefix(bytes.NewReader(broken), int64(len(broken))); got != 0 {
+		t.Fatalf("validPrefix on a broken file = %d, want 0", got)
 	}
 }

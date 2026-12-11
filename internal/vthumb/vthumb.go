@@ -15,9 +15,11 @@
 package vthumb
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
+	"io"
 	"os"
 
 	"github.com/gen2brain/demux/mp4"
@@ -26,6 +28,32 @@ import (
 
 // Enabled reports whether this build can decode video frames.
 func Enabled() bool { return true }
+
+// validPrefix walks the top-level boxes and returns the offset just past the
+// last well-formed one, or 0 when the very first box is already broken.
+func validPrefix(r io.ReaderAt, size int64) int64 {
+	var header [16]byte
+	pos := int64(0)
+	for pos+8 <= size {
+		if _, err := r.ReadAt(header[:8], pos); err != nil {
+			return pos
+		}
+		boxSize := int64(binary.BigEndian.Uint32(header[0:4]))
+		headerLen := int64(8)
+		if boxSize == 1 {
+			if _, err := r.ReadAt(header[8:16], pos+8); err != nil {
+				return pos
+			}
+			boxSize = int64(binary.BigEndian.Uint64(header[8:16]))
+			headerLen = 16
+		}
+		if boxSize < headerLen || pos+boxSize > size {
+			return pos
+		}
+		pos += boxSize
+	}
+	return pos
+}
 
 // Frame decodes the first keyframe of the H.264 stream at path. It returns at
 // most one picture, so the caller never holds a decoded queue.
@@ -41,7 +69,18 @@ func Frame(path string) (image.Image, error) {
 	}
 	movie, err := mp4.Open(file, info.Size())
 	if err != nil {
-		return nil, fmt.Errorf("vthumb: read container: %w", err)
+		// Some exports append junk after the last box: WhatsApp files carry a
+		// proprietary "beam" box and trailing bytes, which makes the demuxer
+		// reject an otherwise readable file. Retrying against the end of the
+		// last well-formed box recovers them.
+		prefix := validPrefix(file, info.Size())
+		if prefix <= 0 || prefix >= info.Size() {
+			return nil, fmt.Errorf("vthumb: read container: %w", err)
+		}
+		movie, err = mp4.Open(io.NewSectionReader(file, 0, prefix), prefix)
+		if err != nil {
+			return nil, fmt.Errorf("vthumb: read container: %w", err)
+		}
 	}
 	track := movie.Video()
 	if track == nil || track.Len() == 0 {
