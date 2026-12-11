@@ -414,6 +414,32 @@ class Worker:
         finally:
             pool.shutdown(wait=True)
 
+    def depth(self, job_type: str) -> int:
+        reply = self.client.get("/api/jobs/depth")
+        for row in reply.get("types") or []:
+            if row.get("type") == job_type:
+                return int(row.get("queued") or 0)
+        return 0
+
+    def stock(self, job_type: str) -> None:
+        """Queue until the backlog is deep enough to drain without stalling.
+
+        One 500-job batch at a time made the worker alternate between a slow
+        anti-join over the whole library and a handful of jobs, and two workers
+        on the same type spent most of their time queueing each other's work.
+        """
+        try:
+            depth = self.depth(job_type)
+        except urllib.error.HTTPError:
+            depth = 0
+        if depth >= self.args.queue_depth:
+            return
+        while not STOP.is_set():
+            queued, remaining = self.backfill(job_type)
+            depth += queued
+            if queued == 0 or remaining <= 0 or depth >= self.args.queue_depth:
+                return
+
     def backfill(self, job_type: str) -> tuple[int, int]:
         """Queue one bounded batch and report (queued, still missing)."""
         reply = self.client.post("/api/jobs/backfill",
@@ -437,6 +463,8 @@ def main() -> int:
     parser.add_argument("--backfill", metavar="TYPE",
                         help="queue every asset missing a TYPE result before draining")
     parser.add_argument("--backfill-limit", type=int, default=500)
+    parser.add_argument("--queue-depth", type=int, default=4000,
+                        help="keep this many jobs queued per type before draining")
     parser.add_argument("--batch", type=int, default=8)
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--lease", type=int, default=300)
@@ -477,10 +505,12 @@ def main() -> int:
         # Queueing the whole queue at once would put 200k rows in the jobs table
         # before the first result lands; interleaving keeps progress visible.
         while not STOP.is_set():
-            queued, remaining = worker.backfill(args.backfill)
+            worker.stock(args.backfill)
             worker.drain(stop_when_empty=True)
-            if remaining <= 0:
-                break
+            if worker.depth(args.backfill) == 0:
+                queued, _ = worker.backfill(args.backfill)
+                if queued == 0:
+                    break
     else:
         # --watch is "never exit on an empty queue", which implies looping after
         # a batch as well; without it the watcher stops at the first job.
