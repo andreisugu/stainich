@@ -979,7 +979,9 @@ func (h *Handler) videoFrameThumbnail(ctx context.Context, asset *store.Asset, s
 	// MTS would download in full and then fail, which measured 14 s of a request
 	// to produce a card it could have drawn immediately.
 	switch strings.ToLower(strings.TrimSpace(asset.OriginalMimeType)) {
-	case "video/mp4", "video/quicktime", "video/x-matroska":
+	// ISO base media containers the demuxer reads. 3gp and m4v are the same
+	// family with different mime labels, and the library has a few of each.
+	case "video/mp4", "video/quicktime", "video/3gpp", "video/x-m4v", "video/m4v":
 	default:
 		return "", false
 	}

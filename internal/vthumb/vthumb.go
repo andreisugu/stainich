@@ -47,6 +47,13 @@ func Frame(path string) (image.Image, error) {
 	if track == nil || track.Len() == 0 {
 		return nil, errors.New("vthumb: no video track")
 	}
+	// The container tells us the codec before any sample is read, so a HEVC or
+	// VP9 file fails here instead of after a decode attempt.
+	switch track.Codec {
+	case "avc1", "avc3":
+	default:
+		return nil, fmt.Errorf("vthumb: unsupported codec %q", track.Codec)
+	}
 
 	// The first keyframe is sample 0 for most files, but a stream may open with
 	// frames that cannot stand alone.
