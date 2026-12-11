@@ -70,6 +70,36 @@ License version 3 text as published by the Free Software Foundation:
 Do not edit the file. If it is ever re-fetched, compare the hash above and
 replace this note only if the upstream text genuinely changed.
 
+## 4. Format and extension gaps (deferred)
+
+The measured list lives in [`format-parity.md`](format-parity.md); this is the
+backlog derived from it, ordered by files affected.
+
+- **HEVC video thumbnails.** `gen2brain/h265`, added to `internal/vthumb` the
+  same way H.264 was: one keyframe through the low-level decoder, never the
+  buffered reader (that path measured 106-149 MB peak against 12 MB and 24 ms
+  for a single IDR). Sample a real camera file with `/usr/bin/time -v` before
+  wiring it, keep it inside the `vthumb` build tag, and watch the 192 MiB cgroup
+  headroom. Roughly a third of camera-originated video is HEVC in the library
+  this was measured against. HEIC/HEIF stills need the same decoder, and matter
+  the day an iPhone uploads one.
+- **XMP sidecars.** `.xmp` is advertised in `/api/server/media-types` but never
+  imported or exported. No codec work.
+- **FLV.** The demuxer already reads it; only the H.264 codec check would need
+  extending.
+- **VP8/VP9 for WebM.** Container support is already there via Matroska; the
+  decoder is not.
+- **Video rotation.** The display matrix in `tkhd` is ignored, so a
+  landscape-coded portrait video would come out sideways. Every sampled file
+  was 0°, so nothing is visibly wrong today.
+- **MPO, JPEG 2000, PSD, `.raw`, `.rw2`** are accepted by Immich and not
+  advertised here. RAW needs libraw-class decoding, which a `CGO_ENABLED=0`
+  binary cannot carry.
+
+Explicitly not planned: transcoding/HLS, motion-photo splitting, and
+browser-side HEIC conversion. Those are the three things that would otherwise
+justify an ffmpeg dependency, and each was declined on purpose.
+
 ## 3. Before the first public tag
 
 - Pick the hosting location and add the remote, then push `main`.
