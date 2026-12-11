@@ -40,7 +40,7 @@ Backfill every image that has no OCR result yet, then drain the queue:
 
 ```bash
 ~/.local/share/piclite-ocr/bin/python tools/worker/piclite_worker.py \
-  --base http://100.64.0.10:2283 --key-file ~/piclite.key \
+  --base http://piclite.example:2283 --key-file ~/piclite.key \
   --types ocr --backfill ocr --concurrency 4 --until-empty
 ```
 

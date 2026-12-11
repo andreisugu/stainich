@@ -7,7 +7,7 @@ that has network access to the server, does the model work, and posts the
 results back. Nothing here talks to storage; the server hands out previews.
 
     # backfill: queue every image that has no OCR result yet, then drain it
-    piclite_worker.py --base http://100.64.0.10:2283 --key-file ~/piclite.key \\
+    piclite_worker.py --base http://piclite.example:2283 --key-file ~/piclite.key \\
         --types ocr --backfill ocr --concurrency 6 --until-empty
 
 Types implemented here: ocr, clip, clip-text. Face detection lives elsewhere;

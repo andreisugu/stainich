@@ -18,7 +18,7 @@ Two modes:
 
 Examples
   # PC/laptop: keep nothing running until 25 worth of work piles up
-  python ondemand.py --url http://100.64.0.10:2283 --key-file ~/.config/piclite/worker.key \
+  python ondemand.py --url http://piclite.example:2283 --key-file ~/.config/piclite/worker.key \
       --type ocr --high 25 --low 3 --cooldown 120 \
       --local ".venv/bin/python ocr/worker.py --drain --poll 2"
 
@@ -107,7 +107,7 @@ def colab_vpn_command(prefix, args, session):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--url", default=os.getenv("PICLITE_URL", "http://100.64.0.10:2283"))
+    ap.add_argument("--url", default=os.getenv("PICLITE_URL", "http://piclite.example:2283"))
     ap.add_argument("--key", default=os.getenv("PICLITE_KEY", ""))
     ap.add_argument("--key-file", default=os.getenv("PICLITE_KEY_FILE", ""))
     ap.add_argument("--type", required=True, help="job type to watch: face, face-embed, ocr, clip")

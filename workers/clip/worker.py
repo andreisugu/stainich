@@ -284,7 +284,7 @@ class Encoders:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--url", default=os.getenv("PICLITE_URL", "http://100.64.0.10:2283"))
+    ap.add_argument("--url", default=os.getenv("PICLITE_URL", "http://piclite.example:2283"))
     ap.add_argument("--key-file", default=os.getenv("PICLITE_KEY_FILE", ""))
     default_id = os.getenv("WORKER_ID") or f"{socket.gethostname()}-{os.getpid()}"
     ap.add_argument("--worker-id", default=default_id)

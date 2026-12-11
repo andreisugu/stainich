@@ -7,7 +7,7 @@ back normalized face boxes. No model weights are stored on the server, no GPU
 runtime, no always-on service on the VM.
 
 Config (env or --flags):
-  PICLITE_URL        server base URL          (default http://100.64.0.10:2283)
+  PICLITE_URL        server base URL          (default http://piclite.example:2283)
   PICLITE_KEY        scoped worker API key    (required, or PICLITE_KEY_FILE)
   PICLITE_KEY_FILE   read the key from a file (chmod 600 recommended)
   WORKER_ID          stable worker name       (default: hostname)
@@ -260,7 +260,7 @@ class Embedder:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--url", default=os.getenv("PICLITE_URL", "http://100.64.0.10:2283"))
+    ap.add_argument("--url", default=os.getenv("PICLITE_URL", "http://piclite.example:2283"))
     ap.add_argument("--key-file", default=os.getenv("PICLITE_KEY_FILE", ""))
     default_id = os.getenv("WORKER_ID") or f"{socket.gethostname()}-{os.getpid()}"
     ap.add_argument("--worker-id", default=default_id)

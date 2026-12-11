@@ -7,7 +7,7 @@ server folds the text into its search index, so text inside photos becomes
 findable with metadata search.
 
 Config (env or --flags):
-  PICLITE_URL       server base URL        (default http://100.64.0.10:2283)
+  PICLITE_URL       server base URL        (default http://piclite.example:2283)
   PICLITE_KEY       scoped worker API key  (or PICLITE_KEY_FILE)
   WORKER_ID         stable worker name     (default hostname-pid)
   BATCH             jobs per claim         (default 2)
@@ -130,7 +130,7 @@ class Engine:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--url", default=os.getenv("PICLITE_URL", "http://100.64.0.10:2283"))
+    ap.add_argument("--url", default=os.getenv("PICLITE_URL", "http://piclite.example:2283"))
     ap.add_argument("--key-file", default=os.getenv("PICLITE_KEY_FILE", ""))
     default_id = os.getenv("WORKER_ID") or f"{socket.gethostname()}-{os.getpid()}"
     ap.add_argument("--worker-id", default=default_id)

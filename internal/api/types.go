@@ -55,17 +55,17 @@ type Deps struct {
 // to the embedded Web UI.
 type Handler struct {
 	trustedProxies []*net.IPNet
-	maintMode   atomic.Int32
-	maintLoaded atomic.Int32
-	cfg         *config.Config
-	secrets     *config.Secrets
-	st          *store.Store
-	dav         *storage.Client
-	thumbs      *media.ThumbCache
-	scan        *scanner.Scanner
-	webUI       http.Handler
-	mux         *routeMux
-	usageCache  usageCacheMap
+	maintMode      atomic.Int32
+	maintLoaded    atomic.Int32
+	cfg            *config.Config
+	secrets        *config.Secrets
+	st             *store.Store
+	dav            *storage.Client
+	thumbs         *media.ThumbCache
+	scan           *scanner.Scanner
+	webUI          http.Handler
+	mux            *routeMux
+	usageCache     usageCacheMap
 }
 
 // AuthContext represents an authenticated caller (session, API key, or shared link).
@@ -156,7 +156,6 @@ func (h *Handler) streamBaseForRequest(r *http.Request) string {
 	}
 	return ""
 }
-
 
 // ---- Shared Immich v3.4.2 DTO converters ----
 

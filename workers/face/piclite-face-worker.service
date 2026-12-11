@@ -10,7 +10,7 @@ After=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/var/home/piclite/Projects/piclite/workers/face
-Environment=PICLITE_URL=http://100.64.0.10:2283
+Environment=PICLITE_URL=http://piclite.example:2283
 Environment=PICLITE_KEY_FILE=/var/home/piclite/.config/piclite/face-worker.key
 Environment=WORKER_ID=pc-face-worker
 Environment=BATCH=4
