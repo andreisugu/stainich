@@ -1033,11 +1033,11 @@ func (h *Handler) videoFrameThumbnail(ctx context.Context, asset *store.Asset, s
 	defer release()
 
 	// Containers the demuxers read: ISO base media (mp4, quicktime, 3gp, m4v —
-	// the same family under different mime labels) and Matroska. An AVI or an
-	// MTS would cost a download and then fail.
+	// the same family under different mime labels), Matroska and FLV. An AVI or
+	// an MTS would cost a download and then fail.
 	switch strings.ToLower(strings.TrimSpace(asset.OriginalMimeType)) {
 	case "video/mp4", "video/quicktime", "video/3gpp", "video/x-m4v", "video/m4v",
-		"video/x-matroska", "video/matroska":
+		"video/x-matroska", "video/matroska", "video/x-flv":
 	default:
 		return fail("container %q is not read by the demuxer", asset.OriginalMimeType)
 	}

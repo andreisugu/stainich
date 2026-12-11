@@ -76,6 +76,8 @@ func ClassifyExt(filename string) (assetType string, mimeType string, supported 
 		return "VIDEO", "video/3gpp", true
 	case ".mts":
 		return "VIDEO", "video/mp2t", true
+	case ".flv":
+		return "VIDEO", "video/x-flv", true
 	}
 	return "", "application/octet-stream", false
 }

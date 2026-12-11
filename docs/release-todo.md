@@ -97,8 +97,8 @@ per-asset crash path rather than a missing feature.
   when it is missing; this half waits on a decision about its two costs, a
   WebDAV stat in front of every metadata edit and a second delete per asset in
   the hard-delete path or a growing pile of orphaned packets.
-- **FLV.** The demuxer already reads it; only the H.264 codec check would need
-  extending.
+- [x] **FLV.** Done 2026-12-11: the H.264 guard accepts FLV and the serving
+  path admits `video/x-flv`; numbers in [`format-parity.md`](format-parity.md).
 - **VP8/VP9 for WebM.** Container support is already there via Matroska; the
   decoder is not.
 - **Video rotation.** The display matrix in `tkhd` is ignored, so a

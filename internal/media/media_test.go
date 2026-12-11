@@ -347,6 +347,7 @@ func TestClassifyExt(t *testing.T) {
 		{"a.mp4", "VIDEO", "video/mp4", true},
 		{"a.MOV", "VIDEO", "video/quicktime", true},
 		{"a.mkv", "VIDEO", "video/x-matroska", true},
+		{"a.flv", "VIDEO", "video/x-flv", true},
 		{"a.txt", "", "application/octet-stream", false},
 		{"noext", "", "application/octet-stream", false},
 	}

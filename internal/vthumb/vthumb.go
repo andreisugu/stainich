@@ -21,6 +21,7 @@ import (
 	"image"
 	"io"
 
+	"github.com/gen2brain/demux/flv"
 	"github.com/gen2brain/demux/mkv"
 	"github.com/gen2brain/demux/mp4"
 	"github.com/gen2brain/h264/avc"
@@ -96,9 +97,9 @@ func Frame(reader io.ReaderAt, size int64) (image.Image, error) {
 }
 
 // h264Track opens whichever container this file is and returns its H.264 track.
-// The two demuxers label the same stream differently — a fourcc in MP4, a codec
-// ID in Matroska — so both are tried and each is checked before any sample is
-// read, which keeps HEVC and VP9 files from costing a decode attempt.
+// The demuxers label the same stream differently — a fourcc in MP4, a codec ID
+// in Matroska and FLV — so each is tried and checked before any sample is read,
+// which keeps HEVC and VP9 files from costing a decode attempt.
 func h264Track(r io.ReaderAt, size int64) (avc.Samples, error) {
 	if movie, err := mp4.Open(r, size); err == nil {
 		if track := movie.Video(); track != nil && track.Len() > 0 {
@@ -117,6 +118,17 @@ func h264Track(r io.ReaderAt, size int64) (avc.Samples, error) {
 				return track, nil
 			default:
 				return nil, fmt.Errorf("vthumb: unsupported codec %q", track.Codec)
+			}
+		}
+	}
+	if file, err := flv.Open(r, size); err == nil {
+		if track := file.Video(); track != nil && track.Len() > 0 {
+			// Legacy AVC tags carry codec 7; Enhanced RTMP names it "avc1".
+			switch {
+			case track.CodecID == flv.VideoAVC, track.FourCC == "avc1":
+				return track, nil
+			default:
+				return nil, fmt.Errorf("vthumb: unsupported codec %d/%q", track.CodecID, track.FourCC)
 			}
 		}
 	}
