@@ -107,9 +107,18 @@ than waiting to be built.
   so a description edited in PicLite never reaches a `.xmp` and no `.xmp` is
   ever created. The import half landed on 2026-12-11 (see
   [`format-parity.md`](format-parity.md)) and that is the half that loses data
-  when it is missing; this half waits on a decision about its two costs, a
-  WebDAV stat in front of every metadata edit and a second delete per asset in
-  the hard-delete path or a growing pile of orphaned packets.
+  when it is missing. Decision settled 2026-12-11: neither of the two costs is
+  real. `PUT` is idempotent, so no `stat` is needed — the packet goes to
+  `<original path>.xmp` in one request, and only when description, rating or GPS
+  actually changed. The orphan pile cannot form either: the permanent-delete
+  path already knows the path, so it issues one `DELETE` for the same derived
+  path and treats `404` as success, and no packet outlives its asset. It is
+  gated behind a config flag that defaults to off, because the storage holds no
+  `.xmp` at all (0 rows, measured 2026-12-11) and 3,260 of 221,309 assets carry
+  a description, so with the flag off the cost is exactly zero. Note what this
+  is for: Immich's mobile flow sends the packet as an upload part, which the
+  import half already reads, so write-back serves external tools and other
+  servers, not PicLite itself.
 - [x] **FLV.** Done 2026-12-11: the H.264 guard accepts FLV and the serving
   path admits `video/x-flv`; numbers in [`format-parity.md`](format-parity.md).
 - **VP8/VP9 for WebM.** Container support is already there via Matroska; the
