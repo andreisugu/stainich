@@ -75,6 +75,13 @@ replace this note only if the upstream text genuinely changed.
 The measured list lives in [`format-parity.md`](format-parity.md); this is the
 backlog derived from it, ordered by files affected.
 
+The unattended parity run works this list in **cost order**, not the order the
+bullets appear: XMP sidecars, FLV, video rotation, then the decoder and container
+work (VP8/VP9, HEVC, `.mts`, RAW). The cheap ones are small diffs with no new
+dependency and no measured memory risk, so they land first and prove the loop;
+decoder work stays behind until then, because a mistake there is a per-asset
+crash path rather than a missing feature.
+
 - **HEVC video thumbnails.** `gen2brain/h265`, added to `internal/vthumb` the
   same way H.264 was: one keyframe through the low-level decoder, never the
   buffered reader (that path measured 106-149 MB peak against 12 MB and 24 ms
