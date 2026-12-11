@@ -17,12 +17,15 @@ in a local SQLite database. No Postgres, no Redis, no ML container, no ffmpeg.
   scanner. The only runtime dependency is a WebDAV host you already run.
 - An Immich-compatible front door: login, API keys, timeline, albums, people,
   shared links, search, trash, upload and the v2 sync stream.
-- A frugal server: one binary of about 11-12 MiB stripped, a self-imposed
-  memory ceiling, and SQLite in WAL mode as the only database.
+- A frugal server: one binary of about 12.9 MiB stripped (13.6 MiB with the
+  opt-in video-thumbnail decoder), a self-imposed memory ceiling, and SQLite in
+  WAL mode as the only database.
 
 ## Features
 
-**API surface.** 108 `/api` routes covering the Immich v3.4.2 mobile contract:
+**API surface.** 263 `/api` routes covering the Immich v3.4.2 mobile contract —
+244 of the 287 operations in the v3.4.2 OpenAPI document, as measured in
+`docs/api-parity.md`:
 server info and version endpoints, password login, bearer/API-key/cookie auth,
 sessions, API keys, users and admin user management, asset upload with SHA-1
 deduplication, bulk-upload check, asset get/update/delete, trash and restore,
@@ -57,15 +60,22 @@ and no external assets.
 
 ## Limits, stated plainly
 
-- **No machine learning.** Facial recognition, CLIP-style smart search, OCR and
-  near-duplicate grouping are not implemented; `/api/server/features` reports
-  them as unavailable so the app hides them. Face and people records imported
-  from Immich are stored and served as metadata only. Upload deduplication is
-  exact and checksum-based: the same bytes are never stored or transferred
-  twice, and `duplicateDetection` is advertised so the app checks before
-  sending a re-backup. `/api/duplicates` exists because the app calls it, but
-  the partial unique index makes a group of two live assets impossible, so it
-  answers with an empty list rather than pretending to find work.
+- **No models in the server process.** The server computes no embeddings and
+  reads no text off images: face detection, CLIP embeddings and OCR are jobs
+  drained by an offloaded worker (see `docs/search.md` and
+  `tools/worker/README.md`). `/api/server/features` reports `facialRecognition`,
+  `smartSearch` and `ocr` as available because a worker can produce the data
+  they promise; with nothing draining the queue those screens stay empty and
+  smart search falls back to metadata. Faces are clustered into people here
+  (`internal/store/recognition.go`), OCR text is folded into the full-text row,
+  and `importFaces` stays false because face data is not pulled out of an
+  Immich instance. Near-duplicate (perceptual) grouping is still not
+  implemented, and upload deduplication is exact and checksum-based: the same
+  bytes are never stored or transferred twice, and `duplicateDetection` is
+  advertised so the app checks before sending a re-backup. `/api/duplicates`
+  exists because the app calls it, but the partial unique index makes a group
+  of two live assets impossible, so it answers with an empty list rather than
+  pretending to find work.
 - **Password login only.** The version endpoint advertises feature level 1
   (`ServerFeatureLevel.Password` in Immich's terms). Passkeys are not
   implemented, so level 2 is never claimed; a regression test fails the build if
@@ -77,8 +87,12 @@ and no external assets.
   low-level decoder costs ~12 MB and ~25 ms, where the library's buffered reader
   measured 106-149 MB. Without the tag, and for HEVC/iPhone footage the H.264
   decoder cannot read, the drawn placeholder card is served instead.
-- **Search is metadata, not semantics.** `/api/search/smart` is answered from
-  the same structured filters as metadata search. There are no embeddings.
+- **Smart search needs a worker for recall, metadata for the fallback.**
+  `/api/search/smart` ranks CLIP text embeddings against the image embeddings a
+  `clip` job stored, scored through the quantised `clip_index` (`docs/search.md`).
+  A query with no cached embedding enqueues a `clip-text` job and waits 900 ms
+  for a worker; if no worker answers it falls back to the same structured
+  metadata filters rather than failing.
 - **Some routes are shape-compatible placeholders.** Partners, stacks, tags,
   notifications and folder unique-paths answer with empty lists so the client
   keeps working. Do not expect those screens to show data.
@@ -200,11 +214,14 @@ piclite version
 2. Enter your `public_url` (for example `https://photos.example.com`) as the
    server address. Do not append `/api`.
 3. Log in with the email and password created by `piclite user add`.
-4. The app reads `/api/server/features`: faces and smart search stay hidden
-   because PicLite reports them as off, while duplicate detection is on, so the
-   app runs its pre-upload check and a re-backup only sends checksums for files
-   the server already has. The core flow - timeline, albums, upload and backup,
-   trash, shared links - is served by the routes listed above.
+4. The app reads `/api/server/features`: faces, smart search and OCR are
+   reported as available, but they only produce data once a worker is draining
+   the job queue - with none, the people screen stays empty and smart search
+   falls back to metadata. Sidecars are parsed on upload, with or without a
+   worker. Duplicate detection is on, so the app runs its pre-upload check and
+   a re-backup only sends checksums for files the server already has. The core
+   flow - timeline, albums, upload and backup, trash, shared links - is served
+   by the routes listed above.
 
 The contract is pinned by `TestImmichV342MobileConformance`, which drives a real
 HTTP server, a real SQLite file and an in-memory WebDAV server rather than
@@ -215,12 +232,13 @@ substitute for trying your app version against your deployment.
 
 **One binary, no sidecars.** `CGO_ENABLED=0 go build` produces a static binary.
 The optional video-thumbnail decoder is opt-in: `go build -tags vthumb` adds
-about 0.6 MiB and the `gen2brain/h264` + `demux` modules. It carries an H.264
-patent caveat, which is why it is not in the default build; run
-`go mod tidy` with `GOFLAGS=-tags=vthumb` or the modules are pruned again.
-The Makefile adds `-trimpath -ldflags="-s -w"`. Local builds measured 11.3 MiB
-(`linux/arm64`) and 12.2 MiB (`linux/amd64`), against the 16 MiB design budget
-in `ARCHITECTURE.md`.
+about 0.7 MiB (741,376 bytes measured) and the `gen2brain/h264` + `demux`
+modules. It carries an H.264 patent caveat, which is why it is not in the
+default build; run `go mod tidy` with `GOFLAGS=-tags=vthumb` or the modules are
+pruned again. The Makefile adds `-trimpath -ldflags="-s -w"`. With those flags
+the build measures 13,525,176 bytes without the tag (`linux/amd64`, 12.9 MiB),
+and 14,266,552 bytes (13.6 MiB, `linux/amd64`) or 13,303,992 bytes (12.7 MiB,
+`linux/arm64`) with it, against the 16 MiB design budget in `ARCHITECTURE.md`.
 
 **Memory.** The process sets `GOGC=50` and a 96 MiB soft Go memory limit at
 startup, so it does not need `GOMEMLIMIT` in the environment. With an empty
