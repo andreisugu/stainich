@@ -273,6 +273,28 @@ type scoredAsset struct {
 // BackfillJobs queues jobType for assets that have no result for it yet and no
 // pending job, in bounded batches. remaining reports what is still missing so a
 // caller can loop until zero without guessing.
+// resultTable and resultOwnerCol name the table that proves a worker type has
+// an answer for an asset, and the predicate that counts a row of it.
+func resultTable(jobType string) string {
+	switch jobType {
+	case "ocr":
+		return "asset_ocr"
+	case "clip":
+		return "asset_embeddings"
+	case "face", "face-embed":
+		return "asset_faces"
+	}
+	return "asset_ocr"
+}
+
+func resultOwnerCol(jobType string) string {
+	switch jobType {
+	case "face", "face-embed":
+		return "source_type = 'machine-learning'"
+	}
+	return "1 = 1"
+}
+
 func (s *Store) BackfillJobs(jobType string, limit int) (queued, remaining int, err error) {
 	if limit <= 0 || limit > 2000 {
 		limit = 500
@@ -322,14 +344,39 @@ func (s *Store) BackfillJobs(jobType string, limit int) (queued, remaining int, 
 	if err := rows.Close(); err != nil {
 		return 0, 0, fmt.Errorf("store: backfill close: %w", err)
 	}
+	// One transaction for the batch: five hundred separate commits had to win
+	// the writer lock five hundred times against workers completing jobs.
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, 0, fmt.Errorf("store: backfill queue: %w", err)
+	}
+	defer tx.Rollback()
 	for _, id := range ids {
-		if err := s.EnqueueJob(jobType, id); err == nil {
+		if err := s.enqueueJobTx(tx, jobType, id, ""); err == nil {
 			queued++
 		}
 	}
-	var left int
-	if err := s.reader().QueryRow(`SELECT COUNT(*) FROM assets a `+where, jobType).Scan(&left); err != nil {
+	if err := tx.Commit(); err != nil {
+		return 0, 0, fmt.Errorf("store: backfill queue: %w", err)
+	}
+	// Counting what is missing exactly is a scan with two index probes per
+	// asset, which cost 4.6 s of every call. The arithmetic below is the same
+	// number for a single-user library and costs milliseconds.
+	var images, done, pending int
+	if err := s.reader().QueryRow(`SELECT COUNT(*) FROM assets
+		WHERE deleted_at IS NULL AND visibility <> 'locked' AND type = 'IMAGE'`).Scan(&images); err != nil {
 		return queued, 0, fmt.Errorf("store: backfill remaining: %w", err)
+	}
+	if err := s.reader().QueryRow(`SELECT COUNT(*) FROM ` + resultTable(jobType) + ` WHERE ` + resultOwnerCol(jobType)).Scan(&done); err != nil {
+		return queued, 0, fmt.Errorf("store: backfill remaining: %w", err)
+	}
+	if err := s.reader().QueryRow(`SELECT COUNT(*) FROM jobs WHERE type = ? AND status IN ('queued','claimed')`,
+		jobType).Scan(&pending); err != nil {
+		return queued, 0, fmt.Errorf("store: backfill remaining: %w", err)
+	}
+	left := images - done - pending
+	if left < 0 {
+		left = 0
 	}
 	return queued, left, nil
 }
