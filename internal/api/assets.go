@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/base64"
@@ -1030,12 +1031,12 @@ func (h *Handler) w5ServeThumbnail(w http.ResponseWriter, r *http.Request, asset
 			http.ServeFile(w, r, file)
 			return
 		}
-		file, err := h.thumbs.GenerateVideoPlaceholder(asset.ID, size, asset.OriginalFileName)
+		body, err := media.RenderVideoPlaceholder(size)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "could not render thumbnail")
 			return
 		}
-		http.ServeFile(w, r, file)
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(body))
 		return
 	}
 

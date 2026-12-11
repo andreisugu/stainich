@@ -259,9 +259,11 @@ func (c *ThumbCache) GenerateFromVideoFrame(img image.Image, assetID, size, orie
 	return path, err
 }
 
-// GenerateVideoPlaceholder renders a dark cinema card with a white play glyph.
-// No ffmpeg, no external assets: the badge is drawn pixel by pixel.
-func (c *ThumbCache) GenerateVideoPlaceholder(assetID, size, label string) (string, error) {
+// RenderVideoPlaceholder returns the cinema card as JPEG bytes. It is never
+// written to the cache: a placeholder is what a caller gets when a real frame
+// could not be produced, and caching that outcome would keep it forever even
+// after the original became readable again. Drawing it costs a few milliseconds.
+func RenderVideoPlaceholder(size string) ([]byte, error) {
 	w, h := videoDimensions(size)
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	for y := 0; y < h; y++ {
@@ -285,11 +287,11 @@ func (c *ThumbCache) GenerateVideoPlaceholder(assetID, size, label string) (stri
 	}
 	drawPlayGlyph(img, float64(w)/2, float64(h)/2, radius)
 
-	path := c.PathFor(assetID, size)
-	if err := c.writeJPEG(path, img); err != nil {
-		return "", err
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 82}); err != nil {
+		return nil, fmt.Errorf("media: encode placeholder: %w", err)
 	}
-	return path, nil
+	return buf.Bytes(), nil
 }
 
 func (c *ThumbCache) writeJPEG(path string, img image.Image) error {

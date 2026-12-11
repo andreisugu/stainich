@@ -529,31 +529,23 @@ func TestOrientedImageMapping(t *testing.T) {
 	}
 }
 
-func TestGenerateVideoPlaceholder(t *testing.T) {
+// TestRenderVideoPlaceholder: the card is returned as bytes and never written to
+// the cache, so an outage that forced a placeholder does not freeze it forever.
+func TestRenderVideoPlaceholder(t *testing.T) {
 	dir := t.TempDir()
-	cache := NewThumbCache(dir)
-	path, err := cache.GenerateVideoPlaceholder("vid-1", "thumbnail", "0:12")
+	body, err := RenderVideoPlaceholder("thumbnail")
 	if err != nil {
-		t.Fatalf("GenerateVideoPlaceholder: %v", err)
+		t.Fatalf("RenderVideoPlaceholder: %v", err)
 	}
-	if _, ok := cache.Exists("vid-1", "thumbnail"); !ok {
-		t.Fatal("placeholder not written")
+	if len(body) == 0 {
+		t.Fatal("placeholder body is empty")
 	}
-	cfg, err := decodeConfigFile(path)
-	if err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	if cfg.Width != 250 || cfg.Height != 140 {
-		t.Fatalf("placeholder dims = %dx%d, want 250x140", cfg.Width, cfg.Height)
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	img, err := jpeg.Decode(f)
-	f.Close()
+	img, err := jpeg.Decode(bytes.NewReader(body))
 	if err != nil {
 		t.Fatalf("jpeg: %v", err)
+	}
+	if b := img.Bounds(); b.Dx() != 250 || b.Dy() != 140 {
+		t.Fatalf("placeholder dims = %dx%d, want 250x140", b.Dx(), b.Dy())
 	}
 	r, g, b := rgbAt(img, 125, 70)
 	if r < 200 || g < 200 || b < 200 {
@@ -562,6 +554,11 @@ func TestGenerateVideoPlaceholder(t *testing.T) {
 	dr, dg, db := rgbAt(img, 10, 10)
 	if dr > 80 || dg > 80 || db > 80 {
 		t.Fatalf("background = (%d,%d,%d), want dark", dr, dg, db)
+	}
+
+	cache := NewThumbCache(dir)
+	if _, ok := cache.Exists("vid-1", "thumbnail"); ok {
+		t.Fatal("placeholder was written to the thumbnail cache")
 	}
 }
 
