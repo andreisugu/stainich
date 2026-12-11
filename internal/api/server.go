@@ -111,7 +111,7 @@ func (h *Handler) handleServerFeatures(w http.ResponseWriter, r *http.Request) {
 		"importFaces":         false,
 		"oauth":               false,
 		"oauthAutoLaunch":     false,
-		"sidecar":             false,
+		"sidecar":             true,
 		"email":               false,
 		"ocr":                 true,
 		"realtimeTranscoding": false,

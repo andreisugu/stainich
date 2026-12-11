@@ -106,6 +106,9 @@ func (h *Handler) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 		head         []byte
 		partFilename string
 		fields       w5UploadFields
+		// sidecar is the optional XMP packet the backup sends beside the
+		// original. It is text and capped, so it stays in memory.
+		sidecar []byte
 	)
 	cleanup := func() {
 		if tmp == nil {
@@ -139,6 +142,27 @@ func (h *Handler) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				writeError(w, http.StatusInternalServerError, "could not store upload")
 				return
+			}
+			continue
+		}
+		if name == "sidecarData" {
+			if sidecar != nil {
+				_ = part.Close()
+				writeError(w, http.StatusBadRequest, "multiple sidecarData parts")
+				return
+			}
+			// Read one byte past the cap so an oversized packet is refused
+			// without being buffered in full.
+			data, readErr := io.ReadAll(io.LimitReader(part, media.MaxSidecarBytes+1))
+			_ = part.Close()
+			switch {
+			case readErr != nil:
+				log.Printf("upload: sidecarData unreadable, ignored: %v", readErr)
+			case len(data) > media.MaxSidecarBytes:
+				log.Printf("upload: sidecarData is %d bytes, over the %d byte limit, ignored",
+					len(data), media.MaxSidecarBytes)
+			default:
+				sidecar = data
 			}
 			continue
 		}
@@ -177,6 +201,19 @@ func (h *Handler) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 	filename = path.Base(strings.ReplaceAll(filename, "\\", "/"))
 	if filename == "" || filename == "." || filename == "/" {
 		filename = "upload.bin"
+	}
+
+	// A sidecar is metadata, and the photo matters more: a packet that is not
+	// XMP is logged and skipped so a broken caption cannot block an upload the
+	// phone would retry forever.
+	var sidecarFields media.Sidecar
+	if len(sidecar) > 0 {
+		parsed, parseErr := media.ParseSidecarXMP(sidecar)
+		if parseErr != nil {
+			log.Printf("upload: sidecarData for %q is not an XMP packet, ignored", filename)
+		} else {
+			sidecarFields = parsed
+		}
 	}
 
 	// The library scanner stored stale/non-content checksums. If an incoming
@@ -315,6 +352,20 @@ func (h *Handler) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 	}
 	if height > 0 {
 		exif.ExifImageHeight = w5IntPtr(height)
+	}
+	// A sidecar is the curator's last word, so it wins over whatever the file
+	// embeds, and only for the fields it actually carries.
+	if sidecarFields.Description != "" {
+		exif.Description = sidecarFields.Description
+	}
+	if sidecarFields.Rating != nil {
+		exif.Rating = sidecarFields.Rating
+	}
+	if sidecarFields.Latitude != nil {
+		exif.Latitude = sidecarFields.Latitude
+	}
+	if sidecarFields.Longitude != nil {
+		exif.Longitude = sidecarFields.Longitude
 	}
 	exif.FileSizeInByte = &size
 	asset.Exif = exif

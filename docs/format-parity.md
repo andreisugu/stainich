@@ -65,7 +65,7 @@ decoder is **H.264 only**.
 | Transcoding / HLS | H.264/VP9 renditions, adaptive playback | none, by decision; originals served as stored |
 | Video thumbnails | ffmpeg, every supported container | one H.264 keyframe, mp4/mkv family only |
 | Motion photos (Live Photos) | split into still + video, `livePhotoVideoId` set | not split; the pair is imported as two assets |
-| XMP sidecars | read and written | `.xmp` advertised in media-types, no import or export |
+| XMP sidecars | read and written | `.xmp` read on upload; nothing written back |
 | HEIC in a browser | converted to JPEG on the fly | original served as-is; browsers cannot render it |
 | Undecodable image | thumbnail failure shown per asset | thumbnail request answers 500, no placeholder |
 | Video rotation | honoured from the display matrix | ignored; the coded frame is used as-is |
@@ -92,7 +92,15 @@ Ordered by files affected in this library, cheapest first.
 1. **HEVC video thumbnails** — `gen2brain/h265`, same single-picture approach as
    `internal/vthumb`. Unknown memory; measure one keyframe with
    `/usr/bin/time -v` before wiring. Covers camera MP4s and most MKVs.
-2. **XMP sidecars** — no codec work, metadata only.
+2. **XMP sidecar import** — done 2026-12-11, no codec work and no new
+   dependency. `POST /api/assets` reads the `sidecarData` part through
+   `media.ParseSidecarXMP` (`encoding/xml`, stdlib) and puts `dc:description`,
+   `xmp:Rating` and `exif:GPSLatitude`/`GPSLongitude` on the asset's exif row,
+   the sidecar winning over the embedded values for the fields it carries.
+   `features.sidecar` is now true, which is what makes the app send the part at
+   all. The packet is *not* copied into the library: nothing reads one back yet,
+   so a copy would be one extra WebDAV object per upload for no reader. Writing
+   a packet back on metadata edits is still open; see `release-todo.md`.
 3. **FLV wiring** — the demuxer already reads it; only the codec guard would
    need the H.264 check. A handful of files.
 4. **WEBM/VP8-VP9** — needs a VP8/VP9 decoder; the Matroska reader already
@@ -106,3 +114,41 @@ Ordered by files affected in this library, cheapest first.
 Explicitly not planned: transcoding/HLS, motion-photo splitting, browser-side
 HEIC conversion. The first two are the reason ffmpeg would otherwise be needed,
 and both were declined on purpose.
+
+## XMP import numbers (2026-12-11)
+
+Measured on the same tree, `CGO_ENABLED=0 -tags vthumb`, deployed to the
+2-core host.
+
+| What | Number |
+| --- | --- |
+| Binary, before / after | 14,217,400 / 14,225,592 bytes (+8,192) |
+| New dependencies | none: `encoding/xml` from the stdlib |
+| Parse, 620-byte darktable packet | 20 µs/op, 4.7 KB/op |
+| Parse, 64 KiB packet | 2.2 ms/op, 524 KB/op |
+| Parse, 1 MiB (the cap) | 32 ms/op, 8.2 MB/op |
+| Requests added per upload | none: no WebDAV read or write |
+
+The cap is what keeps that last row bounded: the part is read with
+`io.LimitReader` at 1 MiB + 1 byte, and a larger packet is logged and dropped
+rather than buffered. That drop is deliberate and does not fail the upload — a
+broken caption must not make the phone retry a photo forever — so the failure
+mode is "photo stored, caption lost" instead of "photo never backs up".
+
+Live on the real library: a 408-byte JPEG uploaded with a 620-byte packet came
+back `201` with `description: "Parity run 2026-12-11"`, `rating: 4`,
+`latitude: 48.858333`, `longitude: 2.35`; the same JPEG without a packet came
+back with all four null; a 1,100,036-byte packet came back `201` with all four
+null and one log line (`sidecarData is 1048577 bytes, over the 1048576 byte
+limit, ignored`). All sample assets were force-deleted afterwards.
+
+Upload latency is unchanged in any way this diff can cause, and is dominated by
+the WebDAV host: six 0.5 KB uploads measured 3.8-47 s end to end, in pairs of
+with/without a sidecar of 47.1/44.1 s, 32.9/11.2 s and 5.3/3.8 s. The spread is
+the DAV PUT, not the parse.
+
+Service after deploy, settled 45 s after the restart:
+`MemoryCurrent=274,087,936`, `MemoryPeak=297,881,600`,
+`MemoryMax=402,653,184`; the same unit before the change read 289,202,176 /
+337,616,896 / 402,653,184. The peak is unchanged within the noise of the OCR
+and smart-search queues, so nothing here moves the cgroup headroom.

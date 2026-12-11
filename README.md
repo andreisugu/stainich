@@ -88,8 +88,9 @@ and no external assets.
 - **Version pinning.** The server reports Immich 3.4.2. An app that targets a
   different API generation may call routes that do not exist here and get a
   `404`, or expect fields this server does not send.
-- **No email, OAuth, reverse geocoding, sidecars or config editing** through the
-  API. Settings live in `config.yml` and the server must be restarted.
+- **No email, OAuth, reverse geocoding or config editing** through the API.
+  Settings live in `config.yml` and the server must be restarted. XMP sidecars
+  are read on upload but never written back.
 
 ## Requirements
 

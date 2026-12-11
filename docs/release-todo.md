@@ -76,11 +76,11 @@ The measured list lives in [`format-parity.md`](format-parity.md); this is the
 backlog derived from it, ordered by files affected.
 
 The unattended parity run works this list in **cost order**, not the order the
-bullets appear: XMP sidecars, FLV, video rotation, then the decoder and container
-work (VP8/VP9, HEVC, `.mts`, RAW). The cheap ones are small diffs with no new
-dependency and no measured memory risk, so they land first and prove the loop;
-decoder work stays behind until then, because a mistake there is a per-asset
-crash path rather than a missing feature.
+bullets appear: FLV, video rotation, XMP write-back, then the decoder and
+container work (VP8/VP9, HEVC, `.mts`, RAW). The cheap ones are small diffs with
+no new dependency and no measured memory risk, so they land first and prove the
+loop; decoder work stays behind until then, because a mistake there is a
+per-asset crash path rather than a missing feature.
 
 - **HEVC video thumbnails.** `gen2brain/h265`, added to `internal/vthumb` the
   same way H.264 was: one keyframe through the low-level decoder, never the
@@ -90,8 +90,13 @@ crash path rather than a missing feature.
   headroom. Roughly a third of camera-originated video is HEVC in the library
   this was measured against. HEIC/HEIF stills need the same decoder, and matter
   the day an iPhone uploads one.
-- **XMP sidecars.** `.xmp` is advertised in `/api/server/media-types` but never
-  imported or exported. No codec work.
+- **XMP sidecars: write-back.** Nothing writes a packet back into the library,
+  so a description edited in PicLite never reaches a `.xmp` and no `.xmp` is
+  ever created. The import half landed on 2026-12-11 (see
+  [`format-parity.md`](format-parity.md)) and that is the half that loses data
+  when it is missing; this half waits on a decision about its two costs, a
+  WebDAV stat in front of every metadata edit and a second delete per asset in
+  the hard-delete path or a growing pile of orphaned packets.
 - **FLV.** The demuxer already reads it; only the H.264 codec check would need
   extending.
 - **VP8/VP9 for WebM.** Container support is already there via Matroska; the
