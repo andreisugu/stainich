@@ -80,19 +80,28 @@ bullets appear: FLV, video rotation, HEVC, XMP write-back, then the long tail
 (VP8/VP9, `.mts`, `.avi`, RAW). Cheap diffs with no new dependency land first and
 prove the loop, and decoder work stays behind them because a mistake there is a
 per-asset crash path rather than a missing feature. Cost is weighed against
-*files affected*, which is why HEVC now precedes the container tail: it hides
+*files affected*, which is why HEVC was put ahead of the container tail: it hides
 inside the `.mp4` files that are 22,907 of the 23,134 videos, while `.webm` is 39
-files, `.mts` 51 and `.avi` 41, counted on 2026-12-11. A decoder each for under a
-hundred files is not worth the risk; one for a third of the library is.
+files, `.mts` 51 and `.avi` 41, counted on 2026-12-11. That placement rested on an
+untested guess — the guess was that a third of the library was HEVC. The census
+of 2026-12-11 says 0.82%, 190 of 23,134, and HEVC is now settled below rather
+than waiting to be built.
 
-- **HEVC video thumbnails.** `gen2brain/h265`, added to `internal/vthumb` the
-  same way H.264 was: one keyframe through the low-level decoder, never the
-  buffered reader (that path measured 106-149 MB peak against 12 MB and 24 ms
-  for a single IDR). Sample a real camera file with `/usr/bin/time -v` before
-  wiring it, keep it inside the `vthumb` build tag, and watch the 192 MiB cgroup
-  headroom. Roughly a third of camera-originated video is HEVC in the library
-  this was measured against. HEIC/HEIF stills need the same decoder, and matter
-  the day an iPhone uploads one.
+- [x] **HEVC video thumbnails. Measured 2026-12-11, not built.** The census is
+  in [`format-parity.md`](format-parity.md): 0.82% of the live videos are HEVC,
+  190 of 23,134, 90% interval 0.28-1.62%, from 140 typed assets and 10.8 MiB of
+  ranged reads. Nothing under 10 MB is HEVC; the share is 2.5% of 10-100 MB and
+  30% of the 324 files over 100 MB, so a decoder would be reached almost only by
+  the files whose keyframe is most expensive to read. Under the 2% gate that is
+  a no, and the 1.5 MB of binary it would add buys nothing the library can see.
+  The path if it is ever revisited is unchanged and narrow: `gen2brain/h265`
+  added to `internal/vthumb` the same way H.264 was, one keyframe through the
+  low-level decoder and never the buffered reader (106-149 MB peak against 12 MB
+  and 24 ms for a single IDR), behind the `vthumb` tag, with the picture size
+  checked against the parsed dimensions before anything is allocated. The
+  reopening trigger is not a code change but a library change: camera originals
+  landing in the 10-100 MB stratum at iPhone rates. HEIC/HEIF stills are a
+  separate question and still zero files.
 - **XMP sidecars: write-back.** Nothing writes a packet back into the library,
   so a description edited in PicLite never reaches a `.xmp` and no `.xmp` is
   ever created. The import half landed on 2026-12-11 (see

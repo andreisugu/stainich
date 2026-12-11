@@ -85,16 +85,76 @@ Videos, 23,133 total: 22,906 mp4, 60 mkv, 51 mts, 41 avi, 39 webm, 17 3gp,
 
 Codec sampling (2026-12-11, seven MP4/MOV and five MKV files pulled from the
 library): every WhatsApp and Google-Takeout MP4 was **H.264**, while 2 of 6
-camera MP4s and 3 of 5 MKVs were **HEVC**. So HEVC is not theoretical here, it
-is roughly a third of camera-originated video; the WhatsApp bulk is H.264.
+camera MP4s and 3 of 5 MKVs were **HEVC**. That sample was drawn from the
+camera files, so it says what camera footage is made of, not what the library
+is made of; the census below measures the library. HEVC is real here — the
+service has refused HEVC-family codecs for 14 distinct assets in one day — but it is
+0.82% of the videos, not a third.
+
+### HEVC census (2026-12-11)
+
+The backlog needed the share, not the decoder. Every original is served from a
+signed WebDAV URL that honours `Range`, so an asset can be typed without being
+fetched: 16 KB of file head, a walk of the top-level box headers to find
+`moov`, then at most 1 MiB of `moov` scanned for the `hvc1`/`hev1`/`avc1`
+sample entry. No file was downloaded whole; the largest touched was 4.5 GB and
+cost 16 KB of ranges. Non-ISO containers (mkv, avi, mts) were typed by scanning
+64 KB of head for their codec strings instead.
+
+The population is every live video row (`deleted_at` null), sampled in strata
+because size is what separates the two populations: small files are shared and
+exported, large ones are camera originals. Each stratum is systematic after
+ordering by `size_bytes`.
+
+| Stratum | Population | Sample | HEVC | Share |
+| --- | ---: | ---: | ---: | ---: |
+| under 100 KB | 1,595 | 20 | 0 | 0% |
+| 100 KB – 4 MB | 13,567 | 20 (and 60 in a separate pass) | 0 | 0% |
+| 4 – 10 MB | 3,933 | 40 | 0 | 0% |
+| 10 – 100 MB | 3,714 | 40 | 1 | 2.5% |
+| over 100 MB | 324 | 20 | 6 | 30% |
+| **whole library** | **23,134** | **140** | **7** | **0.82%** |
+
+| What | Number |
+| --- | --- |
+| HEVC assets, weighted estimate | 190 of 23,134 (0.82%) |
+| Cluster bootstrap over the strata | 90% interval 0.28 – 1.62% |
+| H.264 assets, weighted estimate | 22,706 (98.15%) |
+| Bytes fetched for the whole census | 11,325,764 (10.8 MiB), zero full downloads |
+| Wall clock, 200 assets including URL signing | 121 s |
+| Unclassified | 6 of 140: 3 avi, 2 mts, 1 tiny broken mp4 |
+
+The instrument was checked against the files the service had already refused:
+all 7 refused `hvc1` mp4s whose original still resolved came back `hvc1`, so the 0% rows
+are the sniffer looking and finding `avc1`, not the sniffer failing. The six
+unclassified files are AVI, MPEG-TS and one 3 KB mp4 with a corrupt box size;
+their head scan found no `HEVC`/`H265` string, and counting all six as HEVC
+anyway would move the estimate to 2.25%, which is the pessimistic bound and not
+the measurement.
+
+The shape is the finding. HEVC is not spread through the library, it is
+concentrated in the tail: nothing under 10 MB, 2.5% of 10–100 MB, 30% of the
+324 files over 100 MB. A decoder would therefore be reached almost only by the
+files that are expensive to read — a 300 MB HEVC original is exactly the case
+where a thumbnail must not cost a wide read — and the 22,915 mp4s that make up
+the bulk of the library are H.264 and already render.
 
 ## What closing each gap would take
 
 Ordered by files affected in this library, cheapest first.
 
-1. **HEVC video thumbnails** — `gen2brain/h265`, same single-picture approach as
-   `internal/vthumb`. Unknown memory; measure one keyframe with
-   `/usr/bin/time -v` before wiring. Covers camera MP4s and most MKVs.
+1. **HEVC video thumbnails** — measured 2026-12-11 and **not taken**: HEVC is
+   0.82% of the library (190 of 23,134, 90% interval 0.28-1.62%), so the census
+   gate is what settled this bullet, not a decode. The shape is what makes it a
+   no rather than a close call — nothing under 10 MB is HEVC, and what is HEVC
+   sits in the 324 files over 100 MB, which is where a keyframe decode costs the
+   widest read. `gen2brain/h265` through the low-level single-picture decoder
+   remains the only acceptable path if the tail ever grows: the buffered reader
+   measured 106-149 MB peak against 12 MB for one IDR, which is why the stub in
+   `internal/vthumb` refuses `hvc1`/`hev1` up front and costs only the sample
+   entry. Revisit when the share moves: an iPhone uploading HEVC by default
+   would put camera originals in the 10-100 MB stratum, and that is the number
+   to check, not this one.
 2. **XMP sidecar import** — done 2026-12-11, no codec work and no new
    dependency. `POST /api/assets` reads the `sidecarData` part through
    `media.ParseSidecarXMP` (`encoding/xml`, stdlib) and puts `dc:description`,
