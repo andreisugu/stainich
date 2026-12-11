@@ -1067,15 +1067,10 @@ func (h *Handler) w5ServeThumbnail(w http.ResponseWriter, r *http.Request, asset
 		writeError(w, http.StatusNotFound, "thumbnail not available")
 		return
 	}
-	// An image thumbnail is derived from immutable bytes, so it can be cached for
-	// a year. A video thumbnail cannot: it may have been a card before a decoder
-	// existed, or before the original became readable, and an immutable response
-	// would keep that card on the phone forever.
-	if asset.Type == "VIDEO" {
-		w.Header().Set("Cache-Control", "private, max-age=300")
-	} else {
-		w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
-	}
+	// A rendered thumbnail is derived from bytes that do not change, so it is
+	// cached for a year. The one exception is the drawn video card, which is a
+	// fallback rather than a result and is marked no-store where it is served.
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
 	if file, ok := h.thumbs.Exists(asset.ID, size); ok {
 		http.ServeFile(w, r, file)
 		return
