@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import os
 import signal
 import sys
@@ -178,6 +179,8 @@ class OcrEngine:
     def _new_engine():
         # One onnxruntime thread per session: the pool is the outer thread count,
         # and letting each session spawn its own threads makes them thrash.
+        from rapidocr_onnxruntime import RapidOCR
+
         return RapidOCR(intra_op_num_threads=1)
 
     def _claimed_first(self) -> bool:
@@ -251,8 +254,17 @@ class ClipEngine:
         # GIL there. A shared lock made four workers behave like one.
         with torch.no_grad():
             features = self.model.encode_image(tensor)
-            features = features / features.norm(dim=-1, keepdim=True)
-        return features[0].tolist()
+            norm = features.norm(dim=-1, keepdim=True)
+            if not bool(torch.isfinite(norm)) or float(norm.item()) == 0.0:
+                # A blank or undecodable image normalises to NaN, and NaN is not
+                # JSON: the server rejects the result with a 400 and the job is
+                # lost. Fail it here, with a reason.
+                raise ValueError("degenerate image embedding")
+            features = features / norm
+        vector = features[0].tolist()
+        if not all(math.isfinite(x) for x in vector):
+            raise ValueError("non-finite image embedding")
+        return vector
 
     def image(self, image_bytes: bytes) -> str:
         from io import BytesIO
@@ -270,7 +282,10 @@ class ClipEngine:
         with torch.no_grad():
             features = self.model.encode_text(tokens)
             features = features / features.norm(dim=-1, keepdim=True)
-        return json.dumps({"embedding": features[0].tolist(),
+        vector = features[0].tolist()
+        if not all(math.isfinite(x) for x in vector):
+            raise ValueError("non-finite text embedding")
+        return json.dumps({"embedding": vector,
                            "model": self.model_name, "pretrained": self.pretrained})
 
 
@@ -319,22 +334,33 @@ class Worker:
             if exc.code == 409:
                 self.counts["lost"] += 1
                 return
-            raise
+            # 4xx means the server refused this result; retrying forever would
+            # just spin, and crashing the pool would stop the other jobs.
+            detail = exc.read().decode("utf-8", "replace")[:200]
+            self.counts["failed"] += 1
+            print("rejected %s %s: HTTP %s %s" % (
+                job_type, job["assetId"][:8], exc.code, detail), flush=True)
 
-    def _image(self, job: dict) -> bytes:
-        """Original straight from storage when reachable, server preview otherwise."""
+    def _image(self, job: dict, max_side: int = 0) -> bytes:
+        """Original straight from storage when reachable, server preview otherwise.
+
+        max_side trims the image for the model that reads it: OCR wants a
+        bounded JPEG, CLIP resizes to 224 anyway and should not pay for an
+        encode it throws away.
+        """
         if self.storage is not None:
             try:
                 path = self.client.asset_path(job["assetId"])
                 if path:
-                    return downscale(self.storage.fetch(path), self.args.image_max_side)
+                    raw = self.storage.fetch(path)
+                    return downscale(raw, max_side) if max_side else raw
             except Exception as exc:  # noqa: BLE001 - fall back to the server
                 print("storage miss %s: %s" % (job["assetId"][:8], exc), flush=True)
         return self.client.image("/api/jobs/%s/image?size=preview" % job["id"])
 
     def _result_for(self, job_type: str, job: dict) -> str:
         if job_type == "ocr":
-            return self.ocr.run(self._image(job))
+            return self.ocr.run(self._image(job, self.args.image_max_side))
         if job_type == "clip":
             return self.clip.image(self._image(job))
         if job_type == "clip-text":
