@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"chaonius/piclite/internal/config"
-	"chaonius/piclite/internal/storage"
-	"chaonius/piclite/internal/store"
+	"github.com/andreisugu/piclite/internal/config"
+	"github.com/andreisugu/piclite/internal/storage"
+	"github.com/andreisugu/piclite/internal/store"
 )
 
 // poolStore is a concurrency-safe Store for the worker-pool tests.

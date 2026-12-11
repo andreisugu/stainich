@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"strconv"
 
-	"chaonius/piclite/internal/store"
+	"github.com/andreisugu/piclite/internal/store"
 )
 
 // activityToDTO renders one comment or like with the user who wrote it, which is

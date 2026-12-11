@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"strings"
 
-	"chaonius/piclite/internal/store"
+	"github.com/andreisugu/piclite/internal/store"
 )
 
 // The OAuth surface and the album collaborator role. This server has no OAuth

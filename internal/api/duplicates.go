@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"strconv"
 
-	"chaonius/piclite/internal/store"
+	"github.com/andreisugu/piclite/internal/store"
 )
 
 // handleDuplicates answers GET /duplicates: groups of assets that share a

@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"chaonius/piclite/internal/store"
+	"github.com/andreisugu/piclite/internal/store"
 )
 
 func (h *Handler) handleListSharedLinks(w http.ResponseWriter, r *http.Request) {

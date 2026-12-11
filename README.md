@@ -236,9 +236,12 @@ about 0.7 MiB (741,376 bytes measured) and the `gen2brain/h264` + `demux`
 modules. It carries an H.264 patent caveat, which is why it is not in the
 default build; run `go mod tidy` with `GOFLAGS=-tags=vthumb` or the modules are
 pruned again. The Makefile adds `-trimpath -ldflags="-s -w"`. With those flags
-the build measures 13,525,176 bytes without the tag (`linux/amd64`, 12.9 MiB),
-and 14,270,648 bytes (13.6 MiB, `linux/amd64`) or 13,303,992 bytes (12.7 MiB,
+the build measures 13,553,848 bytes without the tag (`linux/amd64`, 12.9 MiB),
+and 14,303,416 bytes (13.6 MiB, `linux/amd64`) or 13,369,528 bytes (12.7 MiB,
 `linux/arm64`) with it, against the 16 MiB design budget in `ARCHITECTURE.md`.
+The `github.com/andreisugu/piclite` module path is what those figures are
+measured on; the move from `chaonius/piclite` cost 20,480 bytes in the tagged
+build, because a longer import path is a longer string in the symbol table.
 
 **Memory.** The process sets `GOGC=50` and a 96 MiB soft Go memory limit at
 startup, so it does not need `GOMEMLIMIT` in the environment. With an empty

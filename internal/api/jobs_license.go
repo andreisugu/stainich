@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"strings"
 
-	"chaonius/piclite/internal/store"
+	"github.com/andreisugu/piclite/internal/store"
 )
 
 // The legacy job surface and the licence/onboarding endpoints. None of them touch

@@ -8,7 +8,7 @@ import (
 	"syscall"
 	"time"
 
-	"chaonius/piclite/internal/config"
+	"github.com/andreisugu/piclite/internal/config"
 )
 
 // picliteStartedAt records process start for uptime reporting.

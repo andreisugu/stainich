@@ -4,7 +4,7 @@ import (
 	"errors"
 	"net/http"
 
-	"chaonius/piclite/internal/store"
+	"github.com/andreisugu/piclite/internal/store"
 )
 
 // stackToDTO renders a stack the way the app expects: the primary id plus the

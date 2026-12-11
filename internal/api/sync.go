@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"strings"
 
-	"chaonius/piclite/internal/store"
+	"github.com/andreisugu/piclite/internal/store"
 )
 
 // syncPageSize is the page size used for every paginated sync stream query so

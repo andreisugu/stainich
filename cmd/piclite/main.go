@@ -23,14 +23,14 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"chaonius/piclite/internal/api"
-	"chaonius/piclite/internal/config"
-	"chaonius/piclite/internal/importer"
-	"chaonius/piclite/internal/media"
-	"chaonius/piclite/internal/scanner"
-	"chaonius/piclite/internal/storage"
-	"chaonius/piclite/internal/store"
-	"chaonius/piclite/internal/web"
+	"github.com/andreisugu/piclite/internal/api"
+	"github.com/andreisugu/piclite/internal/config"
+	"github.com/andreisugu/piclite/internal/importer"
+	"github.com/andreisugu/piclite/internal/media"
+	"github.com/andreisugu/piclite/internal/scanner"
+	"github.com/andreisugu/piclite/internal/storage"
+	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/piclite/internal/web"
 )
 
 // version is stamped at build time with -X main.version=<value>; it falls back

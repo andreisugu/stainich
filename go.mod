@@ -1,4 +1,4 @@
-module chaonius/piclite
+module github.com/andreisugu/piclite
 
 go 1.25.0
 

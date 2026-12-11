@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"strings"
 
-	"chaonius/piclite/internal/store"
+	"github.com/andreisugu/piclite/internal/store"
 )
 
 // tagToDTO renders a tag in the shape the app expects (TagResponseDto).

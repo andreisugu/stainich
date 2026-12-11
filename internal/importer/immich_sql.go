@@ -22,8 +22,8 @@ import (
 	"strings"
 	"time"
 
-	"chaonius/piclite/internal/config"
-	"chaonius/piclite/internal/store"
+	"github.com/andreisugu/piclite/internal/config"
+	"github.com/andreisugu/piclite/internal/store"
 )
 
 // ImportStore is the subset of *store.Store required by the importer.

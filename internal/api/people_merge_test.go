@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"chaonius/piclite/internal/store"
+	"github.com/andreisugu/piclite/internal/store"
 )
 
 // makePerson uploads one asset and attaches a face that belongs to a new person.

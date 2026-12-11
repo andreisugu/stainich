@@ -4,56 +4,35 @@ Deferred work that must be settled before PicLite is published. Nothing here
 blocks development; each item is a decision already made, with the mechanical
 steps left to run.
 
-## 1. Module path: keep `chaonius/piclite` for now
+## 1. Module path: moved to `github.com/andreisugu/piclite`
 
-The rename to `github.com/andreisugu/piclite` is postponed. Until it happens,
-the module path stays `chaonius/piclite` and `README.md` deliberately does not
-name it, so the README does not need editing when the rename lands.
+**Done 2026-12-11.** The module directive and all 55 Go files that imported
+`chaonius/piclite` now use `github.com/andreisugu/piclite`, as one commit with no
+behaviour change, per the steps this section used to carry:
 
-Run the rename as its own commit, with no behaviour changes mixed in:
+```sh
+go mod edit -module github.com/andreisugu/piclite
+grep -rl 'chaonius/piclite' --include='*.go' . \
+  | xargs sed -i 's|chaonius/piclite|github.com/andreisugu/piclite|g'
+go mod tidy                    # with GOFLAGS=-tags=vthumb, or the modules prune
+gofmt -s -l cmd internal       # empty
+CGO_ENABLED=0 go vet ./...
+CGO_ENABLED=0 go test ./...
+go test ./internal/releasecheck -run TestNoDeploymentIdentifiers
+```
 
-1. Change the module directive:
+`grep -rn 'chaonius/piclite' --include='*.go' .` prints nothing; `go mod tidy`
+changed no dependency line, and `go.sum` is byte-identical. CI needed no edit,
+because every workflow path is relative.
 
-   ```sh
-   go mod edit -module github.com/andreisugu/piclite
-   ```
+The one measurable effect: a longer import path is a longer string in the symbol
+table, so the tagged `linux/amd64` build grew 20,480 bytes (14,282,936 ->
+14,303,416). The figures in `README.md` were re-measured on the renamed tree:
+13,553,848 untagged, 13,369,528 tagged `linux/arm64`.
 
-2. Rewrite the imports in every Go file:
-
-   ```sh
-   grep -rl 'chaonius/piclite' --include='*.go' . \
-     | xargs sed -i 's|chaonius/piclite|github.com/andreisugu/piclite|g'
-   ```
-
-   Only Go files and `go.mod` carry the path today; this note mentions it too
-   and will keep doing so. After the rewrite,
-   `grep -rn 'chaonius/piclite' --include='*.go' .` must print nothing, and the
-   module line in `go.mod` must be the new path.
-
-3. Re-run the gate on the renamed tree:
-
-   ```sh
-   go mod tidy
-   gofmt -s -l cmd internal
-   CGO_ENABLED=0 go vet ./...
-   CGO_ENABLED=0 go test ./...
-   CGO_ENABLED=0 go build -trimpath ./cmd/piclite
-   ```
-
-4. Confirm the release guard still passes. It scans file contents, not import
-   paths, so a clean rename changes nothing:
-
-   ```sh
-   go test ./internal/releasecheck -run TestNoDeploymentIdentifiers -v
-   ```
-
-5. CI needs no edit: every workflow path is relative (`./cmd/piclite`, `./...`).
-
-6. Commit as `refactor: move module path to github.com/andreisugu/piclite` and
-   mention in the body that no import behaviour changed.
-
-Do not rename on a branch that also carries features or fixes; the diff is
-mechanical and should read that way.
+The `docs/` directory still names the old path in this section and in
+migration notes on purpose: they record what changed. The product tree (Go
+sources, `go.mod`) no longer carries it at all.
 
 ## 2. Decisions recorded
 

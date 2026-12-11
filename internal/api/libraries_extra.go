@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"strings"
 
-	"chaonius/piclite/internal/store"
+	"github.com/andreisugu/piclite/internal/store"
 )
 
 // Library records and the handful of state endpoints that only need to answer.

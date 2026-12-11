@@ -19,10 +19,10 @@ import (
 	"sync"
 	"time"
 
-	"chaonius/piclite/internal/config"
-	"chaonius/piclite/internal/media"
-	"chaonius/piclite/internal/store"
-	"chaonius/piclite/internal/vthumb"
+	"github.com/andreisugu/piclite/internal/config"
+	"github.com/andreisugu/piclite/internal/media"
+	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/piclite/internal/vthumb"
 )
 
 // ---------------------------------------------------------------------------

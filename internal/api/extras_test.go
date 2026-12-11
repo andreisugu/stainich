@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"testing"
 
-	"chaonius/piclite/internal/store"
+	"github.com/andreisugu/piclite/internal/store"
 )
 
 func TestLargeAssetsEndpoint(t *testing.T) {

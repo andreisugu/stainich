@@ -20,8 +20,8 @@ import (
 	"log"
 	"time"
 
-	"chaonius/piclite/internal/media"
-	"chaonius/piclite/internal/store"
+	"github.com/andreisugu/piclite/internal/media"
+	"github.com/andreisugu/piclite/internal/store"
 )
 
 // sidecarWriteTimeout bounds the one PUT or DELETE write-back sends. A slow

@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"chaonius/piclite/internal/store"
+	"github.com/andreisugu/piclite/internal/store"
 )
 
 // w5AlbumByID loads an album, its members, and (optionally) its assets and

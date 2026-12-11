@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	"chaonius/piclite/internal/store"
+	"github.com/andreisugu/piclite/internal/store"
 )
 
 // The two read-mostly surfaces that only need files this server already has:

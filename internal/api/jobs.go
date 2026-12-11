@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"chaonius/piclite/internal/store"
+	"github.com/andreisugu/piclite/internal/store"
 )
 
 // requireWorker accepts only API-key callers explicitly scoped to worker jobs

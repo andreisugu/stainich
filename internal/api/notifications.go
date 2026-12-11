@@ -5,7 +5,7 @@ import (
 	"errors"
 	"net/http"
 
-	"chaonius/piclite/internal/store"
+	"github.com/andreisugu/piclite/internal/store"
 )
 
 func notificationToDTO(n *store.Notification) map[string]any {

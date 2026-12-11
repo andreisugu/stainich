@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"chaonius/piclite/internal/config"
-	"chaonius/piclite/internal/restore"
+	"github.com/andreisugu/piclite/internal/config"
+	"github.com/andreisugu/piclite/internal/restore"
 )
 
 // The restore commands exist because a database swap cannot happen inside the

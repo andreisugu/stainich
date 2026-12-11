@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"chaonius/piclite/internal/store"
+	"github.com/andreisugu/piclite/internal/store"
 )
 
 // Admin reads over tables that already exist, plus the two maintenance endpoints

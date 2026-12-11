@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"chaonius/piclite/internal/restore"
+	"github.com/andreisugu/piclite/internal/restore"
 )
 
 // Restore is the one operation that cannot finish inside the process: SQLite

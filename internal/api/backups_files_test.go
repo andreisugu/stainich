@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"chaonius/piclite/internal/config"
+	"github.com/andreisugu/piclite/internal/config"
 )
 
 // TestBackupDirIgnoresNASPath guards the bug this endpoint shipped with: the
