@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -33,7 +34,7 @@ const (
 	clipProbeBuckets = 8
 	// clipSampleSize is the training set for the centroids. A tenth of the
 	// library is enough to place them; the full pass only assigns.
-	clipSampleSize = 10000
+	clipSampleSize  = 10000
 	clipTrainRounds = 6
 )
 
@@ -145,21 +146,45 @@ func (s *Store) BuildClipIndex(buckets int, progress func(format string, args ..
 
 	centroids := trainCentroids(sample, buckets, clipTrainRounds, progress)
 
-	if err := s.writeCentroids(centroids); err != nil {
+	if err := withBusyRetry(func() error { return s.writeCentroids(centroids) }, progress); err != nil {
 		return ClipIndexState{}, err
 	}
 
-	indexed, err := s.assignClipVectors(centroids, progress)
-	if err != nil {
+	var indexed int
+	if err := withBusyRetry(func() error {
+		n, err := s.assignClipVectors(centroids, progress)
+		indexed = n
+		return err
+	}, progress); err != nil {
 		return ClipIndexState{}, err
 	}
 
 	state := ClipIndexState{Dims: dims, Buckets: len(centroids), Indexed: indexed, BuiltAt: time.Now().UTC()}
-	if err := s.saveClipIndexState(state); err != nil {
+	if err := withBusyRetry(func() error { return s.saveClipIndexState(state) }, progress); err != nil {
 		return ClipIndexState{}, err
 	}
 	progress("indexed %d vectors into %d buckets", indexed, len(centroids))
 	return state, nil
+}
+
+// withBusyRetry re-runs a write phase when SQLite reports the writer is busy.
+// The index is rebuilt while workers are completing jobs, so a phase that takes
+// a second or two will occasionally lose the lock; every phase here is
+// idempotent, which is what makes a plain retry safe.
+func withBusyRetry(phase func() error, progress func(string, ...any)) error {
+	var err error
+	for attempt := 0; attempt < 12; attempt++ {
+		if err = phase(); err == nil {
+			return nil
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "database is locked") && !strings.Contains(msg, "SQLITE_BUSY") {
+			return err
+		}
+		progress("writer busy (%s), retrying in %ds", msg, 5*(attempt+1)/2)
+		time.Sleep(time.Duration(5*(attempt+1)/2) * time.Second)
+	}
+	return err
 }
 
 func (s *Store) sampleClipVectors(limit int) ([][]int8, int, error) {
