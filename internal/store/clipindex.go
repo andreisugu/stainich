@@ -295,51 +295,28 @@ func (s *Store) assignClipVectors(centroids [][]int8, progress func(string, ...a
 	if err != nil {
 		return 0, fmt.Errorf("store: assign embeddings: %w", err)
 	}
-	type pending struct {
-		ownerID string
-		assetID string
-		vector  []int8
-		bucket  int
+	// The whole replacement is one transaction. Batching the writes into
+	// separate transactions left a partially cleared index behind whenever the
+	// writer lost the lock, which is worse than a stale one: queries would read
+	// an index that had been emptied and return nothing.
+	tx, err := s.db.Begin()
+	if err != nil {
+		rows.Close()
+		return 0, fmt.Errorf("store: clip index write: %w", err)
 	}
-	batch := make([]pending, 0, 2000)
-	indexed := 0
-
-	flush := func() error {
-		if len(batch) == 0 {
-			return nil
-		}
-		tx, err := s.db.Begin()
-		if err != nil {
-			return fmt.Errorf("store: clip index write: %w", err)
-		}
-		stmt, err := tx.Prepare(`INSERT INTO clip_index(owner_id, bucket, asset_id, vector)
-			VALUES(?, ?, ?, ?) ON CONFLICT(owner_id, bucket, asset_id) DO UPDATE SET vector = excluded.vector`)
-		if err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("store: clip index write: %w", err)
-		}
-		for _, row := range batch {
-			if _, err := stmt.Exec(row.ownerID, row.bucket, row.assetID, encodeInt8(row.vector)); err != nil {
-				_ = stmt.Close()
-				_ = tx.Rollback()
-				return fmt.Errorf("store: clip index row: %w", err)
-			}
-		}
-		_ = stmt.Close()
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("store: clip index commit: %w", err)
-		}
-		indexed += len(batch)
-		batch = batch[:0]
-		return nil
-	}
-
-	// The index is replaced wholesale: a stale bucket left behind would keep
-	// scoring a vector that no longer exists.
-	if _, err := s.db.Exec(`DELETE FROM clip_index`); err != nil {
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM clip_index`); err != nil {
 		rows.Close()
 		return 0, fmt.Errorf("store: clear clip index: %w", err)
 	}
+	stmt, err := tx.Prepare(`INSERT INTO clip_index(owner_id, bucket, asset_id, vector)
+		VALUES(?, ?, ?, ?) ON CONFLICT(owner_id, bucket, asset_id) DO UPDATE SET vector = excluded.vector`)
+	if err != nil {
+		rows.Close()
+		return 0, fmt.Errorf("store: clip index write: %w", err)
+	}
+	defer stmt.Close()
+	indexed := 0
 
 	for rows.Next() {
 		var assetID, ownerID string
@@ -359,15 +336,13 @@ func (s *Store) assignClipVectors(centroids [][]int8, progress func(string, ...a
 				best, bestScore = b, score
 			}
 		}
-		batch = append(batch, pending{ownerID: ownerID, assetID: assetID, vector: quant, bucket: best})
-		if len(batch) == cap(batch) {
-			if err := flush(); err != nil {
-				rows.Close()
-				return 0, err
-			}
-			if indexed%20000 == 0 {
-				progress("assigned %d vectors", indexed)
-			}
+		if _, err := stmt.Exec(ownerID, best, assetID, encodeInt8(quant)); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("store: clip index row: %w", err)
+		}
+		indexed++
+		if indexed%20000 == 0 {
+			progress("assigned %d vectors", indexed)
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -375,8 +350,11 @@ func (s *Store) assignClipVectors(centroids [][]int8, progress func(string, ...a
 		return 0, fmt.Errorf("store: assign embeddings: %w", err)
 	}
 	rows.Close()
-	if err := flush(); err != nil {
-		return 0, err
+	if err := stmt.Close(); err != nil {
+		return 0, fmt.Errorf("store: clip index write: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("store: clip index commit: %w", err)
 	}
 	return indexed, nil
 }
@@ -459,6 +437,11 @@ func (s *Store) SmartSearchIndexed(ownerID string, textEmbedding []float32, limi
 	}
 	if err := rows.Err(); err != nil {
 		return nil, false, fmt.Errorf("store: clip index scan: %w", err)
+	}
+	if len(candidates) == 0 {
+		// An index that answers nothing is either empty or does not cover this
+		// owner; fall back to the exhaustive scan instead of reporting no hits.
+		return nil, false, nil
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].score > candidates[j].score })
 	if len(candidates) > limit {
