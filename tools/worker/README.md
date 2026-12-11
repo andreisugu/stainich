@@ -59,6 +59,27 @@ sudo -u piclite /opt/piclite/bin/piclite clip-index
 Smart search scans the float32 vectors when no index exists, which is correct
 but seconds per query on a large library. `clip-index` is minutes, once.
 
+## A fleet, not one worker
+
+Threads share the interpreter, so a worker's ceiling is its own process. For a
+whole library, run a small fleet instead of one big worker: two OCR workers, two
+image-embedding workers, and one tiny watcher that answers query embeddings the
+moment the app asks for them.
+
+```bash
+# 2x: images -> OCR text
+piclite_worker.py ... --types ocr --backfill ocr --concurrency 2
+
+# 2x: images -> embeddings
+piclite_worker.py ... --types clip --backfill clip --concurrency 2
+
+# 1x: search queries -> embeddings, so the first search of a new phrase is fast
+piclite_worker.py ... --types clip-text --watch
+```
+
+Without that watcher, a new query waits 900 ms and falls back to text search,
+because the query job sits behind thousands of image jobs.
+
 ## Notes
 
 - `--concurrency` trades server load for speed. The server renders previews on

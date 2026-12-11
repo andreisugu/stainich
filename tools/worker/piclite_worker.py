@@ -396,6 +396,9 @@ class Worker:
                     "leaseSeconds": self.args.lease,
                 }).get("jobs") or []
                 if not jobs:
+                    if self.args.watch:
+                        STOP.wait(self.args.idle_sleep)
+                        continue
                     print("queue empty after %d jobs (%.1f min)" % (
                         self.counts["done"], (time.time() - self.started) / 60), flush=True)
                     return
@@ -438,6 +441,9 @@ def main() -> int:
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--lease", type=int, default=300)
     parser.add_argument("--until-empty", action="store_true")
+    parser.add_argument("--watch", action="store_true",
+                        help="keep polling an empty queue instead of exiting; use for clip-text")
+    parser.add_argument("--idle-sleep", type=float, default=3.0)
     parser.add_argument("--min-confidence", type=float, default=0.3)
     parser.add_argument("--storage-base", default=os.environ.get("PICLITE_STORAGE_BASE"),
                         help="WebDAV base URL reachable from this machine, e.g. http://192.0.2.10:8080")
@@ -465,6 +471,8 @@ def main() -> int:
     signal.signal(signal.SIGTERM, lambda *_: STOP.set())
 
     worker = Worker(Client(args.base, key), args)
+    if args.watch and args.backfill:
+        parser.error("--watch and --backfill are different jobs")
     if args.backfill:
         # Queueing the whole queue at once would put 200k rows in the jobs table
         # before the first result lands; interleaving keeps progress visible.
