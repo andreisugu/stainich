@@ -991,11 +991,24 @@ func (h *Handler) videoFrameThumbnail(ctx context.Context, asset *store.Asset, s
 		return fail("container %q is not read by the demuxer", asset.OriginalMimeType)
 	}
 
-	// Preferred path: read only the container header and the first sample. A
-	// 111 MB trailer then costs a few hundred kilobytes instead of a download
-	// the phone gives up waiting for.
+	// Matroska has no sample index: the demuxer walks the clusters, so it needs
+	// the whole file and byte ranges buy nothing. Refuse the large ones instead
+	// of downloading a 111 MB trailer only for the client to give up.
+	matroska := strings.Contains(strings.ToLower(asset.OriginalMimeType), "matroska")
+	const maxMatroskaBytes = 24 << 20
+
+	// Preferred path for the indexed containers: read the header and the first
+	// sample only, so a 200 MB video costs a few hundred kilobytes.
 	if ranged, err := h.dav.OpenRange(ctx, asset.OriginalPath); err == nil {
+		if matroska && ranged.Size() > maxMatroskaBytes {
+			ranged.Close()
+			return fail("matroska needs a full scan and the file is %d bytes, over the %d cap", ranged.Size(), maxMatroskaBytes)
+		}
 		defer ranged.Close()
+		if matroska {
+			// Fall through to the spool below: ranges cannot index Matroska.
+			goto spool
+		}
 		img, decodeErr := vthumb.Frame(ranged, ranged.Size())
 		if decodeErr != nil {
 			// Same bytes as the spool would give: retrying cannot help.
@@ -1009,7 +1022,9 @@ func (h *Handler) videoFrameThumbnail(ctx context.Context, asset *store.Asset, s
 		return file, true
 	}
 
-	// Fallback for servers without byte ranges: spool the whole file.
+spool:
+	// Fallback for servers without byte ranges, and the only route for Matroska:
+	// spool the whole file.
 	stream, contentLength, _, err := h.dav.OpenStream(ctx, asset.OriginalPath)
 	if err != nil {
 		return fail("open original: %v", err)
