@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -58,6 +59,11 @@ func runRestore(args []string) error {
 		if err != nil {
 			return fmt.Errorf("restore: %w", err)
 		}
+	}
+	// Say nothing until the backup is known to exist: an advisory line followed
+	// by "no such file" reads like the restore started.
+	if _, err := os.Stat(src); err != nil {
+		return fmt.Errorf("restore: %w", err)
 	}
 	fmt.Printf("piclite restore: replacing the database in %s with %s\n", dir, src)
 	fmt.Println("piclite restore: the service must be stopped; the current database is kept as restore-backup-<time>.db")
