@@ -7,8 +7,13 @@ diff or a live request, not from reading feature lists.
 Measured on 2026-12-10 against the v3.4.2 OpenAPI document (the same version
 `/api/server/version` reports).
 
-**Current state: 264 routes registered, covering 245 of the 287 operations in
-the spec; 42 are missing.**
+**Current state: 265 routes registered, covering 248 of the 287 operations in
+the spec; 39 are missing.** The 42 this line used to report was wrong: three
+operations in the appendix are served by one route with a suffix switch
+(`GET /assets/{id}/original`, `/thumbnail` and `/video/playback`), and a
+pattern-level diff cannot see inside a switch. All three answer 302/200/302 on
+the running server, so the appendix was corrected on 2026-12-11 rather than the
+implementation.
 When this document was first written the numbers were 126 and 186. Every
 operation closed since then is listed under "Closed since the first measurement";
 the per-area remainder is the appendix below.
@@ -144,11 +149,19 @@ declined there; the appendix is a ledger, not a queue.
 | Area | Missing operations | Endpoints |
 |---|---|---|
 | `admin` | 7 | `GET /admin/integrity/report`<br>`DELETE /admin/integrity/report/{id}`<br>`GET /admin/integrity/report/{id}/file`<br>`GET /admin/integrity/report/{type}/csv`<br>`GET /admin/integrity/summary`<br>`POST /admin/notifications/test-email` |
-| `assets` | 7 | `GET /assets/{id}/original`<br>`GET /assets/{id}/thumbnail`<br>`GET /assets/{id}/video/playback`<br>`GET /assets/{id}/video/stream/main.m3u8`<br>`DELETE /assets/{id}/video/stream/{sessionId}`<br>`GET /assets/{id}/video/stream/{sessionId}/{variantIndex}/playlist.m3u8`<br>`GET /assets/{id}/video/stream/{sessionId}/{variantIndex}/{filename}` |
+| `assets` | 4 | `GET /assets/{id}/video/stream/main.m3u8`<br>`DELETE /assets/{id}/video/stream/{sessionId}`<br>`GET /assets/{id}/video/stream/{sessionId}/{variantIndex}/playlist.m3u8`<br>`GET /assets/{id}/video/stream/{sessionId}/{variantIndex}/{filename}` |
 | `cluster-groups` | 8 | `GET /cluster-groups/requests`<br>`DELETE /cluster-groups/requests/{id}`<br>`POST /cluster-groups/requests/{id}/accept`<br>`POST /cluster-groups/{id}/leave`<br>`POST /cluster-groups/{id}/regenerate-people`<br>`GET /cluster-groups/{id}/requests`<br>`PUT /cluster-groups/{id}/requests`<br>`GET /cluster-groups/{id}/users` |
 | `passkeys` | 8 | `GET /passkeys`<br>`POST /passkeys/authentication/finish`<br>`POST /passkeys/authentication/start`<br>`POST /passkeys/registration/finish`<br>`POST /passkeys/registration/start`<br>`DELETE /passkeys/{id}`<br>`GET /passkeys/{id}`<br>`PATCH /passkeys/{id}` |
 | `workflows` | 8 | `GET /workflows`<br>`POST /workflows`<br>`GET /workflows/triggers`<br>`DELETE /workflows/{id}`<br>`GET /workflows/{id}`<br>`PUT /workflows/{id}`<br>`GET /workflows/{id}/logs`<br>`GET /workflows/{id}/share` |
 | `plugins` | 4 | `GET /plugins`<br>`GET /plugins/methods`<br>`GET /plugins/templates`<br>`GET /plugins/{id}` |
 
 Counts are per operation, not per path. Read this with the two traps above in
-mind.
+mind. One more trap this table has already fallen into: a route that dispatches
+on the tail of its path hides its operations from a pattern-level diff, which is
+how the three media endpoints above were listed as missing while serving 200s.
+Probe before you add a row.
+
+One count here is still unverified: the `admin` row reports 7 operations but names
+six. The reference dump vendored no admin controller, so the seventh could not
+be re-derived from it, and the row keeps the count it came with. Treat the
+remainder as 38 or 39, not as a measurement to four significant figures.

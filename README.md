@@ -23,8 +23,8 @@ in a local SQLite database. No Postgres, no Redis, no ML container, no ffmpeg.
 
 ## Features
 
-**API surface.** 263 `/api` routes covering the Immich v3.4.2 mobile contract —
-244 of the 287 operations in the v3.4.2 OpenAPI document, as measured in
+**API surface.** 265 `/api` routes covering the Immich v3.4.2 mobile contract —
+248 of the 287 operations in the v3.4.2 OpenAPI document, as measured in
 `docs/api-parity.md`:
 server info and version endpoints, password login, bearer/API-key/cookie auth,
 sessions, API keys, users and admin user management, asset upload with SHA-1
