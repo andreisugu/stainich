@@ -176,17 +176,21 @@ tuning this structure, and the misses are the query's best matches, not
 near-ties. A 64-byte scan signature was measured as a cheaper layout and
 returned 0-1 of 10, so compact codes are not the answer either.
 
-**The graph was built and measured, and it does not ship.** `clip_graph` and
-`piclite clip-graph` are in the tree (tested), but building it is a measured
-regression: 0.27-0.45 MB and 477-797 comparisons per query — the latency story
-the budget wanted — for 3.6 of 10 exact neighbours, against the bucket index's
-5.0. Even the two-layer version with exact rescoring cannot beat int8 precision:
-cosine gaps inside the top-10 are ~0.001 and int8 quantisation is 0.008, so no
-structure built on these codes nominates the true top-10 reliably. Do not run
-`clip-graph` on a deployment until the next section's decision is taken.
+**Decided and shipped: the resident matrix.** Smart search now keeps the whole
+int8 library in the service (107.5 MB, one allocation, loaded on the first
+search) and scores all of it per query, ordering the shortlist by exact cosine.
+Measured live: 49/50 exact neighbours (9.8 of 10) at 0.89-1.24 s per warm query,
+181-253 MB current and 324.7 MB peak of a 402.7 MB cap, with a 360 MB guardrail
+that drops the matrix and falls back to the bucket index (5.2 of 10) if the cap
+gets close. The graph index remains in the tree and off; the copy of this
+decision and its numbers are in `docs/ml-parity.md`.
 
-What is left, measured: scanning the **112 MB int8 matrix held resident** with
-exact rescoring of the top 128 reaches the bar (~150 ms of CPU per query, no
-disk). That adds 112 MB to a service running at 186 MB of a 402 MB cap. It is a
-memory decision for the user, not an index parameter. `docs/ml-parity.md` carries
-the table.
+**Open: the cold start.** The first smart search after a restart takes 255 s,
+because the load reads 121 MB of `clip_index` at 1-5 MB/s and saturates the disk
+(more than one in flight makes every query slow, not just the loader). Warm the
+service with one search after a restart, or snapshot the matrix to a file at
+build time so the load becomes a single sequential read. That is the next item
+here, not a reason to back out the recall.
+
+**Open: the worker's model** still writes new uploads into the wrong CLIP space
+(§5); the resident matrix fixes ranking, not what arrives after it.
