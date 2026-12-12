@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"math/rand"
 	"testing"
-	"time"
 )
 
 func benchIndex(b *testing.B, vectors, buckets int) (*Store, string, []float32) {
@@ -31,7 +30,7 @@ func benchIndex(b *testing.B, vectors, buckets int) (*Store, string, []float32) 
 		ids = append(ids, fmt.Sprintf("bench-%06d", i))
 		vecs = append(vecs, v)
 	}
-	seedFixture(b, s, u.ID, ids, vecs)
+	s.seedEmbeddings(b, u.ID, ids, vecs)
 	if _, err := s.BuildClipIndex(buckets, nil); err != nil {
 		b.Fatalf("build clip index: %v", err)
 	}
@@ -40,33 +39,6 @@ func benchIndex(b *testing.B, vectors, buckets int) (*Store, string, []float32) 
 		query[d] = 0.9*float32(rnd.NormFloat64()) + 0.3*float32(rnd.NormFloat64())
 	}
 	return s, u.ID, query
-}
-
-// seedFixture is seedEmbeddings for benchmarks, which have a *testing.B.
-func seedFixture(b *testing.B, s *Store, owner string, ids []string, vecs [][]float32) {
-	b.Helper()
-	tx, err := s.db.Begin()
-	if err != nil {
-		b.Fatalf("begin: %v", err)
-	}
-	stmt, err := tx.Prepare(`INSERT INTO asset_embeddings(asset_id, owner_id, embedding, updated_at)
-		VALUES(?, ?, ?, ?)`)
-	if err != nil {
-		tx.Rollback()
-		b.Fatalf("prepare: %v", err)
-	}
-	now := ts(time.Now().UTC())
-	for i := range ids {
-		if _, err := stmt.Exec(ids[i], owner, encodeVector(normalizeVector(vecs[i])), now); err != nil {
-			stmt.Close()
-			tx.Rollback()
-			b.Fatalf("seed %d: %v", i, err)
-		}
-	}
-	stmt.Close()
-	if err := tx.Commit(); err != nil {
-		b.Fatalf("commit: %v", err)
-	}
 }
 
 // smartCandidatesForBench returns the shortlist a query produces, for the

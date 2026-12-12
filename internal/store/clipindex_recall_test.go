@@ -18,7 +18,7 @@ import (
 // seedEmbeddings writes a fixture library in one transaction. These tests need
 // thousands of vectors, and one ApplyCLIPEmbedding per vector would spend the
 // test's whole budget in commits.
-func (s *Store) seedEmbeddings(t *testing.T, owner string, ids []string, vecs [][]float32) {
+func (s *Store) seedEmbeddings(t testing.TB, owner string, ids []string, vecs [][]float32) {
 	t.Helper()
 	tx, err := s.db.Begin()
 	if err != nil {
