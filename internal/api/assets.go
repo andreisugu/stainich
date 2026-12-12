@@ -389,10 +389,14 @@ func (h *Handler) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not save asset")
 		return
 	}
-	// Face detection runs off-server. Queue only images; the worker pulls a
-	// small thumbnail and reports normalized boxes, so this adds one tiny row.
+	// Machine learning runs off-server, one small row per job. Face detection,
+	// OCR and the CLIP embedding are all queued here: a new photo must reach
+	// the same state as an imported one without waiting for a backfill, which is
+	// how Immich behaves and the only way "smart search" covers new files.
 	if asset.Type == "IMAGE" {
 		_ = h.st.EnqueueJob("face", asset.ID)
+		_ = h.st.EnqueueJob("ocr", asset.ID)
+		_ = h.st.EnqueueJob("clip", asset.ID)
 	}
 
 	writeJSON(w, http.StatusCreated, map[string]any{
