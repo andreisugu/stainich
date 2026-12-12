@@ -97,7 +97,8 @@ func (s *Store) ClaimJobs(workerID string, types []string, limit, leaseSeconds i
 	claimToken := NewUpdateID()
 
 	typeFilter := ""
-	args := []any{workerID, claimToken, lease, ts(now), ts(now)}
+	setArgs := []any{workerID, claimToken, lease, ts(now)}
+	typeArgs := []any{}
 	// A paused queue hands out nothing. Pausing during a big import is the whole
 	// point of the queue controls, so claims have to honour it.
 	pausedTypes := s.QueuePausedNames()
@@ -122,36 +123,50 @@ func (s *Store) ClaimJobs(workerID string, types []string, limit, leaseSeconds i
 	}
 	if len(types) > 0 {
 		typeFilter = " AND type IN (" + placeholders(len(types)) + ")"
-		args = append(args, stringArgs(types)...)
+		typeArgs = stringArgs(types)
 	} else if len(pausedTypes) > 0 {
 		typeFilter = " AND type NOT IN (" + placeholders(len(pausedTypes)) + ")"
-		args = append(args, stringArgs(pausedTypes)...)
+		typeArgs = stringArgs(pausedTypes)
 	}
-	args = append(args, limit)
-	rows, err := s.db.Query(`UPDATE jobs SET
+	// Two claims, not one OR: `status = 'queued' OR (claimed AND lease_until <
+	// …)` ordered by created_at makes SQLite build a temp b-tree over every
+	// queued row of the type - 54,894 of them here - on every claim call, and
+	// inside a writer transaction that starved the whole server. Each half uses
+	// an index of its own instead.
+	out := make([]Job, 0, limit)
+	claim := func(where string, queryArgs []any) error {
+		rows, err := s.db.Query(`UPDATE jobs SET
 			status = 'claimed', claimed_by = ?, lease_id = ?, lease_until = ?,
 			attempts = attempts + 1, updated_at = ?
-		WHERE id IN (
-			SELECT id FROM jobs
-			WHERE (status = 'queued' OR (status = 'claimed' AND lease_until < ?))`+typeFilter+`
-			ORDER BY created_at ASC
-			LIMIT ?
-		)
-		RETURNING id, type, asset_id, status, claimed_by, lease_id, lease_until, attempts, payload`, args...)
-	if err != nil {
+			WHERE id IN (
+				SELECT id FROM jobs WHERE `+where+typeFilter+`
+				ORDER BY created_at ASC
+				LIMIT ?
+			)
+			RETURNING id, type, asset_id, status, claimed_by, lease_id, lease_until, attempts, payload`,
+			append(append(append([]any{}, setArgs...), queryArgs...),
+				append(typeArgs, limit-len(out))...)...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var j Job
+			if err := rows.Scan(&j.ID, &j.Type, &j.AssetID, &j.Status, &j.ClaimedBy,
+				&j.ClaimToken, &j.LeaseUntil, &j.Attempts, &j.Payload); err != nil {
+				return err
+			}
+			out = append(out, j)
+		}
+		return rows.Err()
+	}
+	if err := claim("status = 'queued'", nil); err != nil {
 		return nil, fmt.Errorf("store: claim jobs: %w", err)
 	}
-	defer rows.Close()
-	out := make([]Job, 0, limit)
-	for rows.Next() {
-		var j Job
-		if err := rows.Scan(&j.ID, &j.Type, &j.AssetID, &j.Status, &j.ClaimedBy, &j.ClaimToken, &j.LeaseUntil, &j.Attempts, &j.Payload); err != nil {
+	if len(out) < limit {
+		if err := claim("status = 'claimed' AND lease_until < ?", []any{ts(now)}); err != nil {
 			return nil, fmt.Errorf("store: claim jobs: %w", err)
 		}
-		out = append(out, j)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("store: claim jobs: %w", err)
 	}
 	return out, nil
 }
