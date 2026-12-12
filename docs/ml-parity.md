@@ -447,3 +447,51 @@ Three things, in the order they matter.
 What is *not* a gap any more: the image half. 220,242 of 221,309 live assets
 (99.5%) now carry the vector Immich computed, and a full re-run of the importer
 is a measured no-op.
+
+## Final state (2026-12-12, overnight)
+
+Everything above was measured before the worker was fixed. This is where it
+ended, with the numbers that changed:
+
+| What | Before this work | Now |
+| --- | --- | --- |
+| Image embeddings | 30,233, all outside CLIP space | 220,242 (99.5%), OpenAI CLIP space |
+| Smart-search recall@10 | 5.2/10 (bucket index) | **9.8/10** (49/50), resident matrix |
+| Query p95 | 2–15 s, timing out under load | 0.89–1.24 s at load 2.4 |
+| Service RSS | 153 MB | 250 MB current, 262 MB peak, 402 MB cap |
+| New upload | face job only | clip + ocr + face queued |
+| Worker embedding vs reference | cosine −0.01 | **1.0000** on a fresh upload |
+
+### The three faults that were not the model
+
+1. **The worker used the wrong weights.** `tools/worker/piclite_worker.py` runs
+   open_clip, and the launcher left its defaults at
+   `ViT-B-32` / `laion2b_s34b_b79k`. The library and the reference are
+   `ViT-B-32__openai`. Two spaces, hence the −0.01: every new vector was
+   unrelated to the imported ones. The launcher now passes
+   `--clip-model ViT-B-32 --clip-pretrained openai` to `clip`, `clipbf` and
+   `clip-text` together, because the text half must share the space or queries
+   match nothing.
+2. **A worker result could be empty and still be accepted.** `CompleteJob`
+   marked the job `done` without writing a row, so an asset could sit with no
+   embedding while every counter said the queue was drained. It now refuses an
+   empty result for the types that exist to produce one, leaving the claim to be
+   retried on lease expiry.
+3. **`database is locked (517)` was reported as a bad request.** The handler
+   answered a bare 400 for three causes; the log now names the wrapped store
+   error. The lock itself was real: the resident matrix read holds a snapshot
+   long enough for a worker's completion to lose the writer race after the 5 s
+   busy timeout, which is now 30 s.
+
+### Still open, in the order they matter
+
+- **Cold start, 255 s.** After any restart the first smart search waits while
+  121 MB is read at this box's 1–5 MB/s. A file snapshot written by the build
+  remains the fix.
+- **Throughput, not correctness.** OCR and faces for a new upload queue behind
+  a ~41,000-job backlog (FIFO), and the OpenAI-weighted worker is slower per
+  image than the LAION one was. The pipeline is right; the laptop is the limit.
+- **Clip-worker memory.** ~900 MB–1 GB peak per worker, which is why one aborted
+  earlier. One worker, or an arena cap, is the cheap mitigation.
+- **`clip_text_embeddings` cache.** Any query embedded by the old worker is
+  cached in the wrong space; delete the table's rows and rebuild the index.
