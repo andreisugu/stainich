@@ -249,7 +249,7 @@ func fileDSN(dbPath string, cacheKiB int, writer bool) (string, error) {
 	}
 	escaped := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23", " ", "%20").Replace(abs)
 	pragmas := []string{
-		"_pragma=busy_timeout(5000)",
+		"_pragma=busy_timeout(30000)",
 		"_pragma=cache_size(-" + strconv.Itoa(cacheKiB) + ")",
 	}
 	if writer {
@@ -269,7 +269,7 @@ func (s *Store) applyPragmas() error {
 		"PRAGMA journal_mode = WAL",
 		"PRAGMA synchronous = NORMAL",
 		"PRAGMA foreign_keys = ON",
-		"PRAGMA busy_timeout = 5000",
+		"PRAGMA busy_timeout = 30000",
 		"PRAGMA cache_size = -4000",
 	} {
 		rows, err := s.db.Query(p)
