@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"modernc.org/sqlite"
 )
 
 // ---------------------------------------------------------------------------
@@ -172,6 +174,170 @@ func (s *Store) ApplyCLIPEmbedding(assetID string, embedding []float32) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// ---------------------------------------------------------------------------
+// Importing embeddings from an old Immich database.
+//
+// A migration brings vectors that were computed on the other side, by the model
+// Immich actually ran. They arrive as (checksum, vector) pairs because that is
+// the only identifier the two databases share, and they go through one batch
+// transaction at a time so a long import never holds the single writer lock for
+// more than a batch.
+// ---------------------------------------------------------------------------
+
+// ErrBusy reports that SQLite's single writer lock was held by another
+// connection for longer than the busy timeout, so the batch made no progress.
+// Nothing was written; the caller may retry it.
+var ErrBusy = errors.New("store: writer busy")
+
+// busyAs retries-nothing wrapper: it re-labels a driver lock error as ErrBusy so
+// an importer can tell "the service is writing, wait" from "this row is broken".
+func busyAs(err error) error {
+	var serr *sqlite.Error
+	if errors.As(err, &serr) {
+		// 5 = SQLITE_BUSY, 6 = SQLITE_LOCKED, both mean "try the batch again".
+		if code := serr.Code(); code == 5 || code == 6 {
+			return fmt.Errorf("%w: %v", ErrBusy, err)
+		}
+	}
+	return err
+}
+
+// CLIPImportRow is one exported row: the asset's checksum and its vector.
+type CLIPImportRow struct {
+	Checksum string
+	Vector   []float32
+}
+
+// CLIPImportResult counts one batch.
+type CLIPImportResult struct {
+	Imported        int // stored as a new row
+	Replaced        int // existing row overwritten (replace only)
+	SkippedExisting int // existing row left alone
+	SkippedUnknown  int // no live asset carries that checksum
+}
+
+// ImportCLIPBatch resolves each row's checksum to a live asset and stores the
+// vector. Rows whose checksum is unknown, whose asset is deleted, or whose
+// vector is empty are skipped and counted; nothing about one row can fail the
+// batch.
+//
+// Resolution reads on the read pool and the writes go in one transaction, in
+// that order and deliberately not nested. A writer transaction that begins by
+// reading takes a WAL read snapshot, and upgrading that snapshot to a write
+// after the service has written anything in between fails immediately with
+// SQLITE_BUSY — the busy handler is not consulted for a snapshot upgrade. The
+// service claims and completes jobs continuously, and the first live batch of
+// this import died exactly that way. Reads therefore stay outside the batch
+// transaction, which only writes.
+func (s *Store) ImportCLIPBatch(rows []CLIPImportRow, replace bool) (CLIPImportResult, error) {
+	var out CLIPImportResult
+	if len(rows) == 0 {
+		return out, nil
+	}
+
+	type target struct {
+		assetID string
+		ownerID string
+		vector  []float32
+		existed bool
+	}
+
+	// One indexed lookup per row rather than an IN list per batch: the checksum
+	// index leads with owner_id, so a five-hundred-value IN list became a
+	// skip-scan over every owner (measured 0.35 s per batch), while five hundred
+	// single probes measured 0.03 s. ORDER BY id makes the pick deterministic
+	// when two owners hold the same checksum.
+	lookup, err := s.reader().Prepare(`SELECT id, owner_id FROM assets
+		WHERE checksum = ? AND deleted_at IS NULL ORDER BY id LIMIT 1`)
+	if err != nil {
+		return out, fmt.Errorf("store: import clip lookup: %w", err)
+	}
+	defer lookup.Close()
+
+	// Only --replace has to tell an overwrite from a fresh row, because the
+	// insert below silently does nothing for a row that already exists.
+	var probe *sql.Stmt
+	if replace {
+		probe, err = s.reader().Prepare(`SELECT 1 FROM asset_embeddings WHERE asset_id = ?`)
+		if err != nil {
+			return out, fmt.Errorf("store: import clip exists: %w", err)
+		}
+		defer probe.Close()
+	}
+
+	targets := make([]target, 0, len(rows))
+	for _, row := range rows {
+		if len(row.Vector) == 0 {
+			continue
+		}
+		t := target{vector: row.Vector}
+		switch err := lookup.QueryRow(row.Checksum).Scan(&t.assetID, &t.ownerID); {
+		case errors.Is(err, sql.ErrNoRows):
+			out.SkippedUnknown++
+			continue
+		case err != nil:
+			return out, fmt.Errorf("store: import clip lookup: %w", err)
+		}
+		if probe != nil {
+			var one int
+			switch err := probe.QueryRow(t.assetID).Scan(&one); {
+			case err == nil:
+				t.existed = true
+			case errors.Is(err, sql.ErrNoRows):
+			default:
+				return out, fmt.Errorf("store: import clip exists: %w", err)
+			}
+		}
+		targets = append(targets, t)
+	}
+	if len(targets) == 0 {
+		return out, nil
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return out, fmt.Errorf("store: import clip batch: %w", busyAs(err))
+	}
+	defer tx.Rollback()
+
+	insertSQL := `INSERT INTO asset_embeddings(asset_id, owner_id, embedding, updated_at)
+		VALUES(?, ?, ?, ?) ON CONFLICT(asset_id) DO NOTHING`
+	if replace {
+		insertSQL = `INSERT INTO asset_embeddings(asset_id, owner_id, embedding, updated_at)
+			VALUES(?, ?, ?, ?) ON CONFLICT(asset_id) DO UPDATE SET owner_id = excluded.owner_id,
+				embedding = excluded.embedding, updated_at = excluded.updated_at`
+	}
+	insert, err := tx.Prepare(insertSQL)
+	if err != nil {
+		return out, fmt.Errorf("store: import clip write: %w", err)
+	}
+	defer insert.Close()
+
+	now := ts(time.Now().UTC())
+	for _, t := range targets {
+		res, err := insert.Exec(t.assetID, t.ownerID, encodeVector(normalizeVector(t.vector)), now)
+		if err != nil {
+			return out, fmt.Errorf("store: import clip row: %w", busyAs(err))
+		}
+		written, err := res.RowsAffected()
+		if err != nil {
+			return out, fmt.Errorf("store: import clip row: %w", err)
+		}
+		switch {
+		case t.existed:
+			out.Replaced++
+		case written > 0:
+			out.Imported++
+		default:
+			out.SkippedExisting++
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return out, fmt.Errorf("store: import clip commit: %w", busyAs(err))
+	}
+	return out, nil
 }
 
 // CachedTextEmbedding returns a previously computed CLIP text embedding.

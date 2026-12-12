@@ -60,6 +60,8 @@ func main() {
 		err = runBackup(os.Args[2:])
 	case "clip-index":
 		err = runClipIndex(os.Args[2:])
+	case "import-ml":
+		err = runImportML(os.Args[2:])
 	case "migrate":
 		err = runMigrate(os.Args[2:])
 	case "restore":
@@ -98,6 +100,8 @@ Usage:
   piclite user passwd    --config ... --email ... --password ...
   piclite user list      --config ...
   piclite apikey add     --config ... --email ... --name ...
+  piclite import-ml      --config ... --kind clip --file /path/to/smart_search.csv.gz [--replace]
+  piclite clip-index     --config ... [--buckets N] [--quiet]
   piclite backup         --config ... [--secrets ...] [--out /path/or/webdav/path]
   piclite migrate        --config ...
   piclite restore        [--config ... | --data-dir ...] [--file /path/to/backup[.gz]]

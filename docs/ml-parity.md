@@ -1,0 +1,313 @@
+# Machine-learning parity with Immich
+
+Smart search is the one feature where PicLite does not just store what Immich
+stored — it depends on a *model* producing the same numbers, on the other side
+of a network boundary, in a worker nobody versioned. This is the measured story
+of that going wrong, what was done about it without touching the model, and the
+gap that is left.
+
+## The measurement that started this
+
+Immich's own ML container (ViT-B-32__openai, the model Immich's `clip` worker
+runs) was asked to embed one photo. That single vector was then compared against
+the two things that claim to be the same vector:
+
+| Compared against | Cosine |
+| --- | ---: |
+| Immich's stored `smart_search` vector for that asset | **0.9990** |
+| The vector our `clip` worker had stored for that asset | **-0.0100** |
+
+Two vectors of the same photo, from two workers meant to run the same model, are
+orthogonal. Not "slightly off", not "quantisation noise": -0.01 is what you get
+between two unrelated directions in 512 dimensions.
+
+That number is the whole problem. Everything downstream of it — the float32
+blobs in `asset_embeddings`, the quantised copy in `clip_index`, the ordering of
+`POST /api/search/smart` — was built on 30,233 vectors that were not in CLIP
+space at all. Smart search on this library was not a little worse than Immich's;
+it was ranking noise, and the only reason it looked like it worked is that a
+query with no usable embedding falls back to full-text search, which returns
+*something*.
+
+So those 30,233 rows are worthless, and they are not data to preserve. The
+vectors Immich computed are data.
+
+## Where the bad vectors come from
+
+`workers/clip/worker.py` builds ONNX sessions from `Xenova/clip-vit-base-patch32`,
+and by default it loads the **quantised** encoder exports (`*_quantized.onnx`).
+Immich runs `ViT-B-32__openai` through open_clip in torch. Same architecture
+family, different weights, different preprocessing, different quantisation — and
+the result above.
+
+This document does not fix the worker. It stops depending on it:
+
+1. import the vectors Immich already computed, joined to our assets;
+2. rebuild the smart-search index over them;
+3. prove the ranking now comes from CLIP.
+
+## The importer: `piclite import-ml`
+
+Immich's `smart_search` table holds one 512-dim vector per asset, keyed by asset
+id. Our database shares no ids with it — only checksums. So the export is a join
+on the checksum, done once, in PostgreSQL:
+
+```sql
+COPY (SELECT encode(a.checksum, 'base64'), s.embedding::text
+      FROM asset a JOIN smart_search s ON s."assetId" = a.id)
+TO STDOUT WITH (FORMAT csv)
+```
+
+That produces 220,296 rows and 1.4 GB of text (pgvector's `[0.0054,0.0209,...]`
+form, ~6.4 KB per row). Gzipped it is 625 MB, which is what crosses the network.
+
+```sh
+piclite import-ml --config /etc/piclite/config.yml --kind clip \
+    --file /var/tmp/smart_search.csv.gz --replace
+```
+
+Contract:
+
+- **Checksums, not ids.** Every row is resolved with
+  `SELECT id, owner_id FROM assets WHERE checksum = ? AND deleted_at IS NULL`.
+  A row whose checksum this database does not have, or whose asset is deleted,
+  is counted and dropped — an embedding for a photo that did not survive the
+  migration is worthless.
+- **Nothing is buffered.** `encoding/csv` is read one record at a time with
+  `ReuseRecord`, and the file is consumed through a gzip reader. Live memory is
+  the current batch plus a 256 KB read buffer.
+- **One transaction per batch** (`--batch`, default 500). A batch of 500 is about
+  a megabyte of vectors; a batch of 5,000 measured 111 MB RSS on the server.
+- **Idempotent.** An existing `asset_embeddings` row is left alone
+  (`ON CONFLICT DO NOTHING`) unless `--replace` is given, in which case it is
+  overwritten and counted as `replaced`.
+- **A bad row is a counter, not a failure.** Wrong field count, wrong dimension,
+  non-finite components, a zero-length direction, `null`: counted as `bad`, the
+  run continues. Only an unreadable stream or a cancelled context stops it.
+- **Vectors are strictly checked** (512 dims, finite, non-zero) because a
+  mis-sized row would be written happily and then silently ignored by every
+  ranking pass, and a NaN would poison the quantiser.
+- **It survives the live service.** The import competes with the API for SQLite's
+  single writer lock. A batch that loses it is retried with a doubling delay
+  (250 ms to 5 s, ten attempts) and only a lost lock is retried — a real write
+  error is reported immediately.
+- **Reads stay out of the write transaction.** A transaction that reads first
+  takes a WAL read snapshot, and upgrading that snapshot to a write while the
+  service wrote anything in between fails at once with `SQLITE_BUSY`, because the
+  busy handler is not consulted for a snapshot upgrade. The first live attempt
+  died exactly that way, twenty seconds in. Checksum resolution therefore runs on
+  the read pool and the transaction only writes.
+
+No new dependency, no schema change, no goroutines, and the serving paths are
+untouched: `import-ml` is a separate command that opens the same store.
+
+## The import, measured
+
+Before: `asset_embeddings` held 30,233 rows — 15.3% of the 198,175 images in the
+library — and every one of them was in the wrong space.
+
+The export was 220,296 rows and 1,404,897,246 bytes of vector text, 625 MB
+gzipped. Importing it (`--batch 5000`, so a transaction is ~10 MB of vectors):
+
+| | rows |
+| --- | ---: |
+| read from the file | 220,296 |
+| matched a live asset by checksum | 220,242 |
+| skipped, no live asset with that checksum | 54 |
+| skipped, unparseable | 0 |
+| new embeddings written | 190,736 |
+| existing embeddings overwritten | 29,506 |
+
+The run was **partial**, and those totals are reconciled rather than copied from
+a single summary, because it took three passes:
+
+| Pass | Rows | imported | replaced | unknown | How it ended |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 1 | 1 - 165,000 | 145,578 | 19,385 | 37 | exit 1: a concurrent `clip-index` held the writer |
+| 2, resumed | 165,001 - 220,296 | 45,158 | 10,121 | 17 | `EXIT=0`, its own summary |
+
+Pass 1's counters died with its process; its row is derived from the final table
+(220,242 matched minus pass 2's 55,279) and from the insert count (190,736 minus
+45,158). The identity that closes the arithmetic: the 30,286 rows present before
+the import, minus the 29,506 it overwrote, is exactly the 780 stale rows deleted
+below. Resuming instead of restarting is not a detail — a restart re-reads and
+re-writes the first 165,000 rows, which measured 27 minutes — so the resume
+sliced the stream with `zcat ... | tail -n +165001` and took 197 s.
+
+A snapshot taken between the passes therefore looks short, and that is what an
+observer saw at 00:49: 175,864 rows in the table and `clip_index_state.indexed`
+matching it, 44,378 rows short of the file. Those 44,378 were exactly pass 2's
+45,158 inserts minus the 780 deletions. Coverage finished at 220,242.
+
+Coverage at the time of writing, over the 221,309 live assets: **220,242 rows,
+99.5%** — 197,174 of 198,175 images (99.5%) and 23,068 of 23,134 videos (99.7%,
+Immich embeds a video frame). The 54 unmatched checksums are assets the old
+database had dropped or edited; there is nothing to import for them. The 1,067
+live assets with no vector are those 54's counterpart on our side: 780 that only
+ever had a broken vector (deleted below) and 287 that never had one at all.
+
+The 780 vectors left over from the broken worker — assets the export had no row
+for — were deleted afterwards rather than kept as the only bad data in an
+otherwise CLIP-space column:
+
+```sql
+DELETE FROM asset_embeddings WHERE updated_at < '2026-12-11T23:47';  -- 780
+```
+
+Re-running the import over the whole file, without `--replace`, is a measured
+no-op: `rows 220296, imported 0, replaced 0, skippedExisting 220242,
+skippedUnknown 54, bad 0` in 329.8 s, and the row count did not move.
+
+### What it costs
+
+Not the CPU, and not the code: the disk and the neighbour. Three things are
+worth recording because each one cost a run.
+
+1. **`SQLITE_BUSY` on the first attempt.** The first batch died twenty seconds
+   in. A writer transaction that reads first takes a WAL read snapshot, and
+   upgrading it to a write after the API wrote anything in between fails at once
+   — the busy handler is not consulted for a snapshot upgrade. Resolution moved
+   to the read pool; the transaction only writes.
+2. **A concurrent `piclite clip-index` holds the writer for its whole assign
+   pass.** One was started by another job at 00:17, trained its centroids
+   read-only, then took the write lock for the assign transaction, and the
+   import in flight lost it for longer than the 32 s the retry budget covers
+   (ten attempts, 250 ms doubling to 5 s) and exited 1 with
+   `store: writer busy`. Nothing was corrupted: batches are atomic, so the
+   import was resumed from the next row with
+   `zcat ... | tail -n +165001 | piclite import-ml --file -`. The lesson is
+   operational: do not run a rebuild and an import on the same database, which
+   is exactly why the rebuild pauses the queues.
+3. **The host, not the importer.** On an idle copy of the database, 5,000 rows
+   took 23.1 s with `--replace` at batch 500 and 15.9 s at batch 5000 — 4.6 and
+   3.2 ms per vector. Live, the same work ran at 100-280 rows/s while the box
+   reported 49-78% CPU steal and 32% I/O wait: it is a 2-core VM on a shared
+   hypervisor, and a 2 KB blob per row into a 1.5 GB database is I/O, not
+   arithmetic. The import took **27 m 32 s for 165,000 rows**, then 197 s for
+   the remaining 55,296 — about 30 minutes of wall clock for the whole file,
+   most of it waiting on the disk.
+
+Peak RSS was 111 MB at `--batch 5000` and 38 MB at `--batch 500`; the batch, not
+the file, is what the process holds.
+
+## The index rebuild
+
+`asset_embeddings` is the source of truth; `clip_index` is the quantised copy
+smart search actually ranks. Importing 190k new vectors leaves the old index
+covering 175,864 of them, so it is rebuilt with the job queues paused — the
+rebuild holds SQLite's single writer for its whole assign pass, and a worker
+completing a job in that window waits or fails:
+
+```sh
+curl -X PUT -H "x-api-key: $KEY" -H 'content-type: application/json' \
+     -d '{"command":"pause"}' http://127.0.0.1:2283/api/jobs/smartSearch
+/opt/piclite/bin/piclite clip-index --config /etc/piclite/config.yml --buckets 128 --quiet
+```
+
+Measured on the live 1.5 GB database:
+
+| | before | after |
+| --- | ---: | ---: |
+| `clip_index` rows | 29,813 when this item started | 220,242 |
+| buckets | 1,024 | 128 |
+| rebuild wall clock | — | **478.05 s** (7 m 58 s) |
+| rebuild peak RSS | — | 33,740 KB |
+
+`clip index: 220242 vectors in 128 buckets of 512 dims, built 2026-12-12
+01:22:02`. The queue was resumed afterwards, and the queued `clip` jobs were
+dropped instead of resumed: every one of them existed because its asset had no
+embedding, and after the import they all do. Re-running them would have written
+the broken worker's vector over the imported one.
+
+## Proof that the ranking is CLIP
+
+Three queries, the same three an Immich client would type. The text half was
+answered by Immich's own text tower through the documented worker API, because
+our text encoder is part of what is broken: a query with no cached embedding
+enqueues a `clip-text` job, and a one-shot reference worker claimed each job and
+completed it with `ViT-B-32__openai`'s text embedding
+(`POST /api/jobs/claim`, `POST /api/jobs/{id}/result`). The three vectors are
+then cached in `clip_text_embeddings`, so every later search of the same phrase
+is a cache hit.
+
+The comparison is the API's ordered top-10 against the top-10 of an independent
+exact cosine ranking over all 220,242 stored float32 vectors, computed by
+streaming `asset_embeddings` in a separate process. Two serving paths were
+measured, because the answer differs and the difference is the interesting part.
+
+**1. The live path — the bucketed index (128 buckets, 8 probes):**
+
+| Query | Overlap | Same order |
+| --- | ---: | :---: |
+| "a sunset over the sea" | 2 / 10 | no |
+| "a plate of food" | 7 / 10 | no |
+| "a person smiling" | 1 / 10 | no |
+
+**2. The exhaustive path — every vector scored, no index:**
+
+| Query | Overlap | Same order |
+| --- | ---: | :---: |
+| "a sunset over the sea" | **10 / 10** | two adjacent swaps (ranks 3-4, 6-7) |
+| "a plate of food" | **10 / 10** | identical |
+| "a person smiling" | **10 / 10** | identical |
+
+That second table is the proof this item needed: with the same vectors, the
+server's order *is* the cosine order. The ranking comes from CLIP.
+
+It also proves it is not the text fallback. The three queries have no text hits
+at all — `POST /api/search/metadata` returns 0, 1 and 0 assets for them, and
+`POST /api/search/smart` returns ten — so the answers can only come from the
+embedding path. And the vectors themselves are Immich's, not approximations of
+them: three sampled checksums, our stored blob against the original pgvector
+text, cosine **1.000000** each.
+
+### What the first table means (the next item)
+
+The live path loses most of the true top-10, and it is not the vectors. Three
+measurements, all on the same three queries:
+
+| Diagnosis | sunset | food | smiling |
+| --- | ---: | ---: | ---: |
+| int8-quantised exact top-10 vs float32 exact top-10 | 9 / 10 | 8 / 10 | 7 / 10 |
+| the exact top-10 sitting in a bucket the query did not probe | 8 / 10 | 2 / 10 | 9 / 10 |
+| cosine at rank 1 / 10 / 100 | .2938 /.2739 /.2540 | .2977 /.2868 /.2741 | .3135 /.3011 /.2911 |
+
+Quantisation is a small cost. Bucket recall is the whole loss: the true
+neighbours are not in the 8 of 128 buckets the query enters — 6.25% of the
+library. That is not surprising in hindsight. CLIP image embeddings are
+strongly anisotropic (a large shared component), so centroid distance barely
+separates them and the eight nearest centroids are close to arbitrary. IVF on
+this data needs mean-centred (residual) indexing, or far more probes, or exact
+rescoring of the candidates. All three are serving-path changes and are not part
+of this item; the honest statement today is that smart search ranks CLIP-space
+vectors approximately, where before it ranked vectors from a different space at
+all.
+
+## The gap that is left
+
+Three things, in the order they matter.
+
+1. **New uploads still get embeddings from the wrong model.** Every `clip` job
+   after this import is still answered by `workers/clip/worker.py`, whose default
+   export is `Xenova/clip-vit-base-patch32` **quantised**. Those vectors are the
+   ones that matched Immich at -0.0100. Until that worker is pointed at
+   `ViT-B-32__openai` for both towers and proven the same way (post one photo to
+   both, compare: 0.999 is the bar), anything uploaded is embedded into the wrong
+   space and slowly undoes this import. `docs/release-todo.md` §5 carries it.
+
+2. **The bucket index's recall.** Measured above: 2/10, 7/10, 1/10 against exact
+   cosine. The importer and the rebuild made the vectors right; the index still
+   answers approximately, and on this distribution it answers poorly. This is a
+   serving-path change — residual/mean-centred centroids, more probes, or exact
+   rescoring — and needs its own measurement of latency against recall.
+
+3. **Cached query embeddings from the broken encoder.** `clip_text_embeddings`
+   still holds every query it was asked before this work — 26 rows on this
+   database, of which only the three proved here are known to be in CLIP space.
+   They are cache entries, so the cheapest fix is
+   `DELETE FROM clip_text_embeddings` once the worker is right, and
+   `piclite clip-index` again so no quantised row outlives its vector.
+
+What is *not* a gap any more: the image half. 220,242 of 221,309 live assets
+(99.5%) now carry the vector Immich computed, and a full re-run of the importer
+is a measured no-op.
