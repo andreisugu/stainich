@@ -388,9 +388,15 @@ func (s *Store) SmartSearch(ownerID string, textEmbedding []float32, limit int) 
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
-	// The bucketed index answers in milliseconds and is what a 200k library
-	// needs; the scan below is the fallback for a small library, a missing
-	// index, or a model change the index has not caught up with.
+	// The graph answers a query by walking from neighbour to neighbour: a few
+	// hundred rows instead of the megabytes a bucket probe reads, and it does
+	// not depend on the centroid structure these embeddings defeat.
+	if ids, ok, err := s.SmartSearchGraph(ownerID, textEmbedding, limit); err == nil && ok && len(ids) > 0 {
+		return ids, nil
+	}
+	// The bucketed index is what a library with no graph uses; the scan below is
+	// the fallback for a small library, a missing index, or a model change the
+	// index has not caught up with. Every step degrades, none of them fails.
 	if ids, ok, err := s.SmartSearchIndexed(ownerID, textEmbedding, limit); err == nil && ok {
 		return ids, nil
 	}

@@ -176,8 +176,17 @@ tuning this structure, and the misses are the query's best matches, not
 near-ties. A 64-byte scan signature was measured as a cheaper layout and
 returned 0-1 of 10, so compact codes are not the answer either.
 
-The structure that fits both is a graph index (HNSW) over the same quantised
-vectors: a few thousand distance comparisons per query, about a megabyte, at
-recall near 1.0. It is a new table (`clip_graph`), a build step next to
-`clip-index`, and its own item. Until then smart search keeps eight probes, which
-is what the latency budget allows, and `docs/ml-parity.md` carries the numbers.
+**The graph was built and measured, and it does not ship.** `clip_graph` and
+`piclite clip-graph` are in the tree (tested), but building it is a measured
+regression: 0.27-0.45 MB and 477-797 comparisons per query — the latency story
+the budget wanted — for 3.6 of 10 exact neighbours, against the bucket index's
+5.0. Even the two-layer version with exact rescoring cannot beat int8 precision:
+cosine gaps inside the top-10 are ~0.001 and int8 quantisation is 0.008, so no
+structure built on these codes nominates the true top-10 reliably. Do not run
+`clip-graph` on a deployment until the next section's decision is taken.
+
+What is left, measured: scanning the **112 MB int8 matrix held resident** with
+exact rescoring of the top 128 reaches the bar (~150 ms of CPU per query, no
+disk). That adds 112 MB to a service running at 186 MB of a 402 MB cap. It is a
+memory decision for the user, not an index parameter. `docs/ml-parity.md` carries
+the table.

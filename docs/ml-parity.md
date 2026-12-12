@@ -324,6 +324,50 @@ nearly so:
   return 6.4 of 10, which is not a trade worth making until the index family
   changes.
 
+### The graph index, measured: latency yes, recall no
+
+The bucket index was replaced in design by a navigable graph over the same int8
+vectors (`clip_graph`, built by `piclite clip-graph`). It was built and measured
+on a copy of the live index, on two cores, and **it does not ship**: it meets the
+query budgets comfortably and misses the recall bar by a wide margin.
+
+Build of 220,242 vectors, `m=8`, one sample layer of 1/8 the nodes:
+
+| variant | build | peak RSS | recall@10 (5 queries) |
+| --- | ---: | ---: | ---: |
+| flat graph, one entry point | 42 s | 345 MB | 1.6/10 |
+| flat graph, eight entry points | 94 s | 349 MB | 1.6/10 |
+| two layers (sample layer 1/8) | 103 s | 349 MB | 2.8/10 |
+| two layers + exact float32 rescoring | 103 s | 349 MB | **3.6/10** |
+| two layers in mean-centred space | 113 s | 492 MB | 1.0/10 |
+
+Per query the graph is what the latency budget asked for: **0.27-0.45 MB** read,
+**477-797** distance comparisons, p95 **24 ms** on the laptop against a 1.5 MB
+and few-thousand-comparison budget. It is 40x cheaper than a bucket probe and it
+is *less* accurate: the bucket index with exact rescoring returns 5.0 of 10.
+
+Two findings explain the failure, and they are the answer to "can this be tuned":
+
+- **The graph works when neighbours are separable.** The same code returns 10 of
+  10 on a synthetic library with cluster structure, and every node is reachable
+  from the entry (4,000 of 4,000). The diversity heuristic in
+  `clipGraphSelect` is what makes that true — keeping the eight *closest*
+  neighbours instead collapses the graph to 19 reachable nodes out of 4,000.
+- **On the real embeddings the neighbours are not separable at int8 precision.**
+  Cosine gaps inside the top-10 are about 0.001; int8 quantisation is 1/127 ≈
+  0.008. Even a full exhaustive int8 scan agrees with exact float32 on only 7-9
+  of 10, so no structure built on int8 codes — graph, IVF, or a scan — can
+  nominate the true top-10 reliably. The graph inherits that ceiling and adds
+  its own local-minimum loss on top.
+
+What that leaves as the cheapest configuration that *does* reach the bar, by the
+same measurements: an exhaustive scan of the **int8 matrix held resident** in the
+service (112 MB, 220k × 512 B) with exact rescoring of the top 128 candidates.
+That is ~150 ms of CPU per query and no disk read after warm-up, and the
+rescoring makes it exact among the candidates. The price is memory the service
+does not have today: it runs at 186 MB of a 402 MB cap, and this adds 112 MB.
+That is the trade to decide, not another index parameter.
+
 ## The gap that is left
 
 Three things, in the order they matter.
@@ -336,11 +380,13 @@ Three things, in the order they matter.
    both, compare: 0.999 is the bar), anything uploaded is embedded into the wrong
    space and slowly undoes this import. `docs/release-todo.md` §5 carries it.
 
-2. **The bucket index cannot be tuned into shape.** Measured above: 5.0 of 10
-   exact neighbours at eight probes, 7.6 at sixty-four, and 1-5 MB/s of disk for
-   the scan on the live host, which allows about 2-5 MB per query. A graph index
-   over the same vectors is the structure that fits both; that is its own item
-   and a schema addition.
+2. **Smart search cannot be both fast and accurate on this host.** The bucket
+   index returns 5.0 of 10 exact neighbours at 6-20 MB per query; the graph
+   returns 3.6 of 10 at 0.3 MB; neither reaches 8 of 10, and the int8 codes
+   themselves cap any structure at 7-9 of 10. The one configuration that reaches
+   the bar is an exhaustive scan of the 112 MB int8 matrix held resident plus
+   exact rescoring — ~150 ms of CPU per query, 112 MB of service memory. That is
+   a memory decision, not an index decision.
 
 3. **Cached query embeddings from the broken encoder.** `clip_text_embeddings`
    still holds every query it was asked before this work — 26 rows on this

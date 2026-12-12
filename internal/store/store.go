@@ -672,6 +672,18 @@ var schemaStatements = []string{
 		vector   BLOB NOT NULL,
 		PRIMARY KEY (owner_id, bucket, asset_id)
 	) WITHOUT ROWID`,
+	// clip_graph is the navigable graph smart search walks when one exists: the
+	// same quantised vectors as clip_index, one row per node, with its layer-0
+	// links. Both indexes stay in place so either can answer; see clipgraph.go.
+	`CREATE TABLE IF NOT EXISTS clip_graph (
+		owner_id TEXT NOT NULL,
+		level    INTEGER NOT NULL,
+		node     INTEGER NOT NULL,
+		asset_id TEXT NOT NULL,
+		links    BLOB NOT NULL,
+		vector   BLOB NOT NULL,
+		PRIMARY KEY (owner_id, level, node)
+	) WITHOUT ROWID`,
 	`CREATE TABLE IF NOT EXISTS clip_centroid (
 		bucket INTEGER PRIMARY KEY,
 		vector BLOB NOT NULL
