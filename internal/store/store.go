@@ -253,7 +253,13 @@ func fileDSN(dbPath string, cacheKiB int, writer bool) (string, error) {
 		"_pragma=cache_size(-" + strconv.Itoa(cacheKiB) + ")",
 	}
 	if writer {
+		// Every transaction on the writer is a write transaction started with
+		// BEGIN IMMEDIATE. A deferred one reads a snapshot first and then fails
+		// the upgrade with SQLITE_BUSY_SNAPSHOT (517) the moment another worker
+		// commits in between, and busy_timeout does not apply to that case: a
+		// job completion was being lost that way while the queue looked healthy.
 		pragmas = append(pragmas,
+			"_txlock=immediate",
 			"_pragma=journal_mode(WAL)",
 			"_pragma=synchronous(NORMAL)",
 			"_pragma=foreign_keys(1)",
