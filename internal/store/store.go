@@ -55,8 +55,9 @@ const timeLayout = "2006-01-02T15:04:05.000000000Z"
 
 // Store is a SQLite-backed PicLite database handle.
 type Store struct {
-	db         *sql.DB // the single writer connection
-	rdb        *sql.DB // bounded read pool; == db for in-memory databases
+	clipMat    *clipMatrixState // resident vector matrix, loaded on first search
+	db         *sql.DB          // the single writer connection
+	rdb        *sql.DB          // bounded read pool; == db for in-memory databases
 	path       string
 	bulkImport bool
 }
@@ -178,7 +179,10 @@ func Open(dbPath string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("store: ping sqlite: %w", err)
 	}
-	s := &Store{db: db, path: dbPath}
+	s := &Store{db: db, path: dbPath, clipMat: &clipMatrixState{
+		matrices: map[string]*clipMatrix{},
+		disabled: map[string]string{},
+	}}
 	if err := s.applyPragmas(); err != nil {
 		db.Close()
 		return nil, err

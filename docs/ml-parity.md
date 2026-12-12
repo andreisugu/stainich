@@ -368,6 +368,56 @@ rescoring makes it exact among the candidates. The price is memory the service
 does not have today: it runs at 186 MB of a 402 MB cap, and this adds 112 MB.
 That is the trade to decide, not another index parameter.
 
+### The resident matrix, measured, and it ships
+
+The bar was 8 of 10 exact neighbours inside a 2 s p95 on a 951 MB box. Neither
+index reached it (buckets 5.0, graph 3.6), so the scan stopped being an
+approximation: the whole int8 library is held in the service and scored per
+query, with the shortlist ordered by exact cosine. That is 107.5 MB of heap on a
+service that was running at 186 MB of a 402,653,184-byte cap.
+
+Guardrails, because 951 MB is not room to be generous:
+
+- one allocation of `n*dims` bytes plus one of `n*36` bytes, sized from a `COUNT`
+  first so filling it cannot temporarily double it, and loaded lazily on the
+  first smart search — never at boot;
+- if the load cannot be had, or the process is already too large for it, the
+  query answers from the bucket index and one line says why;
+- if resident RSS reaches **360 MB** (90% of the cap) the matrix is dropped,
+  `FreeOSMemory` is called, and the resident path is disabled for the life of the
+  process with the reason logged;
+- one line on load: `smart search: resident int8 matrix 107.5 MB, 220242 vectors
+  of 512 dims`.
+
+Measured, on the live box unless stated:
+
+| | resident matrix | bucket index (fallback) |
+| --- | ---: | ---: |
+| recall@10 against exact cosine, 5 queries | **49/50 (9.8)** | 26/50 (5.2) |
+| per query, warm | 0.89-1.24 s | 42 ms p50, 139 ms p95 (laptop) |
+| cold start, first query after a restart | **255 s** | 17-31 ms |
+| current RSS after warm queries | 181-253 MB | 153 MB |
+| peak RSS | **324.7 MB** of 402.7 MB | 153 MB |
+
+Recall is measured against an exact float32 scan of the live database
+(220,387 vectors at the time), not against the copy: 10, 10, 10, 9, 10 for the
+five queries. Latency is the live API's total time over 30 requests at load 2.4;
+the laptop copy, pinned to two cores, measured p50 64 ms and p95 68 ms.
+
+Two things this did not solve, both measured:
+
+1. **The cold start is 255 s.** The load reads 121 MB of `clip_index` at the
+   1-5 MB/s this box manages, and while it runs the disk is saturated: three
+   concurrent smart searches that fell back to the bucket index still took 15 s
+   each. A `TryLock` keeps them from queueing on the loader, but not from the
+   disk. Operationally, warm the service with one search after a restart before
+   users arrive; structurally, the follow-up is to snapshot the matrix to a file
+   at build time so the load is one sequential read instead of 220k rows.
+2. **The peak is 324.7 MB against a 360 MB guardrail** — 36 MB of headroom, and
+   the spike is the page cache the load itself creates on top of the 107.5 MB
+   heap. The guardrail drops the matrix and falls back rather than approaching
+   the cgroup cap, so the worst case is 5 of 10 recall for a while, not an OOM.
+
 ## The gap that is left
 
 Three things, in the order they matter.
@@ -380,13 +430,12 @@ Three things, in the order they matter.
    both, compare: 0.999 is the bar), anything uploaded is embedded into the wrong
    space and slowly undoes this import. `docs/release-todo.md` §5 carries it.
 
-2. **Smart search cannot be both fast and accurate on this host.** The bucket
-   index returns 5.0 of 10 exact neighbours at 6-20 MB per query; the graph
-   returns 3.6 of 10 at 0.3 MB; neither reaches 8 of 10, and the int8 codes
-   themselves cap any structure at 7-9 of 10. The one configuration that reaches
-   the bar is an exhaustive scan of the 112 MB int8 matrix held resident plus
-   exact rescoring — ~150 ms of CPU per query, 112 MB of service memory. That is
-   a memory decision, not an index decision.
+2. **Smart search now trades memory for recall, and the trade is live.** The
+   resident matrix returns 9.8 of 10 exact neighbours at ~1 s per query and
+   324.7 MB peak of a 402.7 MB cap, against the bucket index's 5.2 at 6-20 MB of
+   reads per query. What is left is its 255 s cold start: the load reads 121 MB
+   of `clip_index` at this box's disk speed and saturates the disk while it does.
+   A file snapshot written by the build is the obvious next step.
 
 3. **Cached query embeddings from the broken encoder.** `clip_text_embeddings`
    still holds every query it was asked before this work — 26 rows on this

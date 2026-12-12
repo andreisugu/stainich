@@ -388,9 +388,16 @@ func (s *Store) SmartSearch(ownerID string, textEmbedding []float32, limit int) 
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
+	// The resident matrix scores every vector in memory and orders the shortlist
+	// by exact cosine: the only path measured to reach 8 of 10 exact neighbours.
+	// It is a memory trade with guardrails, and it reports false when it cannot
+	// or must not be kept (clipmatrix.go).
+	if ids, ok := s.SmartSearchResident(ownerID, textEmbedding, limit); ok && len(ids) > 0 {
+		return ids, nil
+	}
 	// The graph answers a query by walking from neighbour to neighbour: a few
-	// hundred rows instead of the megabytes a bucket probe reads, and it does
-	// not depend on the centroid structure these embeddings defeat.
+	// hundred rows instead of the megabytes a bucket probe reads, though on these
+	// embeddings it returns fewer exact neighbours than the buckets do.
 	if ids, ok, err := s.SmartSearchGraph(ownerID, textEmbedding, limit); err == nil && ok && len(ids) > 0 {
 		return ids, nil
 	}
