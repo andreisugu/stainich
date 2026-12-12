@@ -290,3 +290,32 @@ func TestJobDepthCountsExpiredLeaseAsAvailable(t *testing.T) {
 		t.Fatalf("expired lease: queued=%d claimed=%d, want 1/0", depths[0].Queued, depths[0].Claimed)
 	}
 }
+
+// An empty result used to be accepted and the job marked done, which lost the
+// work silently: no row written, nothing retried, and the asset stayed without
+// an embedding while the queue looked drained.
+func TestCompleteJobRefusesAnEmptyResult(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+	_, asset := newJobTestAsset(t, s)
+
+	if err := s.EnqueueJob("clip", asset.ID); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	claimed, err := s.ClaimJobs("worker-a", []string{"clip"}, 10, 30)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("claim: %v (%d jobs)", err, len(claimed))
+	}
+	job := claimed[0]
+
+	if err := s.CompleteJob(job.ID, "worker-a", job.ClaimToken, ""); err == nil {
+		t.Fatal("completing a clip job with an empty result was accepted")
+	}
+	stored, err := s.GetJob(job.ID)
+	if err != nil || stored == nil {
+		t.Fatalf("read job: %v", err)
+	}
+	if stored.Status != "claimed" {
+		t.Fatalf("job status = %q after a refused empty result, want claimed so the lease retries it", stored.Status)
+	}
+}

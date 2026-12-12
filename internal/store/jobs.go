@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -197,6 +198,13 @@ func (s *Store) CompleteJob(id, workerID, claimToken, result string) error {
 	}
 	if status != "claimed" || claimedBy != workerID || leaseID != claimToken {
 		return ErrClaimLost
+	}
+	// These jobs exist to produce a result. An empty one used to be accepted and
+	// the job marked done, which lost the work silently: the asset never got its
+	// row and the queue never retried. Refuse it instead; the claim stands, so
+	// the lease expires and the job is handed out again.
+	if strings.TrimSpace(result) == "" && jobNeedsResult(jobType) {
+		return fmt.Errorf("store: %s job returned an empty result", jobType)
 	}
 	if applied == 0 && jobType == "face" && result != "" {
 		if err := s.applyFaceResult(tx, assetID, result); err != nil {
@@ -483,4 +491,13 @@ func (s *Store) JobDepths(only string) ([]JobDepth, error) {
 		out = append(out, d)
 	}
 	return out, rows.Err()
+}
+
+// jobNeedsResult reports whether a job type is meaningless without a result.
+func jobNeedsResult(jobType string) bool {
+	switch jobType {
+	case "clip", "ocr", "face", "face-embed", "clip-text":
+		return true
+	}
+	return false
 }
