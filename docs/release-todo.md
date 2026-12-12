@@ -164,3 +164,20 @@ Fixing it is its own item and needs, in this order:
 3. `DELETE FROM clip_text_embeddings` and re-run `piclite clip-index` once the
    worker answers with the right model, so stale query vectors and stale
    quantised rows cannot outlive the fix.
+
+## 6. Smart search: the bucket index needs replacing (decision pending)
+
+Measured 2026-12-12, on a copy of the live index: an eight-probe query reads
+1.9-19.9 MB of 512-byte quantised vectors and returns 5.0 of the 10 exact
+neighbours; sixty-four probes reads 57-76 MB and returns 7.6. The live host
+moves 1-5 MB/s for that access pattern under load, so a 2 s p95 allows about
+2-5 MB per query. Recall 8/10 and a 2 s p95 are therefore not reachable by
+tuning this structure, and the misses are the query's best matches, not
+near-ties. A 64-byte scan signature was measured as a cheaper layout and
+returned 0-1 of 10, so compact codes are not the answer either.
+
+The structure that fits both is a graph index (HNSW) over the same quantised
+vectors: a few thousand distance comparisons per query, about a megabyte, at
+recall near 1.0. It is a new table (`clip_graph`), a build step next to
+`clip-index`, and its own item. Until then smart search keeps eight probes, which
+is what the latency budget allows, and `docs/ml-parity.md` carries the numbers.

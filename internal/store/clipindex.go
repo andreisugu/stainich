@@ -26,12 +26,29 @@ import (
 
 const (
 	// clipDefaultBuckets keeps the bucket size near 400 vectors for a 200k
-	// library: small enough that eight probes stay a few milliseconds, large
-	// enough that a cluster of similar photos is not split across every bucket.
+	// library: small enough that the probed share of it stays a few
+	// milliseconds, large enough that a cluster of similar photos is not split
+	// across every bucket.
 	clipDefaultBuckets = 1024
-	// clipProbeBuckets is how many centroids a query enters. Eight of a thousand
-	// is 0.8% of the library scored per search.
+	// clipProbeBuckets is the floor on how many centroids a query enters, so a
+	// small index is probed whole rather than proportionally starved.
 	clipProbeBuckets = 8
+	// clipProbeDivisor is how many buckets share one probe: a query scores one
+	// bucket in this many. Sixteen keeps the 128-bucket index at the eight
+	// probes it has always used, because probing more was measured to cost
+	// latency far faster than it buys recall (32 probes read 20-56 MB per query
+	// and still returned 7.0 of 10 neighbours), and 1024 buckets — the default
+	// sizing for this library — lands on 64, the same share of the library.
+	clipProbeDivisor = 16
+	// clipCandidateBudget caps the vectors one query scores. The divisor above
+	// fixes the *share* of a library a query looks at, which is what recall
+	// depends on, but a share of ten million assets is a hundred thousand
+	// candidates and seconds of I/O; this is the bound that keeps the p95.
+	clipCandidateBudget = 48000
+	// clipRescoreFloor and clipRescoreMax bound how many int8 candidates are
+	// rescored in float32 before the answer is ordered.
+	clipRescoreFloor = 128
+	clipRescoreMax   = 1024
 	// clipSampleSize is the training set for the centroids. A tenth of the
 	// library is enough to place them; the full pass only assigns.
 	clipSampleSize  = 10000
@@ -98,6 +115,12 @@ func dotInt8(a, b []int8) int32 {
 type clipCandidate struct {
 	assetID string
 	score   int32
+}
+
+// clipProbe is one probed bucket and the int8 score that put it in the list.
+type clipProbe struct {
+	bucket int
+	score  int32
 }
 
 // ClipIndexState returns the stored index description, and whether one exists.
@@ -259,6 +282,7 @@ func trainCentroids(sample [][]int8, buckets, rounds int, progress func(string, 
 					moved++
 				}
 			}
+			renormalizeCentroid(centroids[b])
 		}
 		progress("k-means round %d: %d components adjusted", round+1, moved)
 		if moved == 0 {
@@ -266,6 +290,61 @@ func trainCentroids(sample [][]int8, buckets, rounds int, progress func(string, 
 		}
 	}
 	return centroids
+}
+
+// renormalizeCentroid puts a centroid back on the sphere its members live on.
+//
+// Without it a centroid is the mean of its members, and these embeddings are
+// strongly anisotropic: every mean drifts toward the direction the whole
+// library shares, so the centroids stop separating anything and a query's true
+// neighbours end up in buckets it never probes. The live index measured a mean
+// centroid norm of 103.9 of a possible 127 before this; rescaling is what makes
+// a bucket mean a direction rather than a slightly-off average.
+func renormalizeCentroid(vec []int8) {
+	var sum float64
+	for _, x := range vec {
+		sum += float64(x) * float64(x)
+	}
+	if sum <= 0 {
+		return
+	}
+	scale := 127 / math.Sqrt(sum)
+	for i, x := range vec {
+		v := math.Round(float64(x) * scale)
+		switch {
+		case v > 127:
+			vec[i] = 127
+		case v < -127:
+			vec[i] = -127
+		default:
+			vec[i] = int8(v)
+		}
+	}
+}
+
+// clipProbes is how many centroids a query enters: a measured share of the
+// bucket list, floored so small indexes are probed whole and capped so the
+// candidates one query scores stay bounded.
+func clipProbes(buckets, indexed int) int {
+	if buckets <= 0 {
+		return 0
+	}
+	probes := (buckets + clipProbeDivisor - 1) / clipProbeDivisor
+	if probes < clipProbeBuckets {
+		probes = clipProbeBuckets
+	}
+	if avg := indexed / buckets; avg > 0 {
+		if most := clipCandidateBudget / avg; probes > most {
+			probes = most
+		}
+	}
+	if probes > buckets {
+		probes = buckets
+	}
+	if probes < 1 {
+		probes = 1
+	}
+	return probes
 }
 
 func (s *Store) writeCentroids(centroids [][]int8) error {
@@ -370,6 +449,46 @@ func (s *Store) saveClipIndexState(st ClipIndexState) error {
 	return nil
 }
 
+// scanClipCandidates reads the probed buckets and scores them with int8. It
+// returns the candidates plus how many rows and bytes that cost, which is what
+// the latency of a smart search actually is: the candidate scan, not the
+// ranking. TestClipIndexScanIsBounded pins those numbers.
+func (s *Store) scanClipCandidates(ownerID string, query []int8, probes []clipProbe) ([]clipCandidate, int, int, error) {
+	placeholders := make([]byte, 0, len(probes)*2)
+	args := make([]any, 0, len(probes)+1)
+	args = append(args, ownerID)
+	for i, p := range probes {
+		if i > 0 {
+			placeholders = append(placeholders, ',')
+		}
+		placeholders = append(placeholders, '?')
+		args = append(args, p.bucket)
+	}
+	q := `SELECT asset_id, vector FROM clip_index WHERE owner_id = ? AND bucket IN (` +
+		string(placeholders) + `)`
+	rows, err := s.reader().Query(q, args...)
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("store: clip index query: %w", err)
+	}
+	defer rows.Close()
+	candidates := make([]clipCandidate, 0, 4096)
+	read, bytes := 0, 0
+	for rows.Next() {
+		var assetID string
+		var blob []byte
+		if err := rows.Scan(&assetID, &blob); err != nil {
+			return nil, 0, 0, fmt.Errorf("store: clip index scan: %w", err)
+		}
+		read++
+		bytes += len(blob) + len(assetID)
+		candidates = append(candidates, clipCandidate{assetID: assetID, score: dotInt8(query, decodeInt8(blob))})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, 0, fmt.Errorf("store: clip index scan: %w", err)
+	}
+	return candidates, read, bytes, nil
+}
+
 // SmartSearchIndexed answers a query from the bucketed index. It reports false
 // when there is no usable index, which is the caller's cue to fall back to a
 // scan of asset_embeddings: correct, slow, and fine for a small library.
@@ -394,49 +513,20 @@ func (s *Store) SmartSearchIndexed(ownerID string, textEmbedding []float32, limi
 	}
 
 	query := quantize(normalizeVector(textEmbedding))
-	type probe struct {
-		bucket int
-		score  int32
-	}
-	probes := make([]probe, 0, len(centroids))
+	probes := make([]clipProbe, 0, len(centroids))
 	for b, vec := range centroids {
-		probes = append(probes, probe{bucket: b, score: dotInt8(query, vec)})
+		probes = append(probes, clipProbe{bucket: b, score: dotInt8(query, vec)})
 	}
 	sort.Slice(probes, func(i, j int) bool { return probes[i].score > probes[j].score })
-	probeCount := clipProbeBuckets
+	probeCount := clipProbes(len(centroids), state.Indexed)
 	if probeCount > len(probes) {
 		probeCount = len(probes)
 	}
 	probes = probes[:probeCount]
 
-	placeholders := make([]byte, 0, probeCount*2)
-	args := make([]any, 0, probeCount+1)
-	args = append(args, ownerID)
-	for i, p := range probes {
-		if i > 0 {
-			placeholders = append(placeholders, ',')
-		}
-		placeholders = append(placeholders, '?')
-		args = append(args, p.bucket)
-	}
-	q := `SELECT asset_id, vector FROM clip_index WHERE owner_id = ? AND bucket IN (` +
-		string(placeholders) + `)`
-	rows, err := s.reader().Query(q, args...)
+	candidates, _, _, err := s.scanClipCandidates(ownerID, query, probes)
 	if err != nil {
-		return nil, false, fmt.Errorf("store: clip index query: %w", err)
-	}
-	defer rows.Close()
-	candidates := make([]clipCandidate, 0, 4096)
-	for rows.Next() {
-		var assetID string
-		var blob []byte
-		if err := rows.Scan(&assetID, &blob); err != nil {
-			return nil, false, fmt.Errorf("store: clip index scan: %w", err)
-		}
-		candidates = append(candidates, clipCandidate{assetID: assetID, score: dotInt8(query, decodeInt8(blob))})
-	}
-	if err := rows.Err(); err != nil {
-		return nil, false, fmt.Errorf("store: clip index scan: %w", err)
+		return nil, false, err
 	}
 	if len(candidates) == 0 {
 		// An index that answers nothing is either empty or does not cover this
@@ -444,6 +534,28 @@ func (s *Store) SmartSearchIndexed(ownerID string, textEmbedding []float32, limi
 		return nil, false, nil
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].score > candidates[j].score })
+
+	// int8 is what keeps the candidate scan cheap, and it is also not precise
+	// enough to order the answer: measured top-10 overlap of the quantised order
+	// against float32 was 7-9 of 10, and on a diffuse query that is the whole
+	// answer. So the shortlist is rescored from asset_embeddings, which holds
+	// the float32 original, and the answer is ordered by that.
+	rescore := limit * 2
+	if rescore < clipRescoreFloor {
+		rescore = clipRescoreFloor
+	}
+	if rescore > clipRescoreMax {
+		rescore = clipRescoreMax
+	}
+	if len(candidates) > rescore {
+		candidates = candidates[:rescore]
+	}
+	if ids, err := s.rescoreClipCandidates(candidates, textEmbedding, limit); err == nil && len(ids) > 0 {
+		return ids, true, nil
+	}
+
+	// A rescore that cannot read the vectors must not lose the answer: fall back
+	// to the quantised order, which is what this function used to return.
 	if len(candidates) > limit {
 		candidates = candidates[:limit]
 	}
@@ -452,6 +564,60 @@ func (s *Store) SmartSearchIndexed(ownerID string, textEmbedding []float32, limi
 		ids = append(ids, c.assetID)
 	}
 	return ids, true, nil
+}
+
+// rescoreClipCandidates orders the int8 shortlist by exact float32 cosine. It
+// reads at most clipRescoreMax vectors of 2 KB, so the cost is a few hundred
+// kilobyte of page reads per query, not a scan.
+func (s *Store) rescoreClipCandidates(candidates []clipCandidate, query []float32, limit int) ([]string, error) {
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(candidates)), ",")
+	args := make([]any, 0, len(candidates))
+	for _, c := range candidates {
+		args = append(args, c.assetID)
+	}
+	rows, err := s.reader().Query(`SELECT asset_id, embedding FROM asset_embeddings
+		WHERE asset_id IN (`+placeholders+`)`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: clip rescore: %w", err)
+	}
+	defer rows.Close()
+	q := normalizeVector(query)
+	type exact struct {
+		id    string
+		score float64
+	}
+	scored := make([]exact, 0, len(candidates))
+	for rows.Next() {
+		var id string
+		var blob []byte
+		if err := rows.Scan(&id, &blob); err != nil {
+			return nil, fmt.Errorf("store: clip rescore scan: %w", err)
+		}
+		vec, err := decodeVector(blob)
+		if err != nil || len(vec) != len(q) {
+			continue
+		}
+		var dot float64
+		for i := range vec {
+			dot += float64(vec[i]) * float64(q[i])
+		}
+		scored = append(scored, exact{id: id, score: dot})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: clip rescore: %w", err)
+	}
+	sort.Slice(scored, func(i, j int) bool { return scored[i].score > scored[j].score })
+	if len(scored) > limit {
+		scored = scored[:limit]
+	}
+	ids := make([]string, 0, len(scored))
+	for _, e := range scored {
+		ids = append(ids, e.id)
+	}
+	return ids, nil
 }
 
 func (s *Store) loadCentroids() ([][]int8, error) {

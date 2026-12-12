@@ -261,27 +261,68 @@ embedding path. And the vectors themselves are Immich's, not approximations of
 them: three sampled checksums, our stored blob against the original pgvector
 text, cosine **1.000000** each.
 
-### What the first table means (the next item)
+### Why the first table is short, and what a query costs
 
-The live path loses most of the true top-10, and it is not the vectors. Three
-measurements, all on the same three queries:
+Two more measurements decide what can be done about it, and both were taken on
+a copy of the live index on a laptop (2 cores, warm page cache) rather than on
+the server, because the server was too loaded to measure anything on it.
 
-| Diagnosis | sunset | food | smiling |
-| --- | ---: | ---: | ---: |
-| int8-quantised exact top-10 vs float32 exact top-10 | 9 / 10 | 8 / 10 | 7 / 10 |
-| the exact top-10 sitting in a bucket the query did not probe | 8 / 10 | 2 / 10 | 9 / 10 |
-| cosine at rank 1 / 10 / 100 | .2938 /.2739 /.2540 | .2977 /.2868 /.2741 | .3135 /.3011 /.2911 |
+**A query is I/O, not arithmetic.** The three phases of a smart search, at the
+five queries, per query:
 
-Quantisation is a small cost. Bucket recall is the whole loss: the true
-neighbours are not in the 8 of 128 buckets the query enters — 6.25% of the
-library. That is not surprising in hindsight. CLIP image embeddings are
-strongly anisotropic (a large shared component), so centroid distance barely
-separates them and the eight nearest centroids are close to arbitrary. IVF on
-this data needs mean-centred (residual) indexing, or far more probes, or exact
-rescoring of the candidates. All three are serving-path changes and are not part
-of this item; the honest statement today is that smart search ranks CLIP-space
-vectors approximately, where before it ranked vectors from a different space at
-all.
+| probes | candidates | bytes read | read | int8 score | float32 rescore | total p95 | recall |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 3.8k-39.7k | 1.9-19.9 MB | 5-46 ms | 3-23 ms | 2 ms | 94 ms | 5.0/10 |
+| 16 | 6.7k-83.7k | 3.4-41.9 MB | 12-84 ms | 6-40 ms | 2 ms | 226 ms | 6.4/10 |
+| 32 | 38.5k-111k | 19.2-55.7 MB | 72-137 ms | 37-67 ms | 2 ms | 352 ms | 7.0/10 |
+| 64 | 114k-153k | 57-76 MB | 252-269 ms | 129-130 ms | 3 ms | 470 ms | 7.6/10 |
+
+The scan is 90% of the time and it reads 512 B per candidate. On this laptop it
+is fast because the bytes come from RAM. On the server, the same query at eight
+probes — 19.9 MB for "a dog" — took 3.9-7.9 s while quiet, and at sixteen probes
+(32 MB) it exceeded 35 s at load 5: an effective **1-5 MB/s for this access
+pattern**, against a 2 s p95 budget. A query may therefore read about **2-5 MB**,
+and eight probes of 128 buckets already reads more than that for four of the
+five queries.
+
+**The recall bar is out of reach at any affordable coverage.** The rows above are
+with renormalised centroids, i.e. already the better half of this item: even at
+64 probes — half the library, 57-76 MB per query — the index returns 7.6 of the
+10 exact neighbours. The misses are not near-ties that a flat score distribution
+would excuse: at eight probes the missed neighbours hold exact ranks 1, 1, 2, 2,
+3, 3, 3, 4…, meaning the query's *best* match is in a bucket the search never
+entered. Bucket IVF on these embeddings does not just lose the tail, it loses
+the head.
+
+**A compact scan code does not rescue it either.** The obvious way to read fewer
+bytes — a 64-byte random-projection signature per candidate, scanned first and
+rescaled with float32 — was measured at the same probe counts: 0/50, 0/50 and
+1/50 recall@10 at 8, 16 and 32 probes. Sixty-four int8 dimensions of a 512-dim
+CLIP vector cannot separate neighbours whose cosine differs in the third decimal,
+and the candidate pool it then rescales is the wrong 128.
+
+So the honest statement is that **no parameter of this index meets both bars**:
+eight probes reads 6 MB-20 MB and returns 5 of 10, and the coverage that returns
+8 of 10 reads 4-14x the latency budget. Fixing it needs a different index
+family — a graph index (HNSW) over the same int8 vectors would answer in a few
+thousand candidate comparisons, i.e. about a megabyte, at recall near 1.0 — which
+is a schema addition (`clip_graph`) and its own item, not a constant.
+
+What was kept from this investigation, because both are free at query time or
+nearly so:
+
+- **renormalised centroids** (spherical k-means): the live centroids measured a
+  mean norm of 103.9 of 127, every bucket mean drifted toward the direction the
+  whole library shares. Renormalising them lifted recall at eight probes from
+  4.2 to 5.0 of 10 with no change to the bytes read, and costs one 512-element
+  pass per centroid per k-means round at build time.
+- **exact float32 rescoring of the shortlist**: the quantised order agreed with
+  float32 on only 7-9 of 10, and the answer users see is the order. It reads at
+  most 128 vectors of 2 KB, 2 ms on the laptop.
+- **the probe budget stays at eight** (sixteen on a 1024-bucket index, the same
+  share of the library). Raising it was measured to cost 14-42 MB per query and
+  return 6.4 of 10, which is not a trade worth making until the index family
+  changes.
 
 ## The gap that is left
 
@@ -295,11 +336,11 @@ Three things, in the order they matter.
    both, compare: 0.999 is the bar), anything uploaded is embedded into the wrong
    space and slowly undoes this import. `docs/release-todo.md` §5 carries it.
 
-2. **The bucket index's recall.** Measured above: 2/10, 7/10, 1/10 against exact
-   cosine. The importer and the rebuild made the vectors right; the index still
-   answers approximately, and on this distribution it answers poorly. This is a
-   serving-path change — residual/mean-centred centroids, more probes, or exact
-   rescoring — and needs its own measurement of latency against recall.
+2. **The bucket index cannot be tuned into shape.** Measured above: 5.0 of 10
+   exact neighbours at eight probes, 7.6 at sixty-four, and 1-5 MB/s of disk for
+   the scan on the live host, which allows about 2-5 MB per query. A graph index
+   over the same vectors is the structure that fits both; that is its own item
+   and a schema addition.
 
 3. **Cached query embeddings from the broken encoder.** `clip_text_embeddings`
    still holds every query it was asked before this work — 26 rows on this
