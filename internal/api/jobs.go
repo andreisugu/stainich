@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"slices"
 	"strings"
@@ -92,6 +93,10 @@ func (h *Handler) handleJobResult(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		// The generic 400 hid a real cause for a whole night: log it, so a
+		// rejected result names its reason in the journal instead of only in
+		// the worker's stderr.
+		log.Printf("jobs: complete %s (%s) rejected: %v", r.PathValue("id"), req.WorkerID, err)
 		writeError(w, http.StatusBadRequest, "could not complete job")
 		return
 	}
