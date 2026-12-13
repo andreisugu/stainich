@@ -321,6 +321,72 @@ both to the first `{"res":"pong"}`, `NRestarts=0`, no failed units; twenty
 minutes later the unit read `MemoryCurrent=143,179,776` with `VmRSS` 28,968 kB
 against a `MemoryMax` of 402,653,184.
 
+## `POST /api/assets`: answer before decoding, and stop walking the library
+
+A phone backing up a first batch posts four photos at once and gives the request
+60 seconds. The handler rendered a thumbnail inline before it stored the
+original, and that decode queued behind the one process-wide decode slot the
+grid and the OCR workers share: under a 15% CPU quota with an OCR worker
+churning, the upload never reached its turn and the client timed out. The handler
+now stores the original and answers `201` — `ProbeHeader` had already answered
+width, height, orientation and the EXIF fields from the 64 KiB header in under a
+millisecond — and the first `GET /api/assets/{id}/thumbnail` renders, caches and
+records the thumbhash, the dimensions and the perceptual hash in one pass. The
+People tab crops its avatar from that tile, so it renders the tile itself when
+nobody has opened the photo yet, instead of answering the avatar URL with an
+uncropped one the client then keeps for a day.
+
+Two lookups on the same request were planned badly. `ANALYZE` on the live
+database records `idx_assets_device` as `221314 110657 44263` — 44,263 assets per
+`(owner_id, device_id)` pair, because the imported photographs share one empty
+device id — so a seek on `device_id IN (…)` looked no cheaper than walking the
+owner's dated timeline index. `FindScannerCandidates` read all 221k assets,
+checked name and size per row and sorted the matches in a temp B-tree. Measured
+on the live file, read-only, warm:
+
+| Statement | Plan | Before | After |
+|---|---|---|---|
+| `FindScannerCandidates` | timeline scan + temp B-tree → `idx_assets_device` | 1,225 ms | 0.08 ms |
+| `GetAssetByChecksum` | `idx_assets_checksum` | 0.02 ms | 0.02 ms |
+
+`GetAssetByChecksum` already landed on `idx_assets_checksum` on this database,
+whose `sqlite_stat1` calls it perfectly selective; it names the same index anyway,
+because a fresh or small database makes the planner reach for the dated timeline
+index and read the library three times per upload — it runs for the header
+checksum, the body checksum and the post-upsert repair.
+
+`ClaimJobs` builds its statement through `claimJobsSQL` so the plan test can
+explain it, and a claim with no type list now walks `idx_jobs_queued` instead of
+letting `idx_jobs_claim` order 54,894 queued rows into a temp B-tree inside the
+writer transaction.
+
+`TestUploadAndHotPathQueryPlans` seeds that skew (500 assets sharing one device
+id plus three scanner rows), runs `ANALYZE`, and pins the plan of every statement
+above together with `DuplicateGroups`, `RepresentativeCityAsset`,
+`GetDistinctCities` and `AssetsInFolder`. `scripts/smoke-live.sh` is the live
+counterpart.
+
+One run of it through the deployment's public edge, upload budget 10 s:
+
+| Step | Latency |
+|---|---|
+| `GET /api/server/ping` | 138 ms |
+| `POST /api/auth/login` | 296 ms |
+| `POST /api/sync/stream` (31 types) | 108 ms, `SyncCompleteV1` received |
+| `POST /api/assets` (single, 961 bytes) | 1,213 ms |
+| `GET /api/assets/{id}/thumbnail` (first render) | 170 ms |
+| `GET /api/assets/{id}/original` (sha256 matched) | 159 ms |
+| `POST /api/assets` (burst of 4, parallel) | all `201`, slowest 879 ms, 880 ms wall |
+| `DELETE /api/assets` (5 ids, forced) | 3,380 ms |
+
+The burst is the point: four parallel uploads finished in the wall time of one,
+where before they serialised behind the decode slot.
+
+No migration, no new index, no new dependency. `CPUQuota` went from 15% to 60%
+with `Nice=5`; restart readiness measured 1,114 ms to the first `{"res":"pong"}`,
+`NRestarts=0`, no failed units, `MemoryCurrent=208,453,632` with `VmRSS`
+33,508 kB against a `MemoryMax` of 402,653,184.
+
 ## Re-measuring
 
 ```sh
@@ -349,7 +415,17 @@ PY
 go test ./internal/api -run TestQueueEndpointsScanJobsOnce -v
 go test ./internal/store -run 'TestCityCounts|TestGetDistinctCities' -v
 go test ./internal/store -run TestQueueCounts -bench 'QueueCounts|StatisticsPerType' -benchtime 5x
+
+# the live upload path end to end: ping, version, login, the sync stream, one
+# upload with its thumbnail and original round-trip, a parallel burst, cleanup
+STAINICH_URL=${STAINICH_URL:?} STAINICH_TEST_EMAIL=scratch@example.invalid \
+  STAINICH_TEST_PASS_FILE=$HOME/.config/stainich/scratch.pass \
+  STAINICH_BURST=4 ./scripts/smoke-live.sh
 ```
+
+The scanner lookup above is one `EXPLAIN QUERY PLAN` plus one timed `SELECT` on
+the live file; the plain statement and the `INDEXED BY idx_assets_device` one the
+server issues differ by three orders of magnitude, which is the whole fix.
 
 ## Not fixed here, on purpose
 
