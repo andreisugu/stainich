@@ -235,7 +235,7 @@ substitute for trying your app version against your deployment.
 
 **One binary, no sidecars.** `CGO_ENABLED=0 go build` produces a static binary.
 The optional video-thumbnail decoder is opt-in: `go build -tags vthumb` adds
-about 0.7 MiB (741,376 bytes measured) and the `gen2brain/h264` + `demux`
+about 0.7 MiB (749,568 bytes measured) and the `gen2brain/h264` + `demux`
 modules. It carries an H.264 patent caveat, which is why it is not in the
 default build; run `go mod tidy` with `GOFLAGS=-tags=vthumb` or the modules are
 pruned again. The Makefile adds `-trimpath -ldflags="-s -w"`. With those flags
