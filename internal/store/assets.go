@@ -1685,18 +1685,34 @@ func mapMarkersQuery(ownerID string, isFav *bool) (string, []any) {
 // empty, Exif carries the location and SizeBytes carries the asset count, which
 // is all /api/search/cities needs without a dedicated model.
 //
-// Only about 6% of a library carries a city, so the scan starts from the city
-// entries in asset_exif (idx_asset_exif_city) and probes assets for ownership.
-// The CROSS JOIN pins that loop order: left to itself the planner walks all
-// 221k assets and probes exif per row, which measured 10 s against 0.3 s here.
-// idx_assets_id_owner_live keeps the ownership probe index-only.
+// The counts come from asset_city_counts: the query this replaced grouped a
+// CROSS JOIN of asset_exif and the 221k-row assets table every cold start, which
+// measured 9.5 s for /api/search/cities and 42 s for /api/search/explore, which
+// runs it once more per place name it renders. The aggregate answers the same
+// question as a primary-key prefix scan of a few dozen rows.
+//
+// The aggregate also keeps the locked folder out of the place browser, which the
+// old join did not: locked assets contributed their cities to cities, places and
+// explore, so the app revealed that they existed and roughly where they were
+// taken without ever listing them.
+// distinctCitiesSQL answers the place browser from asset_city_counts. Named so
+// the plan test explains exactly the statement the browser runs.
+const distinctCitiesSQL = `SELECT city, state, country, SUM(count)
+	FROM asset_city_counts
+	WHERE owner_id = ? AND trashed = 0 AND visibility <> 'locked'
+	GROUP BY city, state, country
+	ORDER BY SUM(count) DESC, city ASC`
+
+// suggestionCitiesSQL is the same question for the search box: one entry per
+// city name rather than per (city, state, country) triple.
+const suggestionCitiesSQL = `SELECT city
+	FROM asset_city_counts
+	WHERE owner_id = ? AND trashed = 0 AND visibility <> 'locked' AND city <> ''
+	GROUP BY city
+	ORDER BY SUM(count) DESC, city ASC`
+
 func (s *Store) GetDistinctCities(ownerID string) ([]Asset, error) {
-	rows, err := s.reader().Query(`SELECT e.city, e.state, e.country, COUNT(*)
-		FROM asset_exif e CROSS JOIN assets a
-		WHERE a.id = e.asset_id AND e.city <> ''
-		  AND a.owner_id = ? AND a.deleted_at IS NULL
-		GROUP BY e.city, e.state, e.country
-		ORDER BY COUNT(*) DESC, e.city ASC`, ownerID)
+	rows, err := s.reader().Query(distinctCitiesSQL, ownerID)
 	if err != nil {
 		return nil, fmt.Errorf("store: distinct cities: %w", err)
 	}
@@ -1732,8 +1748,8 @@ func (s *Store) GetDistinctCities(ownerID string) ([]Asset, error) {
 // The cheap form of this question was QueryAssets with Size 0, which built a page
 // of 500 Asset structs and loaded 500 AssetExif structs to read three string
 // fields from each. Two small queries answer it instead: the city counts come
-// from asset_exif's city column, the camera names from the 500 most recent live
-// assets. Locked and trashed assets contribute nothing, as in every browse query.
+// from asset_city_counts, the camera names from the 500 most recent live assets.
+// Locked and trashed assets contribute nothing, as in every browse query.
 func (s *Store) SearchSuggestions(ownerID, needle string, limit int) ([]string, error) {
 	needle = strings.ToLower(strings.TrimSpace(needle))
 	seen := make(map[string]bool, 32)
@@ -1756,12 +1772,7 @@ func (s *Store) SearchSuggestions(ownerID, needle string, limit int) ([]string, 
 		return false
 	}
 
-	rows, err := s.reader().Query(`SELECT e.city
-		FROM asset_exif e CROSS JOIN assets a ON a.id = e.asset_id
-		WHERE e.city <> '' AND a.owner_id = ? AND a.deleted_at IS NULL
-		  AND a.visibility <> 'locked'
-		GROUP BY e.city
-		ORDER BY COUNT(*) DESC, e.city ASC`, ownerID)
+	rows, err := s.reader().Query(suggestionCitiesSQL, ownerID)
 	if err != nil {
 		return nil, fmt.Errorf("store: search suggestions city: %w", err)
 	}

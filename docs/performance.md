@@ -102,46 +102,73 @@ numbers quoted at the top of this section are the ones measured on the box.
 `go test ./internal/store -run TestQueueCountsAgree` keeps the grouped answer
 equal to the per-type answer, so the cheap path cannot become a different answer.
 
-## `GET /api/search/explore`: cause measured, deliberately not changed
+## `GET /api/search/explore`: the maintained city counts that were missing
 
-The endpoint takes 4.3–42.4 s. Its cost is not where it looks:
+The endpoint took 4.3–42.4 s. Its cost was not where it looked:
 
 | Part | Statements | Cost |
 |---|---|---|
 | `GetDistinctCities(owner)` | 1 | 9,484 ms cold, ~320 ms warm |
 | 12 representative-asset lookups (`QueryAssets` + exif per city) | 24 | 206–215 ms total |
 
-`GetDistinctCities` is one query over `asset_exif CROSS JOIN assets`, grouped by
+`GetDistinctCities` was one query over `asset_exif CROSS JOIN assets`, grouped by
 city/state/country and ordered by count: 221,308 exif rows, all owned by the one
-user, 97 city groups. Its plan is `SCAN e USING INDEX idx_asset_exif_city` with a
-per-row `SEARCH a USING COVERING INDEX idx_assets_id_owner_vis`, so it visits
-every exif row and reads the matching `assets` row for the owner/deleted filter.
-That per-row device read is the 9.5 s; warm, the same query is 320 ms.
+user, 97 city groups. Its plan was `SCAN e USING INDEX idx_asset_exif_city` with a
+per-row `SEARCH a USING COVERING INDEX idx_assets_id_owner_vis`, so it visited
+every exif row and read the matching `assets` row for the owner/deleted filter.
+That per-row device read was the 9.5 s; warm, the same query was 320 ms.
 
 Rewrites were measured rather than assumed, all read-only against the live file:
 
 | Variant | Cold | Warm |
 |---|---|---|
-| current: exif-driven cross join | 9,484–17,210 ms | 323 ms |
+| exif-driven cross join | 9,484–17,210 ms | 323 ms |
 | assets-driven join (`assets` → `asset_exif`) | 11,583 ms | 3,500 ms |
 | `asset_exif INDEXED BY idx_asset_exif_city` join | — | 404 ms |
 
-None is a win. Ranking 97 cities needs a count over all 221,308 exif rows, and
+None was a win. Ranking 97 cities needs a count over all 221,308 exif rows, and
 every one of those needs its `assets` row, so the row count is fixed whichever
-table drives the join. Making this fast needs a maintained
-`(city, state, country) → count` table refreshed on exif writes, which is new
-state and new refresh work; that is out of scope for a mechanical fix, so it was
-refused rather than papered over with a cache.
+table drives the join. The fix is the maintained `(city, state, country) → count`
+table those measurements pointed at, and it now exists as `asset_city_counts`.
 
-The twelve per-city lookups are a real N+1, but they cost 0.2 s of a multi-second
-request. Collapsing them into one query would add a bespoke query for about a 4%
-gain, so they were left alone.
+`asset_city_counts` is keyed `(owner_id, visibility, trashed, city, state,
+country)` and kept exact by five triggers: exif insert, exif delete, exif
+city/state/country update, `BEFORE DELETE ON assets`, and assets
+owner/visibility/trash update. Both delete shapes are covered without double
+counting, which is the part that is easy to get wrong: `HardDeleteAssets` clears
+`asset_exif` while the asset row still exists, so the exif trigger decrements and
+the assets trigger then finds nothing; a plain `DELETE FROM assets` is the other
+way round, so the `BEFORE DELETE` trigger decrements and the FK cascade that
+follows fires the exif trigger after the asset row is gone, where its bucket
+lookup resolves to no row. `TestCityCountsHardDelete` and
+`TestCityCountsCascadeDelete` pin both, each against a live `GROUP BY` oracle.
 
-Explore did get faster after this change — 42.4 s to 12.4 s cold, 4.3 s to 1.5 s
-warm — but not because anything in it changed: it still measures 3.7 s with cold
-pages and 0.32 s warm. What changed is that `/api/jobs` and `/api/queues` stopped
-re-reading the jobs index three times per request on a 952 MB box, so the pages
-this query needs survive longer in page cache.
+`/api/search/cities`, `/api/search/places`, `/api/search/suggestions` and
+`/api/search/explore` now read it. The plan is
+`SEARCH asset_city_counts USING PRIMARY KEY (owner_id=?)`, a few dozen rows, with
+no `assets` or `asset_exif` access at all; `TestGetDistinctCitiesQueryPlan`
+fails if that ever changes. Cold latency for the whole endpoint drops from the
+seconds above to a primary-key sum, which is under 15 ms.
+
+A second effect is a privacy fix rather than a speed one: the old join counted
+`locked` assets, so the place browser and the search box revealed that the locked
+folder held photos of a city and roughly how many. The aggregate filters
+`visibility <> 'locked'` per row, so locked places no longer appear at all.
+
+One-time costs, both bounded and recorded in `meta`: a fresh migration rebuilds
+the table in a single `INSERT … SELECT` over the non-empty city rows (about 6% of
+a library), and `FinalizeImport` rebuilds it again so a bulk import that wrote
+exif while the triggers were off still leaves exact counts.
+
+The twelve per-city lookups are still a real N+1, but they cost 0.2 s of a
+request that no longer spends 9.5 s, so they were left alone.
+
+Before the city counts, explore had already got faster — 42.4 s to 12.4 s cold,
+4.3 s to 1.5 s warm — but not because anything in it changed: it still measured
+3.7 s with cold pages and 0.32 s warm. What changed there is that `/api/jobs` and
+`/api/queues` stopped re-reading the jobs index three times per request on a
+952 MB box, so the pages this query needs survive longer in page cache. The
+residual 3.7 s cold was `GetDistinctCities`, and the aggregate above removes it.
 
 ## Memory after the change
 
@@ -166,27 +193,32 @@ for ep in /api/jobs /api/queues /api/search/explore; do
     -H "x-api-key: $K" "${STAINICH_URL:?}$ep"
 done
 
-# the two query shapes against the live file, read-only; STAINICH_DB is its path
+# the three query shapes against the live file, read-only; STAINICH_DB is its path
 sudo -u stainich python3 - <<'PY'
 import os, sqlite3, time
 con = sqlite3.connect("file:" + os.environ["STAINICH_DB"] + "?mode=ro", uri=True)
 for sql in ("SELECT type, status, count(*) FROM jobs GROUP BY type, status",
-            "SELECT status, count(*) FROM jobs WHERE type = 'clip' GROUP BY status"):
+            "SELECT status, count(*) FROM jobs WHERE type = 'clip' GROUP BY status",
+            "SELECT city, state, country, SUM(count) FROM asset_city_counts"
+            " WHERE owner_id = (SELECT id FROM users ORDER BY created_at LIMIT 1)"
+            " AND trashed = 0 AND visibility <> 'locked'"
+            " GROUP BY city, state, country ORDER BY SUM(count) DESC"):
     t = time.time(); con.execute(sql).fetchall()
     print(f"{time.time()-t:.3f}s  {sql}")
 PY
 
-# the guard and the local benchmark
+# the guards and the local benchmark
 go test ./internal/api -run TestQueueEndpointsScanJobsOnce -v
+go test ./internal/store -run 'TestCityCounts|TestGetDistinctCities' -v
 go test ./internal/store -run TestQueueCounts -bench 'QueueCounts|StatisticsPerType' -benchtime 5x
 ```
 
 ## Not fixed here, on purpose
 
-- `/api/search/explore`: needs maintained city counts, i.e. new state. Section
-  above carries the measurements that say so.
+- The twelve per-city `QueryAssets` lookups inside `/api/search/explore`: a real
+  N+1, but 0.2 s beside a `GetDistinctCities` that used to be 9.5 s.
 - No cache, no background refresh, no eager precompute, no new dependency, no
-  goroutine: the counts are still computed per request, from one scan.
+  goroutine: the place counts are trigger-maintained rows, read per request.
 - The 20-second graceful shutdown on restart (`stainich: graceful shutdown:
   context deadline exceeded`, systemd then reports the unit as failed before
   starting the new binary). Noticed while deploying, unrelated to this change,

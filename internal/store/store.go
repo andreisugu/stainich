@@ -39,6 +39,25 @@ const monthCountsMarker = "asset_month_counts_v1"
 // usageCountsMarker records that asset_usage_counts matches the assets table.
 const usageCountsMarker = "asset_usage_counts_v1"
 
+// cityCountsMarker records that asset_city_counts matches asset_exif ⋈ assets.
+const cityCountsMarker = "asset_city_counts_v1"
+
+// cityCountsRebuildSQL refills asset_city_counts from the two tables it
+// aggregates in one pass.
+//
+// Only about 6% of a library carries a city, so the join is driven from the few
+// thousand non-empty city rows rather than from the 221k assets, and the result
+// is one row per place instead of one per photo.
+const cityCountsRebuildSQL = `INSERT INTO asset_city_counts
+		(owner_id, visibility, trashed, city, state, country, count)
+	SELECT a.owner_id, a.visibility,
+		CASE WHEN a.deleted_at IS NULL THEN 0 ELSE 1 END,
+		e.city, e.state, e.country, COUNT(*)
+	FROM asset_exif e CROSS JOIN assets a ON a.id = e.asset_id
+	WHERE e.city <> ''
+	GROUP BY a.owner_id, a.visibility,
+		CASE WHEN a.deleted_at IS NULL THEN 0 ELSE 1 END, e.city, e.state, e.country`
+
 // usageCountsRebuildSQL refills asset_usage_counts from assets in one pass.
 //
 // The table is an aggregate, not a cache with a TTL: a full rebuild is what makes
@@ -203,6 +222,11 @@ func (s *Store) FinalizeImport() error {
 	// aggregate is rebuilt rather than trusted: every storage figure the app
 	// shows comes from asset_usage_counts.
 	if err := s.rebuildUsageCounts(); err != nil {
+		return err
+	}
+	// Same argument for the place aggregate: the import wrote asset_exif rows
+	// before the triggers accounted for them.
+	if err := s.rebuildCityCounts(); err != nil {
 		return err
 	}
 	return s.SetForeignKeys(true)
@@ -509,14 +533,11 @@ var schemaStatements = []string{
 	// same question and carries the sort columns behind it.
 	`CREATE INDEX IF NOT EXISTS idx_assets_owner_vis_del_mmdd ON assets(owner_id, visibility, deleted_at, substr(file_created_at, 6, 5), file_created_at DESC, id DESC)`,
 	`CREATE INDEX IF NOT EXISTS idx_assets_path_size ON assets(original_path, size_bytes)`,
-	// Place browsing starts from the handful of rows that carry a city and asks
-	// only for ownership, so the probe from asset_exif never has to open a
-	// 590 MB table page. See GetDistinctCities.
-	//
-	// The same index answers a full-text search. A text query yields an id set
-	// (30k ids for "screenshot", 139k for "img"), and without visibility and the
-	// date in the index every hit costs a table page: the count measured 35 s
-	// against 3 s covered, and a page 53 s against 2 s.
+	// The map pins the geotagged slice of the library and probes assets by id; a
+	// full-text search probes it the same way from its id set (30k ids for
+	// "screenshot", 139k for "img"). Ownership, visibility and the date are in
+	// the index, so a probe never opens a table page: without them the count
+	// measured 35 s against 3 s covered, and a page 53 s against 2 s.
 	`DROP INDEX IF EXISTS idx_assets_id_owner_live`,
 	`CREATE INDEX IF NOT EXISTS idx_assets_id_owner_vis
 		ON assets(id, owner_id, deleted_at, visibility, file_created_at)`,
@@ -954,6 +975,135 @@ var schemaStatements = []string{
 		ON CONFLICT(owner_id, visibility, trashed, type)
 		DO UPDATE SET count = count + 1, bytes = bytes + COALESCE(new.size_bytes, 0);
 	END`,
+	// asset_city_counts is the place browser's aggregate: one row per owner,
+	// visibility, trash state and (city, state, country). /api/search/explore,
+	// /api/search/cities, /api/search/places and /api/search/suggestions used to
+	// answer by grouping a CROSS JOIN of the 221k asset_exif and assets rows —
+	// 9.5 s to 42 s cold for a page built from a dozen place names. The table
+	// turns each of them into a primary-key prefix lookup of a few dozen rows.
+	//
+	// The triggers keep it exact across every insert, update, trash, restore,
+	// visibility change and delete, including the two delete shapes:
+	//
+	//   - HardDeleteAssets removes asset_exif before assets, so the exif trigger
+	//     decrements while the asset row still exists, and the BEFORE DELETE
+	//     trigger on assets then finds no exif row left.
+	//   - A direct DELETE FROM assets is the other way round: the BEFORE DELETE
+	//     trigger still sees the exif row and so does the decrement, and the FK
+	//     cascade that follows fires the exif trigger after the asset row is
+	//     gone, where its bucket lookup finds nothing. One decrement either way.
+	`CREATE TABLE IF NOT EXISTS asset_city_counts (
+		owner_id   TEXT NOT NULL,
+		visibility TEXT NOT NULL,
+		trashed    INTEGER NOT NULL,
+		city       TEXT NOT NULL,
+		state      TEXT NOT NULL,
+		country    TEXT NOT NULL,
+		count      INTEGER NOT NULL,
+		PRIMARY KEY (owner_id, visibility, trashed, city, state, country)
+	) WITHOUT ROWID`,
+	`CREATE TRIGGER IF NOT EXISTS asset_exif_city_insert AFTER INSERT ON asset_exif
+	WHEN new.city <> ''
+	BEGIN
+		INSERT INTO asset_city_counts (owner_id, visibility, trashed, city, state, country, count)
+		SELECT owner_id, visibility,
+			CASE WHEN deleted_at IS NULL THEN 0 ELSE 1 END,
+			new.city, new.state, new.country, 1
+		FROM assets WHERE id = new.asset_id
+		ON CONFLICT(owner_id, visibility, trashed, city, state, country)
+		DO UPDATE SET count = count + 1;
+	END`,
+	`CREATE TRIGGER IF NOT EXISTS asset_exif_city_delete AFTER DELETE ON asset_exif
+	WHEN old.city <> ''
+	BEGIN
+		UPDATE asset_city_counts SET count = count - 1
+		WHERE owner_id = (SELECT owner_id FROM assets WHERE id = old.asset_id)
+		  AND visibility = (SELECT visibility FROM assets WHERE id = old.asset_id)
+		  AND trashed = (SELECT CASE WHEN deleted_at IS NULL THEN 0 ELSE 1 END
+			FROM assets WHERE id = old.asset_id)
+		  AND city = old.city AND state = old.state AND country = old.country;
+		DELETE FROM asset_city_counts
+		WHERE owner_id = (SELECT owner_id FROM assets WHERE id = old.asset_id)
+		  AND visibility = (SELECT visibility FROM assets WHERE id = old.asset_id)
+		  AND trashed = (SELECT CASE WHEN deleted_at IS NULL THEN 0 ELSE 1 END
+			FROM assets WHERE id = old.asset_id)
+		  AND city = old.city AND state = old.state AND country = old.country
+		  AND count <= 0;
+	END`,
+	`CREATE TRIGGER IF NOT EXISTS asset_exif_city_update
+	AFTER UPDATE OF city, state, country ON asset_exif
+	WHEN old.city IS NOT new.city OR old.state IS NOT new.state OR old.country IS NOT new.country
+	BEGIN
+		UPDATE asset_city_counts SET count = count - 1
+		WHERE old.city <> ''
+		  AND owner_id = (SELECT owner_id FROM assets WHERE id = old.asset_id)
+		  AND visibility = (SELECT visibility FROM assets WHERE id = old.asset_id)
+		  AND trashed = (SELECT CASE WHEN deleted_at IS NULL THEN 0 ELSE 1 END
+			FROM assets WHERE id = old.asset_id)
+		  AND city = old.city AND state = old.state AND country = old.country;
+		DELETE FROM asset_city_counts
+		WHERE old.city <> ''
+		  AND owner_id = (SELECT owner_id FROM assets WHERE id = old.asset_id)
+		  AND visibility = (SELECT visibility FROM assets WHERE id = old.asset_id)
+		  AND trashed = (SELECT CASE WHEN deleted_at IS NULL THEN 0 ELSE 1 END
+			FROM assets WHERE id = old.asset_id)
+		  AND city = old.city AND state = old.state AND country = old.country
+		  AND count <= 0;
+		INSERT INTO asset_city_counts (owner_id, visibility, trashed, city, state, country, count)
+		SELECT owner_id, visibility,
+			CASE WHEN deleted_at IS NULL THEN 0 ELSE 1 END,
+			new.city, new.state, new.country, 1
+		FROM assets WHERE id = new.asset_id AND new.city <> ''
+		ON CONFLICT(owner_id, visibility, trashed, city, state, country)
+		DO UPDATE SET count = count + 1;
+	END`,
+	`CREATE TRIGGER IF NOT EXISTS assets_city_before_delete BEFORE DELETE ON assets
+	BEGIN
+		UPDATE asset_city_counts SET count = count - 1
+		WHERE owner_id = old.owner_id AND visibility = old.visibility
+		  AND trashed = CASE WHEN old.deleted_at IS NULL THEN 0 ELSE 1 END
+		  AND EXISTS (SELECT 1 FROM asset_exif e WHERE e.asset_id = old.id AND e.city <> ''
+			AND e.city = asset_city_counts.city
+			AND e.state = asset_city_counts.state
+			AND e.country = asset_city_counts.country);
+		DELETE FROM asset_city_counts
+		WHERE owner_id = old.owner_id AND visibility = old.visibility
+		  AND trashed = CASE WHEN old.deleted_at IS NULL THEN 0 ELSE 1 END
+		  AND count <= 0
+		  AND EXISTS (SELECT 1 FROM asset_exif e WHERE e.asset_id = old.id AND e.city <> ''
+			AND e.city = asset_city_counts.city
+			AND e.state = asset_city_counts.state
+			AND e.country = asset_city_counts.country);
+	END`,
+	`CREATE TRIGGER IF NOT EXISTS assets_city_update
+	AFTER UPDATE OF owner_id, visibility, deleted_at ON assets
+	WHEN old.owner_id IS NOT new.owner_id
+	  OR old.visibility IS NOT new.visibility
+	  OR (old.deleted_at IS NULL) <> (new.deleted_at IS NULL)
+	BEGIN
+		UPDATE asset_city_counts SET count = count - 1
+		WHERE owner_id = old.owner_id AND visibility = old.visibility
+		  AND trashed = CASE WHEN old.deleted_at IS NULL THEN 0 ELSE 1 END
+		  AND EXISTS (SELECT 1 FROM asset_exif e WHERE e.asset_id = new.id AND e.city <> ''
+			AND e.city = asset_city_counts.city
+			AND e.state = asset_city_counts.state
+			AND e.country = asset_city_counts.country);
+		DELETE FROM asset_city_counts
+		WHERE owner_id = old.owner_id AND visibility = old.visibility
+		  AND trashed = CASE WHEN old.deleted_at IS NULL THEN 0 ELSE 1 END
+		  AND count <= 0
+		  AND EXISTS (SELECT 1 FROM asset_exif e WHERE e.asset_id = new.id AND e.city <> ''
+			AND e.city = asset_city_counts.city
+			AND e.state = asset_city_counts.state
+			AND e.country = asset_city_counts.country);
+		INSERT INTO asset_city_counts (owner_id, visibility, trashed, city, state, country, count)
+		SELECT new.owner_id, new.visibility,
+			CASE WHEN new.deleted_at IS NULL THEN 0 ELSE 1 END,
+			e.city, e.state, e.country, 1
+		FROM asset_exif e WHERE e.asset_id = new.id AND e.city <> ''
+		ON CONFLICT(owner_id, visibility, trashed, city, state, country)
+		DO UPDATE SET count = count + 1;
+	END`,
 	// Key-value pairs the app attaches to an asset.
 	`CREATE TABLE IF NOT EXISTS asset_metadata (
 		asset_id   TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
@@ -1054,6 +1204,9 @@ func (s *Store) migrate() error {
 		return err
 	}
 	if err := s.backfillUsageCounts(); err != nil {
+		return err
+	}
+	if err := s.backfillCityCounts(); err != nil {
 		return err
 	}
 	return s.backfillFTSRowids()
@@ -1246,6 +1399,53 @@ func (s *Store) rebuildUsageCounts() error {
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store: usage counts rebuild: %w", err)
+	}
+	return nil
+}
+
+// backfillCityCounts rebuilds asset_city_counts once for a database that
+// predates it (and trivially for a fresh one).
+//
+// Same marker as the other two aggregates: every later change reaches the table
+// through the triggers, so the only paths that need a rebuild are the ones that
+// write assets or exif without them — an older database, or an importer that
+// filled the tables before the triggers existed.
+func (s *Store) backfillCityCounts() error {
+	var marker string
+	err := s.db.QueryRow(`SELECT value FROM meta WHERE "key" = ?`, cityCountsMarker).Scan(&marker)
+	if err == nil && marker == "1" {
+		return nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("store: city counts marker: %w", err)
+	}
+	return s.rebuildCityCounts()
+}
+
+// rebuildCityCounts replaces asset_city_counts with an exact aggregate over
+// asset_exif and assets in one transaction, then records the backfill marker.
+//
+// FinalizeImport calls it too: a bulk import can insert assets while foreign
+// keys and the triggers are off, and the place browser shows whatever this table
+// says — a count that is merely plausible is worse than one that is missing.
+func (s *Store) rebuildCityCounts() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("store: city counts rebuild: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM asset_city_counts`); err != nil {
+		return fmt.Errorf("store: city counts rebuild: %w", err)
+	}
+	if _, err := tx.Exec(cityCountsRebuildSQL); err != nil {
+		return fmt.Errorf("store: city counts rebuild: %w", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO meta("key", value) VALUES(?, '1')
+		ON CONFLICT("key") DO UPDATE SET value = excluded.value`, cityCountsMarker); err != nil {
+		return fmt.Errorf("store: city counts marker: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: city counts rebuild: %w", err)
 	}
 	return nil
 }
