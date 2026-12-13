@@ -28,7 +28,9 @@
     feedMode: '',
     albumContext: null,
     people: [],
+    peopleCache: {},
     showUnnamed: false,
+    showHidden: false,
     sharedKey: '',
     sharedLink: null,
     adminTimer: null,
@@ -38,11 +40,17 @@
     zoom: { scale: 1, x: 0, y: 0, dragging: false, startX: 0, startY: 0, pointers: {}, pinchDist: 0 },
     lb: null,
     activeModal: null,
-    uploading: false
+    uploading: false,
+    feedPath: '/search/metadata',
+    selectMode: false,
+    selectToggle: null,
+    selectAnchor: null,
+    selected: new Set()
   };
 
   var MONTH_FMT = new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric' });
   var DATE_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  var DAY_FMT = new Intl.DateTimeFormat(undefined, { month: 'long', day: 'numeric' });
   var thumbhashCache = new Map();
   var lazyObserver = null;
 
@@ -489,6 +497,10 @@
       thumb.appendChild(favBadge);
     }
 
+    var check = el('span', 'tile-check');
+    check.appendChild(icon('check'));
+    thumb.appendChild(check);
+
     if (state.feedMode === 'trash') {
       var restoreBtn = el('button', 'tile-action restore');
       restoreBtn.type = 'button';
@@ -517,10 +529,19 @@
 
     tile.appendChild(thumb);
 
-    function open() { openLightbox(asset.id); }
-    tile.addEventListener('click', open);
+    tile.addEventListener('click', function (e) {
+      if (state.selectMode) {
+        e.preventDefault();
+        toggleSelect(asset.id, e.shiftKey);
+        return;
+      }
+      openLightbox(asset.id);
+    });
     tile.addEventListener('keydown', function (e) {
-      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); }
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      e.preventDefault();
+      if (state.selectMode) toggleSelect(asset.id, e.shiftKey);
+      else openLightbox(asset.id);
     });
     return tile;
   }
@@ -555,6 +576,7 @@
     state.feedNextPage = 1;
     state.feedLoading = false;
     state.feedDone = false;
+    state.feedPath = '/search/metadata';
     state.feedTotal = 0;
     state.feedSeq++;
     feedEl.replaceChildren();
@@ -579,7 +601,7 @@
     var body = Object.assign({ page: page, size: PAGE_SIZE, order: 'desc', withExif: true }, state.feedParams);
 
     try {
-      var res = await api('/search/metadata', { method: 'POST', json: body });
+      var res = await api(state.feedPath, { method: 'POST', json: body });
       if (seq !== state.feedSeq) return;
       var items = [];
       var meta = res;
@@ -627,7 +649,9 @@
 
   function renderFeedView(opts) {
     setActiveNav(opts.nav);
-    setHeader(opts.title, opts.subtitle, opts.actions);
+    var actions = (opts.actions || []).slice();
+    if (opts.selectable !== false) actions.push(selectToggleButton());
+    setHeader(opts.title, opts.subtitle, actions);
     var view = $('#view');
     view.replaceChildren();
 
@@ -730,6 +754,7 @@
 
   function removeAssetFromFeed(id) {
     state.feed = state.feed.filter(function (a) { return a.id !== id; });
+    state.selected.delete(id);
     var tile = document.querySelector('.tile[data-id="' + id + '"]');
     if (tile) {
       var month = tile.closest('.month');
@@ -749,6 +774,293 @@
     } catch (err) {
       if (btn) btn.disabled = false;
       toast(err.message, 'error');
+    }
+  }
+
+  /* ---------------- multi-select + bulk actions ---------------- */
+
+  function selectToggleButton() {
+    var button = actionButton(state.selectMode ? 'Done' : 'Select', 'select', toggleSelectMode, 'ghost');
+    button.classList.toggle('on', state.selectMode);
+    state.selectToggle = button;
+    return button;
+  }
+
+  function selectRootEl() {
+    return document.querySelector('.share-body') || document.querySelector('#view .feed-page') || document.querySelector('#view');
+  }
+
+  function toggleSelectMode() {
+    state.selectMode = !state.selectMode;
+    var root = selectRootEl();
+    if (root) root.classList.toggle('selecting', state.selectMode);
+    if (!state.selectMode) {
+      state.selected.clear();
+      state.selectAnchor = null;
+    }
+    if (state.selectToggle) {
+      setButtonLabel(state.selectToggle, state.selectMode ? 'Done' : 'Select');
+      state.selectToggle.classList.toggle('on', state.selectMode);
+    }
+    syncSelectionUI();
+  }
+
+  function clearSelectMode() {
+    state.selectMode = false;
+    state.selectToggle = null;
+    state.selectAnchor = null;
+    state.selected.clear();
+    $$('.selecting').forEach(function (node) { node.classList.remove('selecting'); });
+    syncSelectionUI();
+  }
+
+  function clearSelection() {
+    state.selected.clear();
+    state.selectAnchor = null;
+    syncSelectionUI();
+  }
+
+  function selectAllLoaded() {
+    state.feed.forEach(function (asset) { state.selected.add(asset.id); });
+    syncSelectionUI();
+  }
+
+  /* Shift+click extends from the last touched tile to this one, in feed order. */
+  function toggleSelect(id, extend) {
+    var selected = state.selected;
+    var anchor = state.selectAnchor && state.feed.findIndex(function (a) { return a.id === state.selectAnchor; });
+    if (extend && anchor >= 0) {
+      var target = state.feed.findIndex(function (a) { return a.id === id; });
+      if (target >= 0) {
+        var want = !selected.has(id);
+        for (var i = Math.min(anchor, target); i <= Math.max(anchor, target); i++) {
+          if (want) selected.add(state.feed[i].id);
+          else selected.delete(state.feed[i].id);
+        }
+        syncSelectionUI();
+        return;
+      }
+    }
+    if (selected.has(id)) selected.delete(id);
+    else selected.add(id);
+    state.selectAnchor = id;
+    syncSelectionUI();
+  }
+
+  function syncSelectionUI() {
+    $$('.tile').forEach(function (tile) {
+      tile.classList.toggle('selected', state.selected.has(tile.dataset.id));
+    });
+    renderSelectionBar();
+  }
+
+  function selectionBar() {
+    var bar = document.getElementById('selection-bar');
+    if (bar) return bar;
+    bar = el('div', 'selection-bar');
+    bar.id = 'selection-bar';
+    bar.hidden = true;
+    document.body.appendChild(bar);
+    return bar;
+  }
+
+  function barButton(label, iconName, onClick, variant) {
+    var button = actionButton(label, iconName, onClick, variant);
+    button.classList.add('btn-sm');
+    return button;
+  }
+
+  function renderSelectionBar() {
+    var bar = selectionBar();
+    var count = state.selected.size;
+    if (!state.selectMode || count === 0) {
+      bar.hidden = true;
+      bar.replaceChildren();
+      return;
+    }
+    var share = !!state.sharedKey;
+    var mode = state.feedMode;
+    var allowDownload = !share || !state.sharedLink || state.sharedLink.allowDownload !== false;
+
+    bar.replaceChildren();
+    bar.appendChild(el('span', 'sel-count', count + ' selected'));
+    bar.appendChild(barButton('Select all', 'check', selectAllLoaded, 'ghost'));
+    bar.appendChild(barButton('Clear', 'close', clearSelection, 'ghost'));
+    var sep = el('span', 'sel-sep');
+    bar.appendChild(sep);
+    if (allowDownload) bar.appendChild(barButton('Download ZIP', 'download', bulkDownloadZip, 'primary'));
+    if (!share) {
+      bar.appendChild(barButton('Add to album', 'albums', bulkAddToAlbum, 'ghost'));
+      if (mode !== 'trash') {
+        bar.appendChild(barButton('Favorite', 'heart', bulkFavorite, 'ghost'));
+        bar.appendChild(barButton('Trash', 'trash', bulkTrash, 'danger'));
+      }
+    }
+    if (mode === 'trash' || mode === 'archive') {
+      bar.appendChild(barButton(mode === 'archive' ? 'Restore from archive' : 'Restore', 'restore', bulkRestore, 'ghost'));
+    }
+    bar.hidden = false;
+  }
+
+  function selectionIds() {
+    return Array.from(state.selected);
+  }
+
+  function archiveBaseName() {
+    if (state.albumContext) return state.albumContext.name || 'album';
+    var title = $('#page-title');
+    var text = title && title.textContent ? title.textContent.trim() : '';
+    return text && text !== 'Stainich' ? text : 'stainich-photos';
+  }
+
+  async function bulkDownloadZip() {
+    var ids = selectionIds();
+    if (!ids.length) return;
+    var name = archiveBaseName();
+    var url = API + '/download/archive';
+    if (state.sharedKey) url += '?key=' + encodeURIComponent(state.sharedKey);
+    var headers = new Headers({ 'Content-Type': 'application/json' });
+    if (state.token) headers.set('Authorization', 'Bearer ' + state.token);
+    try {
+      var res = await fetch(url, {
+        method: 'POST',
+        headers: headers,
+        credentials: 'same-origin',
+        body: JSON.stringify({ assetIds: ids, archiveName: name })
+      });
+      if (!res.ok) {
+        var message = res.status === 401 ? 'Downloads are not available on this link' : 'Could not build the archive';
+        try {
+          var data = await res.json();
+          message = data.message || data.error || message;
+        } catch (e) { /* not JSON */ }
+        throw new ApiError(message, res.status);
+      }
+      var blob = await res.blob();
+      var href = URL.createObjectURL(blob);
+      var link = el('a', '');
+      link.href = href;
+      link.download = name + '.zip';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(function () { URL.revokeObjectURL(href); }, 10000);
+      toast('Saved ' + ids.length + ' item' + (ids.length === 1 ? '' : 's') + ' as a ZIP', 'success');
+      clearSelection();
+    } catch (err) {
+      toast(err.message || 'Could not download the selection', 'error');
+    }
+  }
+
+  function bulkAddToAlbum() {
+    openAlbumPicker(selectionIds());
+  }
+
+  async function bulkFavorite() {
+    var ids = selectionIds();
+    if (!ids.length) return;
+    try {
+      await api('/assets', { method: 'PUT', json: { ids: ids, isFavorite: true } });
+      ids.forEach(function (id) {
+        var asset = state.feed.find(function (a) { return a.id === id; });
+        if (!asset) return;
+        asset.isFavorite = true;
+        syncTileFavorite(asset);
+      });
+      toast(ids.length + ' added to favorites', 'success');
+      clearSelection();
+    } catch (err) { toast(err.message, 'error'); }
+  }
+
+  async function bulkTrash() {
+    var ids = selectionIds();
+    if (!ids.length) return;
+    var ok = await confirmDialog('Move to trash?',
+      'The ' + ids.length + ' selected item' + (ids.length === 1 ? '' : 's') + ' will move to the trash and can be restored later.',
+      'Move to trash', true);
+    if (!ok) return;
+    try {
+      await api('/assets', { method: 'DELETE', json: { ids: ids } });
+      ids.forEach(removeAssetFromFeed);
+      toast('Moved to trash', 'success');
+      clearSelection();
+    } catch (err) { toast(err.message, 'error'); }
+  }
+
+  async function bulkRestore() {
+    var ids = selectionIds();
+    if (!ids.length) return;
+    var fromArchive = state.feedMode === 'archive';
+    try {
+      if (fromArchive) {
+        await api('/assets', { method: 'PUT', json: { ids: ids, visibility: 'timeline' } });
+      } else {
+        await api('/trash/restore/assets', { method: 'POST', json: { ids: ids } });
+      }
+      ids.forEach(removeAssetFromFeed);
+      toast(fromArchive ? 'Restored from archive' : 'Restored to the timeline', 'success');
+      clearSelection();
+    } catch (err) { toast(err.message, 'error'); }
+  }
+
+  async function openAlbumPicker(ids) {
+    if (!ids || !ids.length) return;
+    var m = openModal('Add to album');
+    m.body.appendChild(el('p', '', ids.length === 1
+      ? 'Choose an album for this item.'
+      : 'Choose an album for these ' + ids.length + ' items.'));
+    var listWrap = el('div', 'modal-list');
+    listWrap.appendChild(loadingBlock());
+    m.body.appendChild(listWrap);
+    m.foot.appendChild(actionButton('New album', 'plus', async function () {
+      var name = await promptDialog('New album', 'Album name', '', 'Create');
+      if (!name) return;
+      try {
+        await api('/albums', { method: 'POST', json: { albumName: name, assetIds: ids } });
+        m.close();
+        toast('Added to ' + name, 'success');
+        clearSelection();
+      } catch (err) { toast(err.message, 'error'); }
+    }, 'primary'));
+
+    try {
+      var albums = albumsFrom(await api('/albums'));
+      listWrap.replaceChildren();
+      if (!albums.length) {
+        listWrap.appendChild(el('p', 'faint', 'No albums yet — create one below.'));
+        return;
+      }
+      albums.forEach(function (album) {
+        var item = el('button', 'modal-list-item');
+        item.type = 'button';
+        var cover = el('div', 'album-cover');
+        if (album.albumThumbnailAssetId) {
+          var img = el('img', '');
+          img.alt = '';
+          img.src = assetURL(album.albumThumbnailAssetId, 'thumbnail', 'thumbnail');
+          cover.appendChild(img);
+        } else {
+          cover.appendChild(icon('albums'));
+        }
+        item.appendChild(cover);
+        item.appendChild(el('strong', '', album.albumName || album.name || 'Untitled album'));
+        item.appendChild(el('span', '', (album.assetCount || 0) + ' items'));
+        item.addEventListener('click', async function () {
+          item.disabled = true;
+          try {
+            await api('/albums/' + encodeURIComponent(album.id) + '/assets', { method: 'PUT', json: { ids: ids } });
+            m.close();
+            toast('Added to ' + (album.albumName || album.name), 'success');
+            clearSelection();
+          } catch (err) {
+            item.disabled = false;
+            toast(err.message, 'error');
+          }
+        });
+        listWrap.appendChild(item);
+      });
+    } catch (err) {
+      listWrap.replaceChildren(el('p', 'faint', err.message));
     }
   }
 
@@ -1245,63 +1557,10 @@
     } catch (err) { toast(err.message, 'error'); }
   }
 
-  async function openAddToAlbum() {
+  function openAddToAlbum() {
     var asset = currentLightboxAsset();
     if (!asset) return;
-    var m = openModal('Add to album');
-    m.body.appendChild(el('p', '', 'Choose an album for “' + filenameOf(asset) + '”.'));
-    var listWrap = el('div', 'modal-list');
-    listWrap.appendChild(loadingBlock());
-    m.body.appendChild(listWrap);
-    m.foot.appendChild(actionButton('New album', 'plus', async function () {
-      var name = await promptDialog('New album', 'Album name', '', 'Create');
-      if (!name) return;
-      try {
-        await api('/albums', { method: 'POST', json: { albumName: name, assetIds: [asset.id] } });
-        m.close();
-        toast('Added to ' + name, 'success');
-      } catch (err) { toast(err.message, 'error'); }
-    }, 'primary'));
-
-    try {
-      var res = await api('/albums');
-      var albums = Array.isArray(res) ? res : (res.albums || res.items || []);
-      listWrap.replaceChildren();
-      if (!albums.length) {
-        listWrap.appendChild(el('p', 'faint', 'No albums yet — create one below.'));
-        return;
-      }
-      albums.forEach(function (album) {
-        var item = el('button', 'modal-list-item');
-        item.type = 'button';
-        var cover = el('div', 'album-cover');
-        if (album.albumThumbnailAssetId) {
-          var img = el('img', '');
-          img.alt = '';
-          img.src = assetURL(album.albumThumbnailAssetId, 'thumbnail', 'thumbnail');
-          cover.appendChild(img);
-        } else {
-          cover.appendChild(icon('albums'));
-        }
-        item.appendChild(cover);
-        item.appendChild(el('strong', '', album.albumName || album.name || 'Untitled album'));
-        item.appendChild(el('span', '', (album.assetCount || 0) + ' items'));
-        item.addEventListener('click', async function () {
-          item.disabled = true;
-          try {
-            await api('/albums/' + encodeURIComponent(album.id) + '/assets', { method: 'PUT', json: { ids: [asset.id] } });
-            m.close();
-            toast('Added to ' + (album.albumName || album.name), 'success');
-          } catch (err) {
-            item.disabled = false;
-            toast(err.message, 'error');
-          }
-        });
-        listWrap.appendChild(item);
-      });
-    } catch (err) {
-      listWrap.replaceChildren(el('p', 'faint', err.message));
-    }
+    openAlbumPicker([asset.id]);
   }
 
   async function openShareLink() {
@@ -1512,7 +1771,8 @@
       var assets = album.assets || [];
       state.albumContext = { id: album.id || id, name: album.albumName || 'Album' };
       setHeader(album.albumName || 'Album', assets.length + ' item' + (assets.length === 1 ? '' : 's'), [
-        actionButton('All albums', 'arrow-left', function () { navigate('/albums'); }, 'ghost')
+        actionButton('All albums', 'arrow-left', function () { navigate('/albums'); }, 'ghost'),
+        selectToggleButton()
       ]);
       renderAssetCollection(view, assets, {
         emptyIcon: 'albums',
@@ -1551,6 +1811,85 @@
     updateFeedEmpty();
   }
 
+  /* ---------------- memories ---------------- */
+
+  /* /api/memories answers two shapes: the synthesised ON_THIS_DAY groups keep
+     their photos under data.assets, stored memories answer with assets. */
+  function memoryAssets(memory) {
+    if (!memory) return [];
+    var list = Array.isArray(memory.assets) ? memory.assets
+      : (memory.data && Array.isArray(memory.data.assets) ? memory.data.assets : []);
+    return list.filter(function (asset) { return asset && asset.id; });
+  }
+
+  function memorySubtitle(memory) {
+    if (memory.subtitle) return memory.subtitle;
+    var date = parseDate(memory.memoryAt || memory.createdAt);
+    if (!date) return '';
+    try {
+      return DAY_FMT.format(date) + (memory.type === 'ON_THIS_DAY' ? ' · on this day' : '');
+    } catch (e) {
+      return '';
+    }
+  }
+
+  async function viewMemories() {
+    setActiveNav('memories');
+    setHeader('Memories', 'Moments from this day in earlier years');
+    var view = $('#view');
+    view.replaceChildren(loadingBlock());
+
+    var memories;
+    try {
+      var res = await api('/memories');
+      memories = Array.isArray(res) ? res : ((res && res.memories) || []);
+    } catch (err) {
+      renderErrorState(view, err.message, 'Could not load memories');
+      return;
+    }
+
+    var groups = memories.map(function (memory) {
+      return { memory: memory, assets: memoryAssets(memory) };
+    }).filter(function (group) { return group.assets.length > 0; });
+
+    view.replaceChildren();
+    state.feedMode = 'memories';
+    if (!groups.length) {
+      var empty = el('div', 'empty');
+      empty.appendChild(icon('memories'));
+      empty.appendChild(el('h3', '', 'Nothing from this day yet'));
+      empty.appendChild(el('p', '', 'Photos taken on this day in earlier years will appear here.'));
+      view.appendChild(empty);
+      return;
+    }
+
+    var page = el('div', 'memories-page');
+    groups.forEach(function (group) {
+      var assets = group.assets;
+      var memory = group.memory;
+      var section = el('section', 'memory');
+
+      var head = el('div', 'memory-head');
+      head.appendChild(el('h2', 'memory-title', memory.title || 'Memory'));
+      var subtitle = memorySubtitle(memory);
+      if (subtitle) head.appendChild(el('span', 'memory-sub', subtitle));
+      section.appendChild(head);
+
+      var grid = el('div', 'memory-grid');
+      assets.forEach(function (asset) { grid.appendChild(buildTile(asset)); });
+      section.appendChild(grid);
+
+      // Tiles open the lightbox over their own memory, so the feed is swapped in
+      // the capture phase — before the tile's own click handler runs.
+      function focusMemory() { state.feed = assets.slice(); }
+      section.addEventListener('click', focusMemory, true);
+      section.addEventListener('keydown', focusMemory, true);
+
+      page.appendChild(section);
+    });
+    view.appendChild(page);
+  }
+
   /* ---------------- people ---------------- */
 
   function peopleFrom(res) {
@@ -1580,28 +1919,55 @@
     button.setAttribute('aria-label', label);
   }
 
+  async function loadPeople(withHidden) {
+    var key = withHidden ? 'hidden' : 'plain';
+    if (state.peopleCache[key]) return state.peopleCache[key];
+    var res = await api('/people' + (withHidden ? '?withHidden=true' : ''));
+    // The list response carries the hidden count even when hidden people are
+    // filtered out, so the toggle can label itself without a second request.
+    var entry = {
+      people: peopleFrom(res),
+      hidden: res && typeof res.hidden === 'number' ? res.hidden : 0
+    };
+    state.peopleCache[key] = entry;
+    return entry;
+  }
+
   async function viewPeople() {
     setActiveNav('people');
     var view = $('#view');
     view.replaceChildren(loadingBlock());
+    var loaded;
     try {
-      var people = peopleFrom(await api('/people'));
-      state.people = people;
-      var unnamed = people.filter(function (p) { return !(p.name && p.name.trim()); }).length;
-      var toggle = actionButton(peopleToggleLabel(unnamed), 'people', function () {
-        state.showUnnamed = !state.showUnnamed;
-        setButtonLabel(toggle, peopleToggleLabel(unnamed));
-        renderPeopleGrid(view, state.people);
-      }, 'ghost');
-      setHeader('People', 'Named faces imported from your library', [toggle]);
-      renderPeopleGrid(view, people);
+      loaded = await loadPeople(state.showHidden);
     } catch (err) {
       renderErrorState(view, err.message, 'Could not load people');
+      return;
     }
+    var people = loaded.people;
+    state.people = people;
+    var unnamed = people.filter(function (p) { return !(p.name && p.name.trim()); }).length;
+    var unnamedToggle = actionButton(peopleToggleLabel(unnamed), 'people', function () {
+      state.showUnnamed = !state.showUnnamed;
+      setButtonLabel(unnamedToggle, peopleToggleLabel(unnamed));
+      renderPeopleGrid(view, state.people);
+    }, 'ghost');
+    var hiddenToggle = actionButton(
+      state.showHidden ? 'Hide hidden' : 'Show hidden (' + loaded.hidden + ')',
+      state.showHidden ? 'eye-off' : 'eye',
+      function () {
+        state.showHidden = !state.showHidden;
+        viewPeople();
+      }, 'ghost');
+    setHeader('People', 'Named faces imported from your library', [unnamedToggle, hiddenToggle]);
+    renderPeopleGrid(view, people);
   }
 
   function renderPeopleGrid(view, people) {
-    var shown = people.filter(function (p) { return state.showUnnamed || !!(p.name && p.name.trim()); });
+    var shown = people.filter(function (p) {
+      if (p.isHidden && !state.showHidden) return false;
+      return state.showUnnamed || !!(p.name && p.name.trim());
+    });
     view.replaceChildren();
     if (!shown.length) {
       var empty = el('div', 'empty');
@@ -1634,10 +2000,28 @@
       }
       card.appendChild(face);
       card.appendChild(el('div', 'person-name', person.name || 'Unnamed person'));
+      if (person.isHidden) card.appendChild(el('div', 'person-hidden', 'Hidden'));
       if (person.assetCount) card.appendChild(el('div', 'person-count', person.assetCount + ' photos'));
       grid.appendChild(card);
     });
     view.appendChild(grid);
+  }
+
+  function personActions(person) {
+    return [
+      actionButton('Rename', 'admin', function () { renamePerson(person); }, 'ghost'),
+      actionButton(person.isHidden ? 'Unhide' : 'Hide', person.isHidden ? 'eye' : 'eye-off', function () {
+        togglePersonHidden(person);
+      }, 'ghost'),
+      actionButton('Merge into…', 'merge', function () { openMergePerson(person); }, 'ghost')
+    ];
+  }
+
+  function renderPersonHeader(person) {
+    setHeader(
+      person.name || 'Unnamed person',
+      person.isHidden ? 'Hidden · photos of this person' : 'Photos of this person',
+      personActions(person));
   }
 
   async function viewPerson(id) {
@@ -1653,34 +2037,132 @@
         return;
       }
     }
-    var name = person && person.name ? person.name : 'Unnamed person';
+    if (!person || !person.id) person = Object.assign({ id: id }, person || {});
     renderFeedView({
       nav: 'people',
-      title: name,
-      subtitle: 'Photos of this person',
+      title: person.name || 'Unnamed person',
+      subtitle: person.isHidden ? 'Hidden · photos of this person' : 'Photos of this person',
       mode: 'person',
       params: { personIds: [id] },
-      actions: [actionButton('Rename', 'admin', function () { renamePerson(id, name); }, 'ghost')],
+      actions: personActions(person),
       emptyIcon: 'people',
       emptyTitle: 'No photos found',
       emptyText: 'This person has no photos in the timeline yet.'
     });
   }
 
-  async function renamePerson(id, current) {
-    var name = await promptDialog('Rename person', 'Name', current === 'Unnamed person' ? '' : current, 'Save');
+  async function togglePersonHidden(person) {
+    var target = !person.isHidden;
+    try {
+      var updated = await api('/people/' + encodeURIComponent(person.id), { method: 'PUT', json: { isHidden: target } });
+      person.isHidden = updated && typeof updated.isHidden === 'boolean' ? updated.isHidden : target;
+      state.peopleCache = {};
+      state.people = state.people.map(function (p) {
+        return p.id === person.id ? Object.assign({}, p, { isHidden: person.isHidden }) : p;
+      });
+      if (location.pathname.indexOf('/people/') === 0) renderPersonHeader(person);
+      toast(person.isHidden ? 'Person hidden' : 'Person visible again', 'success');
+    } catch (err) { toast(err.message, 'error'); }
+  }
+
+  function openMergePerson(person) {
+    var m = openModal('Merge person');
+    m.body.appendChild(el('p', '', 'Pick the person to keep. “' + (person.name || 'Unnamed person') +
+      '” merges into them, and every photo of both ends up under the surviving name.'));
+    var field = el('div', 'search-field');
+    field.appendChild(icon('search'));
+    var input = el('input', 'input');
+    input.type = 'search';
+    input.placeholder = 'Search people…';
+    input.autocomplete = 'off';
+    input.setAttribute('aria-label', 'Search people to merge into');
+    field.appendChild(input);
+    m.body.appendChild(field);
+    var listWrap = el('div', 'modal-list');
+    listWrap.appendChild(loadingBlock());
+    m.body.appendChild(listWrap);
+    m.foot.appendChild(actionButton('Cancel', null, m.close, 'ghost'));
+
+    var timer = null;
+    var seq = 0;
+    renderTargets();
+
+    input.addEventListener('input', function () {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(renderTargets, 220);
+    });
+
+    async function renderTargets() {
+      var query = input.value.trim();
+      var mine = ++seq;
+      try {
+        var list = peopleFrom(await api(query
+          ? '/search/person?name=' + encodeURIComponent(query) + '&withHidden=true'
+          : '/people?size=200&withHidden=true'));
+        if (mine !== seq) return;
+        var others = list.filter(function (p) { return p.id !== person.id; });
+        listWrap.replaceChildren();
+        if (!others.length) {
+          listWrap.appendChild(el('p', 'faint', query ? 'No people match that name.' : 'No other people yet.'));
+          return;
+        }
+        others.forEach(function (target) {
+          var item = el('button', 'modal-list-item');
+          item.type = 'button';
+          var face = el('div', 'album-cover');
+          var thumb = personThumbURL(target);
+          if (thumb) {
+            var img = el('img', '');
+            img.alt = '';
+            img.loading = 'lazy';
+            img.src = thumb;
+            face.appendChild(img);
+          } else {
+            face.appendChild(icon('people'));
+          }
+          item.appendChild(face);
+          item.appendChild(el('strong', '', target.name || 'Unnamed person'));
+          item.appendChild(el('span', '', target.assetCount ? target.assetCount + ' photos' : ''));
+          item.addEventListener('click', function () { mergeInto(person, target, item, m); });
+          listWrap.appendChild(item);
+        });
+      } catch (err) {
+        if (mine !== seq) return;
+        listWrap.replaceChildren(el('p', 'faint', err.message));
+      }
+    }
+  }
+
+  async function mergeInto(person, target, button, modal) {
+    var ok = await confirmDialog('Merge people?',
+      'Merge ' + (person.name || 'Unnamed person') + ' into ' + (target.name || 'Unnamed person') + '?',
+      'Merge', true);
+    if (!ok) return;
+    button.disabled = true;
+    try {
+      await api('/people/' + encodeURIComponent(target.id) + '/merge', { method: 'POST', json: { ids: [person.id] } });
+      state.peopleCache = {};
+      state.people = state.people.filter(function (p) { return p.id !== person.id; });
+      modal.close();
+      toast('Merged into ' + (target.name || 'Unnamed person'), 'success');
+      navigate('/people/' + encodeURIComponent(target.id));
+    } catch (err) {
+      button.disabled = false;
+      toast(err.message, 'error');
+    }
+  }
+
+  async function renamePerson(person) {
+    var name = await promptDialog('Rename person', 'Name', person.name || '', 'Save');
     if (!name) return;
     try {
-      await api('/people/' + encodeURIComponent(id), { method: 'PUT', json: { name: name } });
+      await api('/people/' + encodeURIComponent(person.id), { method: 'PUT', json: { name: name } });
+      person.name = name;
+      state.peopleCache = {};
       state.people = state.people.map(function (p) {
-        if (p.id !== id) return p;
-        var copy = Object.assign({}, p);
-        copy.name = name;
-        return copy;
+        return p.id === person.id ? Object.assign({}, p, { name: name }) : p;
       });
-      if (location.pathname.indexOf('/people/') === 0) {
-        setHeader(name, 'Photos of this person', [actionButton('Rename', 'admin', function () { renamePerson(id, name); }, 'ghost')]);
-      }
+      if (location.pathname.indexOf('/people/') === 0) renderPersonHeader(person);
       toast('Person renamed', 'success');
     } catch (err) { toast(err.message, 'error'); }
   }
@@ -1727,11 +2209,27 @@
 
   function viewSearch() {
     setActiveNav('search');
-    setHeader('Places & Search', 'Search by place, camera, person or description');
+    setHeader('Places & Search', 'Search by place, camera, person or description', [selectToggleButton()]);
     var view = $('#view');
     view.replaceChildren();
 
     var panel = el('div', 'search-panel');
+    var mode = 'smart';
+    var lastExtra = null;
+
+    var modeRow = el('div', 'search-modes');
+    var toggle = el('div', 'mode-toggle');
+    var smartBtn = el('button', 'mode-item', 'Smart');
+    var metaBtn = el('button', 'mode-item', 'Metadata');
+    smartBtn.type = 'button';
+    metaBtn.type = 'button';
+    toggle.appendChild(smartBtn);
+    toggle.appendChild(metaBtn);
+    var modeHint = el('span', 'mode-hint', '');
+    modeRow.appendChild(toggle);
+    modeRow.appendChild(modeHint);
+    panel.appendChild(modeRow);
+
     var field = el('div', 'search-field');
     field.appendChild(icon('search'));
     var input = el('input', 'input');
@@ -1767,10 +2265,22 @@
     state.feedDone = true;
     feedObserverStart();
 
-    function runSearch(query) {
-      query = (query || '').trim();
+    function setMode(next, rerun) {
+      mode = next;
+      smartBtn.classList.toggle('on', mode === 'smart');
+      metaBtn.classList.toggle('on', mode === 'metadata');
+      modeHint.textContent = mode === 'smart' ? 'Describe what you remember' : 'Match place, camera and file name';
+      if (rerun) runSearch(input.value);
+    }
+
+    function runSearch(query, extra) {
+      if (extra !== undefined) lastExtra = extra || null;
       if (state.searchTimer) { clearTimeout(state.searchTimer); state.searchTimer = null; }
-      if (!query) {
+      query = (query || '').trim();
+      var params = Object.assign({}, lastExtra || {});
+      if (!params.city && query) params.query = query;
+
+      if (!params.query && !params.city) {
         state.feedSeq++;
         state.feed = [];
         state.feedDone = true;
@@ -1780,26 +2290,33 @@
         empty.hidden = true;
         return;
       }
+
       state.feedEl = feed;
       state.feedSentinel = sentinel;
       state.emptyEl = empty;
-      startFeed(feed, { query: query });
+      startFeed(feed, params);
+      state.feedPath = mode === 'smart' ? '/search/smart' : '/search/metadata';
       sentinel.hidden = false;
       empty.hidden = true;
       loadFeedPage();
     }
 
+    setMode('smart', false);
+
     input.addEventListener('input', function () {
       if (state.searchTimer) clearTimeout(state.searchTimer);
-      state.searchTimer = setTimeout(function () { runSearch(input.value); }, 280);
+      state.searchTimer = setTimeout(function () { runSearch(input.value, null); }, 280);
     });
     input.addEventListener('keydown', function (e) {
       if (e.key === 'Enter') {
         e.preventDefault();
         if (state.searchTimer) clearTimeout(state.searchTimer);
-        runSearch(input.value);
+        runSearch(input.value, null);
       }
     });
+
+    smartBtn.addEventListener('click', function () { if (mode !== 'smart') setMode('smart', true); });
+    metaBtn.addEventListener('click', function () { if (mode !== 'metadata') setMode('metadata', true); });
 
     api('/search/explore').then(function (data) {
       chipGroups.replaceChildren();
@@ -1816,7 +2333,8 @@
           if (entry.count) chip.appendChild(el('span', 'chip-count', String(entry.count)));
           chip.addEventListener('click', function () {
             input.value = entry.value;
-            runSearch(entry.value);
+            setMode('metadata', false);
+            runSearch('', { city: entry.value });
           });
           row.appendChild(chip);
         });
@@ -2343,6 +2861,7 @@
     brand.appendChild(el('span', '', 'Stainich'));
     head.appendChild(brand);
     head.appendChild(el('span', 'share-tag', 'Shared album'));
+    if (assets.length && link.allowDownload !== false) head.appendChild(selectToggleButton());
     app.appendChild(head);
 
     var titleWrap = el('div', 'share-title-wrap');
@@ -2573,6 +3092,7 @@
   var NAV = [
     { id: 'photos', label: 'Photos', icon: 'photos', path: '/' },
     { id: 'favorites', label: 'Favorites', icon: 'heart', path: '/favorites' },
+    { id: 'memories', label: 'Memories', icon: 'memories', path: '/memories' },
     { id: 'archive', label: 'Archive', icon: 'archive', path: '/archive' },
     { id: 'albums', label: 'Albums', icon: 'albums', path: '/albums' },
     { id: 'people', label: 'People', icon: 'people', path: '/people' },
@@ -2710,6 +3230,7 @@
     if (state.adminTimer) { clearInterval(state.adminTimer); state.adminTimer = null; }
     if (state.searchTimer) { clearTimeout(state.searchTimer); state.searchTimer = null; }
     if (state.feedObserver) { state.feedObserver.disconnect(); state.feedObserver = null; }
+    clearSelectMode();
     state.feedEl = null;
     state.feedSentinel = null;
     state.emptyEl = null;
@@ -2732,6 +3253,7 @@
     var m;
     if (path === '/') return viewPhotos();
     if (path === '/favorites') return viewFavorites();
+    if (path === '/memories') return viewMemories();
     if (path === '/archive') return viewArchive();
     if (path === '/albums') return viewAlbums();
     if ((m = path.match(/^\/albums\/([^/]+)$/))) return viewAlbum(decodeURIComponent(m[1]));
@@ -2752,6 +3274,7 @@
       if (e.key === 'Escape') {
         if (state.activeModal) { state.activeModal(); e.preventDefault(); return; }
         if (state.lightbox.open) { closeLightbox(); e.preventDefault(); return; }
+        if (state.selectMode && state.selected.size) { clearSelection(); e.preventDefault(); return; }
       }
       if (!state.lightbox.open || state.activeModal) return;
       var tag = (e.target && e.target.tagName || '').toLowerCase();

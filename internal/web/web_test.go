@@ -80,7 +80,7 @@ func TestStaticScriptsAndStyles(t *testing.T) {
 }
 
 func TestSPAFallback(t *testing.T) {
-	for _, target := range []string{"/albums/123", "/people/abc", "/share/key", "/search", "/favorites", "/trash", "/admin"} {
+	for _, target := range []string{"/albums/123", "/people/abc", "/share/key", "/search", "/favorites", "/trash", "/admin", "/memories"} {
 		t.Run(target, func(t *testing.T) {
 			rec := request(t, Handler(), http.MethodGet, target)
 			if rec.Code != http.StatusOK {

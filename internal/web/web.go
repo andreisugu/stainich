@@ -26,6 +26,7 @@ var embedded embed.FS
 var clientRoutePrefixes = []string{
 	"/archive",
 	"/albums",
+	"/memories",
 	"/people",
 	"/share",
 	"/search",
