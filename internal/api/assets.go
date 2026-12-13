@@ -1301,11 +1301,6 @@ func (h *Handler) w5ServeThumbnail(w http.ResponseWriter, r *http.Request, asset
 		return
 	}
 	defer release()
-	stream, _, _, err := h.dav.OpenStream(r.Context(), asset.OriginalPath)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "original not available")
-		return
-	}
 	orientation := ""
 	if asset.Exif != nil {
 		orientation = asset.Exif.Orientation
@@ -1315,8 +1310,37 @@ func (h *Handler) w5ServeThumbnail(w http.ResponseWriter, r *http.Request, asset
 		// difference between a correctly rotated tile and a sideways one.
 		orientation = full.Exif.Orientation
 	}
-	file, thumbhash, width, height, err := h.thumbs.GenerateFromReader(stream, asset.ID, size, orientation)
-	_ = stream.Close()
+	var (
+		file      string
+		thumbhash string
+		width     int
+		height    int
+		err       error
+	)
+	if media.IsRAWExtension(path.Ext(asset.OriginalPath)) ||
+		media.IsRAWExtension(path.Ext(asset.OriginalFileName)) {
+		// A RAW container names its JPEG previews by absolute offset, so the
+		// header window and the chosen preview are the only bytes that have to
+		// be read. Going through OpenRange is what keeps a 50 MB .nef from
+		// crossing the wire for a 320px tile.
+		rr, rangeErr := h.dav.OpenRange(r.Context(), asset.OriginalPath)
+		if rangeErr != nil {
+			writeError(w, http.StatusNotFound, "original not available")
+			return
+		}
+		file, thumbhash, width, height, err = h.thumbs.GenerateFromReaderAt(
+			rr, rr.Size(), asset.ID, size, orientation)
+		_ = rr.Close()
+	} else {
+		stream, _, _, openErr := h.dav.OpenStream(r.Context(), asset.OriginalPath)
+		if openErr != nil {
+			writeError(w, http.StatusNotFound, "original not available")
+			return
+		}
+		file, thumbhash, width, height, err = h.thumbs.GenerateFromReader(
+			stream, asset.ID, size, orientation)
+		_ = stream.Close()
+	}
 	if errors.Is(err, media.ErrImageTooLarge) {
 		// The phone can decode the original itself; spending 100MP of pixel
 		// memory here would only swap the box to death.
@@ -1377,6 +1401,12 @@ func (h *Handler) handleAssetVideoPlayback(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusNotFound, "asset not found")
 		return
 	}
+	// A motion photo is one file: the still, then the MP4 the camera appended.
+	// Serving the trailing section as a range of the original gives the client a
+	// seekable video with no ffmpeg run, no re-encode and no second copy.
+	if asset.Type == "IMAGE" && asset.EncodedVideoPath == "" && h.w5ServeMotionPhoto(w, r, asset) {
+		return
+	}
 	relPath := asset.EncodedVideoPath
 	contentType := "video/mp4"
 	if relPath == "" {
@@ -1384,6 +1414,33 @@ func (h *Handler) handleAssetVideoPlayback(w http.ResponseWriter, r *http.Reques
 		contentType = asset.OriginalMimeType
 	}
 	h.w5ServeStream(w, r, relPath, contentType)
+}
+
+// w5ServeMotionPhoto answers the playback route for a still that carries an
+// appended video, and reports whether it did. Detection reads the JPEG header
+// and at most the trailing XMP window, so a still without a video costs one
+// bounded probe and then falls through to the ordinary delivery path.
+func (h *Handler) w5ServeMotionPhoto(w http.ResponseWriter, r *http.Request, asset *store.Asset) bool {
+	if h.dav == nil || asset.OriginalPath == "" {
+		return false
+	}
+	rr, err := h.dav.OpenRange(r.Context(), asset.OriginalPath)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = rr.Close() }()
+	mp, ok := media.DetectMotionPhoto(rr, rr.Size())
+	if !ok {
+		return false
+	}
+	// The section is a reader over the original, so ServeContent answers range
+	// requests by seeking inside it and the still is never read.
+	w.Header().Set("Content-Type", mp.MimeType)
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	http.ServeContent(w, r, path.Base(asset.OriginalPath)+".mp4", asset.FileModifiedAt,
+		media.OpenMotionPhotoVideo(rr, mp))
+	return true
 }
 
 // w5ServeStream delivers an original or video. Delivery follows, in order:

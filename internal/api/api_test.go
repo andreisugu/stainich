@@ -15,6 +15,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -49,7 +50,56 @@ type w5MockDAV struct {
 	// it answered with, so a test can count exactly what a code path asked the
 	// storage host for instead of inferring it from the file tree.
 	calls []w5DAVCall
-	srv   *httptest.Server
+	// served counts the payload bytes the mock has written, so a test can prove
+	// a ranged read stayed bounded instead of downloading the whole object.
+	served int64
+	// noRanges models a host that advertises no byte-range support, which is the
+	// one thing a ranged read has to refuse rather than guess at.
+	noRanges bool
+	srv      *httptest.Server
+}
+
+// servedBytes adds to the payload-byte counter and reports the new total.
+func (m *w5MockDAV) servedBytes(n int64) int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.served += n
+	return m.served
+}
+
+// bytesServed reports how many payload bytes the mock has written so far.
+func (m *w5MockDAV) bytesServed() int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.served
+}
+
+// w5ParseByteRange reads a single "bytes=start-end" range and clips it to size.
+// It reports false for an absent or malformed header, which is what makes the
+// mock answer a plain GET the way the real host does.
+func w5ParseByteRange(header string, size int64) (int64, int64, bool) {
+	spec, ok := strings.CutPrefix(strings.TrimSpace(header), "bytes=")
+	if !ok {
+		return 0, 0, false
+	}
+	first, last, found := strings.Cut(spec, "-")
+	if !found || first == "" {
+		return 0, 0, false
+	}
+	start, err := strconv.ParseInt(first, 10, 64)
+	if err != nil || start < 0 {
+		return 0, 0, false
+	}
+	end := size - 1
+	if last != "" {
+		if end, err = strconv.ParseInt(last, 10, 64); err != nil {
+			return 0, 0, false
+		}
+	}
+	if end > size-1 {
+		end = size - 1
+	}
+	return start, end, true
 }
 
 // w5DAVCall is one request the mock WebDAV server served.
@@ -100,10 +150,11 @@ func (m *w5MockDAV) serve(w http.ResponseWriter, r *http.Request) {
 		m.types[r.URL.Path] = r.Header.Get("Content-Type")
 		m.mu.Unlock()
 		w.WriteHeader(http.StatusCreated)
-	case "GET":
+	case "HEAD":
 		m.mu.Lock()
 		body, ok := m.files[r.URL.Path]
 		contentType := m.types[r.URL.Path]
+		ranges := !m.noRanges
 		m.mu.Unlock()
 		if !ok {
 			http.NotFound(w, r)
@@ -114,6 +165,43 @@ func (m *w5MockDAV) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		if ranges {
+			w.Header().Set("Accept-Ranges", "bytes")
+		}
+		w.WriteHeader(http.StatusOK)
+	case "GET":
+		m.mu.Lock()
+		body, ok := m.files[r.URL.Path]
+		contentType := m.types[r.URL.Path]
+		ranges := !m.noRanges
+		m.mu.Unlock()
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		if contentType == "" {
+			contentType = "application/octet-stream"
+		}
+		w.Header().Set("Content-Type", contentType)
+		if ranges {
+			w.Header().Set("Accept-Ranges", "bytes")
+		}
+		if start, end, ranged := w5ParseByteRange(r.Header.Get("Range"), int64(len(body))); ranged && ranges {
+			if start > int64(len(body)) || start > end {
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+			chunk := body[start : end+1]
+			w.Header().Set("Content-Range",
+				fmt.Sprintf("bytes %d-%d/%d", start, end, len(body)))
+			w.Header().Set("Content-Length", strconv.Itoa(len(chunk)))
+			m.servedBytes(int64(len(chunk)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(chunk)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		m.servedBytes(int64(len(body)))
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(body)
 	case "DELETE":

@@ -29,8 +29,8 @@ Stainich stores more than it can render. That is the whole gap.
 | AVIF | `.avif` | yes | yes | **no** | no decoder |
 | JPEG XL | `.jxl` | yes | yes | **no** | no decoder |
 | SVG | `.svg` | yes | yes | **no** | needs a rasteriser |
-| DNG / RAW | `.dng` `.raw` | yes | dng only | **no** | sensor data needs libraw-class decoding (cgo); the embedded-JPEG preview reader is in tree but not wired, see [RAW previews and motion photos](#raw-previews-and-motion-photos-engine-in-tree-not-yet-wired) |
-| RW2 | `.rw2` | yes | no | **no** | Panasonic raw |
+| DNG / RAW | `.dng` `.cr2` `.cr3` `.nef` `.arw` `.rw2` `.orf` `.raf` `.pef` `.srw` | yes | yes | **yes** (embedded JPEG) | sensor data still needs libraw-class decoding; the camera's own preview is extracted and rendered, see [RAW previews and motion photos](#raw-previews-and-motion-photos) |
+| RW2 | `.rw2` | yes | yes | **yes** (embedded JPEG) | Panasonic raw; `JpgFromRaw` (0x002E) |
 | JPEG 2000 | `.jp2` | yes | no | **no** | no decoder |
 | PSD | `.psd` | yes | no | **no** | needs a PSD reader |
 
@@ -182,12 +182,18 @@ Ordered by files affected in this library, cheapest first.
 6. **HEIC/HEIF, AVIF, JPEG XL, JPEG 2000, SVG stills** — one decoder each. Zero
    files today; matters the day an iPhone uploads HEIC.
 7. **MTS/MPEG-TS** — a new container reader plus H.264-only decode; 51 files.
-8. **RAW/RW2/DNG, PSD, AVI, MPEG-2, WMV, MXF** — cgo libraw, or decoders that do
-   not exist in usable pure-Go form. Out of scope for a `CGO_ENABLED=0` binary.
+8. **RAW/DNG/RW2 previews** — done 2026-12-13, no new dependency: the camera's
+   own embedded JPEG is extracted from the container and rendered, so a RAW
+   gets a real tile without a libraw-class decode. Sensor data is still
+   undecoded by design. Numbers below.
+9. **PSD, AVI, MPEG-2, WMV, MXF** — cgo libraw, or decoders that do not exist in
+   usable pure-Go form. Out of scope for a `CGO_ENABLED=0` binary.
 
-Explicitly not planned: transcoding/HLS, motion-photo splitting, browser-side
-HEIC conversion. The first two are the reason ffmpeg would otherwise be needed,
-and both were declined on purpose.
+Explicitly not planned: transcoding/HLS and browser-side HEIC conversion. The
+first is the reason ffmpeg would otherwise be needed, and it was declined on
+purpose. Motion photos are the other thing ffmpeg is usually brought in for, and
+they are now served without it — the appended MP4 is a byte range of the
+original, see below.
 
 ## XMP import numbers (2026-12-11)
 
@@ -390,7 +396,7 @@ part of it can be this change's extra buffer, and the peak is the post-restart
 reset the FLV measurement already saw. 4 KB of matrix parsing does not move the
 cgroup headroom.
 
-## RAW previews and motion photos (engine in tree, not yet wired)
+## RAW previews and motion photos
 
 Two readers landed in `internal/media` without touching `go.mod`:
 
@@ -417,15 +423,35 @@ the largest valid one. A grid tile therefore renders from the camera's ~30 KB
 preview, and the full decode budget check still applies to the chosen preview
 before any pixel memory is allocated.
 
+They are reachable end to end since 2026-12-13:
+
+| Where | What it does |
+| --- | --- |
+| `media.ClassifyExt` / `media.ProbeHeader` | the ten RAW extensions classify as `IMAGE` with their own MIME type, and the header probe reads the camera fields through `ExtractMeta` |
+| `GET /api/server/media-types` | advertises all ten `image/x-*` RAW types, so the app knows the server accepts them |
+| `POST /api/assets` | a RAW is stored as an `IMAGE` and its tile hash and dimensions come from the embedded preview through `GenerateFromReader` |
+| `GET /api/assets/{id}/thumbnail?size=thumbnail\|preview` | opens a range reader on the original and renders `GenerateFromReaderAt` inside the decode slot |
+| `GET /api/assets/{id}/video/playback` | answers a motion photo's still with the appended MP4 as a `video/mp4` range of the original |
+
+The measured cost is the reason the range reader is there rather than a plain
+download. A synthetic 16 MiB DNG carrying a 1600x1200 embedded preview, served
+by a byte-range WebDAV host, was rendered at both sizes for:
+
+| Request | Bytes read from storage | Of the file |
+| --- | --- | --- |
+| `?size=thumbnail` | 1,310,720 | 7.8% |
+| `?size=preview` | 1,310,720 | 7.8% |
+
+Five 256 KiB blocks: the 1 MiB header window the IFD walk reads, plus the block
+the preview itself sits in — the preview was placed 2 MiB into the file to prove
+the reader seeks. The padding after it never crosses the wire, which is the whole
+point: the same preview costs the same five blocks whatever the sensor size. A
+host that answers no byte ranges refuses the tile as unavailable instead of
+falling back to decoding the container as an image.
+
 Neither reader decodes anything the tree could not already decode: the RAW path
 extracts a JPEG the camera wrote, and the motion-photo path reads an XMP length
 and validates the box at the computed offset. Both are `CGO_ENABLED=0` and add
-no dependency.
-
-They are **not reachable from the API or the scanner yet**. This commit carries
-the engine and its tests only; the follow-up wires `IsRAWExtension` into
-`ClassifyExt`/`ProbeHeader`, `GenerateFromReaderAt` into the upload and grid
-paths, and `DetectMotionPhoto` into the importer. Until that lands the Images
-table above is still the accurate answer for what renders, and a motion photo is
-still imported as two assets.
+no dependency. A motion photo stays one asset with `type = "IMAGE"`, so the
+timeline still shows the still, and the video is never duplicated or re-encoded.
 

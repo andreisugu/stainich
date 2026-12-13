@@ -62,6 +62,29 @@ func ClassifyExt(filename string) (assetType string, mimeType string, supported 
 		return "IMAGE", "image/bmp", true
 	case ".tif", ".tiff":
 		return "IMAGE", "image/tiff", true
+	// A RAW container is an IMAGE: it carries a JPEG preview an ordinary
+	// thumbnail pipeline cannot reach, which is why the scanner admits it here
+	// and the thumbnailer routes it to ExtractRAWPreview.
+	case ".dng":
+		return "IMAGE", "image/x-adobe-dng", true
+	case ".cr2":
+		return "IMAGE", "image/x-canon-cr2", true
+	case ".cr3":
+		return "IMAGE", "image/x-canon-cr3", true
+	case ".nef":
+		return "IMAGE", "image/x-nikon-nef", true
+	case ".arw":
+		return "IMAGE", "image/x-sony-arw", true
+	case ".rw2":
+		return "IMAGE", "image/x-panasonic-rw2", true
+	case ".orf":
+		return "IMAGE", "image/x-olympus-orf", true
+	case ".raf":
+		return "IMAGE", "image/x-fuji-raf", true
+	case ".pef":
+		return "IMAGE", "image/x-pentax-pef", true
+	case ".srw":
+		return "IMAGE", "image/x-samsung-srw", true
 	case ".mp4", ".m4v":
 		return "VIDEO", "video/mp4", true
 	case ".mov":
@@ -90,16 +113,23 @@ func ProbeHeader(filename string, head []byte) Meta {
 		return Meta{MimeType: mimeType}
 	}
 	m := Meta{MimeType: mimeType, AssetType: assetType}
-	if len(head) >= 4 {
-		switch {
-		case head[0] == 0xFF && head[1] == 0xD8:
-			parseJPEG(head, &m)
-		case len(head) >= 12 && string(head[4:8]) == "ftyp":
-			parseMP4(head, &m)
-		default:
-			if cfg, _, err := image.DecodeConfig(bytes.NewReader(head)); err == nil {
-				m.Width, m.Height = cfg.Width, cfg.Height
-			}
+	switch {
+	case IsRAWExtension(filepath.Ext(filename)):
+		// A RAW keeps its camera fields in a directory the image decoders cannot
+		// open, so ExtractMeta reads them out of the same head. The head stands
+		// in for the whole file: ExtractMeta consults IFD0, the RAF header and
+		// the CR3 boxes, and bounds-checks every offset it follows.
+		if raw, ok := ExtractMeta(bytes.NewReader(head), int64(len(head))); ok {
+			raw.MimeType, raw.AssetType = mimeType, assetType
+			m = raw
+		}
+	case len(head) >= 4 && head[0] == 0xFF && head[1] == 0xD8:
+		parseJPEG(head, &m)
+	case len(head) >= 12 && string(head[4:8]) == "ftyp":
+		parseMP4(head, &m)
+	case len(head) >= 4:
+		if cfg, _, err := image.DecodeConfig(bytes.NewReader(head)); err == nil {
+			m.Width, m.Height = cfg.Width, cfg.Height
 		}
 	}
 	if (m.Width == 0 || m.Height == 0) && m.AssetType == "IMAGE" {
