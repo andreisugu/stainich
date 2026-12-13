@@ -19,6 +19,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -623,6 +624,16 @@ func (c *Client) DeleteFile(ctx context.Context, relPath string) error {
 	}
 }
 
+// proxyBufPool recycles the 32 KiB copy buffer used by ProxyStream, so a
+// seeking player issuing one range request after another does not allocate a
+// fresh buffer per request.
+var proxyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 32*1024)
+		return &buf
+	},
+}
+
 // ProxyStream forwards relPath to the client with zero buffering, preserving
 // range semantics so players and <video> tags can seek.
 func (c *Client) ProxyStream(w http.ResponseWriter, r *http.Request, relPath, contentType string) error {
@@ -630,7 +641,14 @@ func (c *Client) ProxyStream(w http.ResponseWriter, r *http.Request, relPath, co
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, c.pathURL(clean), nil)
+	upstreamMethod := http.MethodGet
+	if r.Method == http.MethodHead {
+		// A proxied HEAD has to stay a HEAD upstream: answering it with a GET
+		// makes the WebDAV host start streaming the original, and the body then
+		// goes back unread, which costs a connection we could have reused.
+		upstreamMethod = http.MethodHead
+	}
+	req, err := http.NewRequestWithContext(r.Context(), upstreamMethod, c.pathURL(clean), nil)
 	if err != nil {
 		return err
 	}
@@ -676,7 +694,9 @@ func (c *Client) ProxyStream(w http.ResponseWriter, r *http.Request, relPath, co
 	if r.Method == http.MethodHead {
 		return nil
 	}
-	if _, err := io.Copy(w, resp.Body); err != nil {
+	bufp := proxyBufPool.Get().(*[]byte)
+	defer proxyBufPool.Put(bufp)
+	if _, err := io.CopyBuffer(w, resp.Body, *bufp); err != nil {
 		return fmt.Errorf("storage: proxy %s: %w", clean, err)
 	}
 	return nil

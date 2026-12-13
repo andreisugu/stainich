@@ -323,6 +323,100 @@ func TestProxyStreamPartialContent(t *testing.T) {
 	}
 }
 
+func TestProxyStreamFullBody(t *testing.T) {
+	const payload = "the whole original, byte for byte"
+	dav := newFakeDAV()
+	dav.addFile("photos/one.jpg", []byte(payload))
+	srv := httptest.NewServer(dav)
+	defer srv.Close()
+
+	c, err := NewClient(srv.URL, "", "", "", "", 0)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	if err := c.ProxyStream(rec, httptest.NewRequest(http.MethodGet, "/api/assets/x/original", nil),
+		"photos/one.jpg", "image/jpeg"); err != nil {
+		t.Fatalf("ProxyStream: %v", err)
+	}
+	res := rec.Result()
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", res.StatusCode)
+	}
+	body, _ := io.ReadAll(res.Body)
+	if string(body) != payload {
+		t.Fatalf("body = %q, want %q", body, payload)
+	}
+	if got := res.Header.Get("Content-Length"); got != strconv.Itoa(len(payload)) {
+		t.Fatalf("Content-Length = %q, want %d", got, len(payload))
+	}
+	if got := res.Header.Get("Content-Type"); got != "image/jpeg" {
+		t.Fatalf("Content-Type = %q, want image/jpeg", got)
+	}
+	if got := res.Header.Get("Accept-Ranges"); got != "bytes" {
+		t.Fatalf("Accept-Ranges = %q, want bytes", got)
+	}
+}
+
+// TestProxyStreamHeadStaysHead pins the upstream method: a proxied HEAD must not
+// become a GET, because the WebDAV host would then start streaming an original
+// whose body the proxy discards, and the connection could not be reused.
+func TestProxyStreamHeadStaysHead(t *testing.T) {
+	var mu sync.Mutex
+	var methods []string
+	const payload = "0123456789"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		methods = append(methods, r.Method)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("ETag", `"abc"`)
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			io.WriteString(w, payload)
+		}
+	}))
+	defer upstream.Close()
+
+	c, err := NewClient(upstream.URL, "", "", "", "", 0)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	if err := c.ProxyStream(rec, httptest.NewRequest(http.MethodHead, "/api/assets/x/original", nil),
+		"video/clip.mp4", "video/mp4"); err != nil {
+		t.Fatalf("ProxyStream: %v", err)
+	}
+	mu.Lock()
+	got := append([]string(nil), methods...)
+	mu.Unlock()
+	if len(got) != 1 || got[0] != http.MethodHead {
+		t.Fatalf("upstream methods = %v, want [HEAD]", got)
+	}
+
+	res := rec.Result()
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", res.StatusCode)
+	}
+	body, _ := io.ReadAll(res.Body)
+	if len(body) != 0 {
+		t.Fatalf("HEAD body = %q, want empty", body)
+	}
+	if got := res.Header.Get("Content-Length"); got != strconv.Itoa(len(payload)) {
+		t.Fatalf("Content-Length = %q, want %d", got, len(payload))
+	}
+	if got := res.Header.Get("ETag"); got != `"abc"` {
+		t.Fatalf("ETag = %q, want %q", got, `"abc"`)
+	}
+	if got := res.Header.Get("Content-Type"); got != "video/mp4" {
+		t.Fatalf("Content-Type = %q, want video/mp4", got)
+	}
+}
+
 func TestProxyStreamMissing(t *testing.T) {
 	srv := httptest.NewServer(newFakeDAV())
 	defer srv.Close()

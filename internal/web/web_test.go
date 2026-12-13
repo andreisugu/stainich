@@ -1,8 +1,12 @@
 package web
 
 import (
+	"bytes"
+	"compress/gzip"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -87,5 +91,176 @@ func TestUnknownAssetIsNotFound(t *testing.T) {
 	rec := request(t, Handler(), http.MethodGet, "/nope.png")
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("GET /nope.png: status = %d, want 404", rec.Code)
+	}
+}
+
+func TestArchiveRouteServesSPA(t *testing.T) {
+	rec := request(t, Handler(), http.MethodGet, "/archive")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /archive: status = %d, want 200", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Errorf("GET /archive: content-type = %q, want text/html", ct)
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-cache" {
+		t.Errorf("GET /archive: cache-control = %q, want no-cache", cc)
+	}
+	if !strings.Contains(rec.Body.String(), `id="app"`) {
+		t.Error("GET /archive: body is not the SPA shell")
+	}
+}
+
+func TestAssetETagIsStrongAndStable(t *testing.T) {
+	h := Handler()
+	first := request(t, h, http.MethodGet, "/app.js").Header().Get("ETag")
+	second := request(t, h, http.MethodGet, "/app.js").Header().Get("ETag")
+	if first == "" {
+		t.Fatal("GET /app.js: missing ETag")
+	}
+	if first != second {
+		t.Fatalf("ETag not stable: %q vs %q", first, second)
+	}
+	if strings.HasPrefix(first, "W/") {
+		t.Fatalf("ETag %q is weak, want strong", first)
+	}
+	if len(first) < 2 || !strings.HasPrefix(first, `"`) || !strings.HasSuffix(first, `"`) {
+		t.Fatalf("ETag %q is not a quoted string", first)
+	}
+}
+
+func TestConditionalGetReturnsNotModified(t *testing.T) {
+	h := Handler()
+	etag := request(t, h, http.MethodGet, "/app.js").Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("GET /app.js: missing ETag")
+	}
+	cases := []struct {
+		name   string
+		header string
+		want   int
+	}{
+		{"exact", etag, http.StatusNotModified},
+		{"weak", "W/" + etag, http.StatusNotModified},
+		{"list", `"other", ` + etag, http.StatusNotModified},
+		{"star", "*", http.StatusNotModified},
+		{"mismatch", `"0000000000000000000000000000000"`, http.StatusOK},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/app.js", nil)
+			req.Header.Set("If-None-Match", tc.header)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("If-None-Match %q: status = %d, want %d", tc.header, rec.Code, tc.want)
+			}
+			if tc.want == http.StatusNotModified {
+				if rec.Body.Len() != 0 {
+					t.Errorf("If-None-Match %q: body = %d bytes, want 0", tc.header, rec.Body.Len())
+				}
+				if got := rec.Header().Get("ETag"); got != etag {
+					t.Errorf("304 ETag = %q, want %q", got, etag)
+				}
+			}
+		})
+	}
+}
+
+func getWithHeader(t *testing.T, h http.Handler, method, target, name, value string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, target, nil)
+	req.Header.Set(name, value)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestGzipNegotiationRoundTrips(t *testing.T) {
+	h := Handler()
+	plain := request(t, h, http.MethodGet, "/app.js")
+	if plain.Code != http.StatusOK {
+		t.Fatalf("plain GET: status = %d", plain.Code)
+	}
+	if enc := plain.Header().Get("Content-Encoding"); enc != "" {
+		t.Fatalf("plain GET: content-encoding = %q, want empty", enc)
+	}
+
+	zipped := getWithHeader(t, h, http.MethodGet, "/app.js", "Accept-Encoding", "gzip")
+	if zipped.Code != http.StatusOK {
+		t.Fatalf("gzip GET: status = %d", zipped.Code)
+	}
+	if enc := zipped.Header().Get("Content-Encoding"); enc != "gzip" {
+		t.Fatalf("gzip GET: content-encoding = %q, want gzip", enc)
+	}
+	if vary := zipped.Header().Get("Vary"); vary != "Accept-Encoding" {
+		t.Fatalf("gzip GET: vary = %q, want Accept-Encoding", vary)
+	}
+	if zipped.Body.Len() >= plain.Body.Len() {
+		t.Fatalf("gzip payload = %d bytes, want smaller than %d", zipped.Body.Len(), plain.Body.Len())
+	}
+	if got := zipped.Header().Get("Content-Length"); got != strconv.Itoa(zipped.Body.Len()) {
+		t.Fatalf("gzip GET: content-length = %q, want %d", got, zipped.Body.Len())
+	}
+
+	zr, err := gzip.NewReader(bytes.NewReader(zipped.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	defer zr.Close()
+	unpacked, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatalf("gunzip: %v", err)
+	}
+	if !bytes.Equal(unpacked, plain.Body.Bytes()) {
+		t.Fatalf("gunzipped body differs: %d vs %d bytes", len(unpacked), plain.Body.Len())
+	}
+}
+
+func TestGzipRejectedWhenQualityZero(t *testing.T) {
+	rec := getWithHeader(t, Handler(), http.MethodGet, "/app.js", "Accept-Encoding", "gzip;q=0")
+	if enc := rec.Header().Get("Content-Encoding"); enc != "" {
+		t.Fatalf("gzip;q=0: content-encoding = %q, want empty", enc)
+	}
+	plain := request(t, Handler(), http.MethodGet, "/app.js")
+	if rec.Body.Len() != plain.Body.Len() {
+		t.Fatalf("gzip;q=0 body = %d bytes, want %d", rec.Body.Len(), plain.Body.Len())
+	}
+	if !bytes.Equal(rec.Body.Bytes(), plain.Body.Bytes()) {
+		t.Fatal("gzip;q=0 body is not the uncompressed asset")
+	}
+}
+
+func TestHeadReportsLengthWithoutBody(t *testing.T) {
+	h := Handler()
+	for _, encoding := range []string{"", "gzip"} {
+		req := httptest.NewRequest(http.MethodHead, "/app.js", nil)
+		if encoding != "" {
+			req.Header.Set("Accept-Encoding", encoding)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("HEAD (accept-encoding=%q): status = %d, want 200", encoding, rec.Code)
+		}
+		if rec.Body.Len() != 0 {
+			t.Errorf("HEAD (accept-encoding=%q): body = %d bytes, want 0", encoding, rec.Body.Len())
+		}
+		length, err := strconv.Atoi(rec.Header().Get("Content-Length"))
+		if err != nil || length <= 0 {
+			t.Fatalf("HEAD (accept-encoding=%q): content-length = %q", encoding, rec.Header().Get("Content-Length"))
+		}
+
+		get := httptest.NewRequest(http.MethodGet, "/app.js", nil)
+		if encoding != "" {
+			get.Header.Set("Accept-Encoding", encoding)
+		}
+		recGet := httptest.NewRecorder()
+		h.ServeHTTP(recGet, get)
+		if length != recGet.Body.Len() {
+			t.Errorf("HEAD (accept-encoding=%q): content-length = %d, GET body = %d", encoding, length, recGet.Body.Len())
+		}
+		if enc := rec.Header().Get("Content-Encoding"); enc != recGet.Header().Get("Content-Encoding") {
+			t.Errorf("HEAD content-encoding = %q, GET = %q", enc, recGet.Header().Get("Content-Encoding"))
+		}
 	}
 }

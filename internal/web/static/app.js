@@ -171,7 +171,9 @@
     state.user = null;
     try { localStorage.removeItem(TOKEN_KEY); } catch (e) { /* ignore */ }
     try { localStorage.removeItem(ADMIN_KEY); } catch (e) { /* ignore */ }
-    document.cookie = 'immich_access_token=; Path=/; Max-Age=0; SameSite=Lax';
+    var cookie = 'immich_access_token=; Path=/; Max-Age=0; SameSite=Lax';
+    if (location.protocol === 'https:') cookie += '; Secure';
+    document.cookie = cookie;
   }
 
   function adminHint() {
@@ -1558,11 +1560,24 @@
   }
 
   function personThumbURL(person) {
-    var raw = person.thumbnailPath || person.faceAssetId || '';
+    if (person && person.id) return API + '/people/' + encodeURIComponent(person.id) + '/thumbnail';
+    var raw = (person && (person.thumbnailPath || person.faceAssetId)) || '';
     if (!raw) return '';
     var m = String(raw).match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
     var id = m ? m[0] : String(raw);
     return assetURL(id, 'thumbnail', 'thumbnail');
+  }
+
+  function peopleToggleLabel(unnamed) {
+    return state.showUnnamed ? 'Hide unnamed' : 'Show unnamed (' + unnamed + ')';
+  }
+
+  function setButtonLabel(button, label) {
+    var span = button.querySelector('.btn-label');
+    if (span) span.textContent = label;
+    else button.appendChild(el('span', 'btn-label', label));
+    button.title = label;
+    button.setAttribute('aria-label', label);
   }
 
   async function viewPeople() {
@@ -1573,12 +1588,12 @@
       var people = peopleFrom(await api('/people'));
       state.people = people;
       var unnamed = people.filter(function (p) { return !(p.name && p.name.trim()); }).length;
-      setHeader('People', 'Named faces imported from your library', [
-        actionButton(state.showUnnamed ? 'Hide unnamed' : 'Show unnamed (' + unnamed + ')', 'people', function () {
-          state.showUnnamed = !state.showUnnamed;
-          viewPeople();
-        }, 'ghost')
-      ]);
+      var toggle = actionButton(peopleToggleLabel(unnamed), 'people', function () {
+        state.showUnnamed = !state.showUnnamed;
+        setButtonLabel(toggle, peopleToggleLabel(unnamed));
+        renderPeopleGrid(view, state.people);
+      }, 'ghost');
+      setHeader('People', 'Named faces imported from your library', [toggle]);
       renderPeopleGrid(view, people);
     } catch (err) {
       renderErrorState(view, err.message, 'Could not load people');
@@ -1592,7 +1607,7 @@
       var empty = el('div', 'empty');
       empty.appendChild(icon('people'));
       empty.appendChild(el('h3', '', 'No named people yet'));
-      empty.appendChild(el('p', '', 'Named faces from your Immich backup will appear here. Stainich does not run any ML models.'));
+      empty.appendChild(el('p', '', 'Named faces from your library will appear here.'));
       view.appendChild(empty);
       return;
     }
@@ -1684,6 +1699,32 @@
     return [];
   }
 
+  /* /api/search/explore answers Immich's grouped shape
+     ([{fieldName: "exifInfo.city", items: [{value, data}]}]). The older object
+     shape (data.city, data.country, data.state) is still accepted. */
+  var EXPLORE_FIELDS = [
+    ['Cities', 'exifInfo.city'],
+    ['Countries', 'exifInfo.country'],
+    ['States', 'exifInfo.state']
+  ];
+
+  function exploreGroups(data) {
+    var byField = {};
+    if (Array.isArray(data)) {
+      data.forEach(function (group) {
+        if (!group || !group.fieldName) return;
+        byField[group.fieldName] = normalizeExplore(group.items);
+      });
+    } else if (data && typeof data === 'object') {
+      byField['exifInfo.city'] = normalizeExplore(data.city);
+      byField['exifInfo.country'] = normalizeExplore(data.country);
+      byField['exifInfo.state'] = normalizeExplore(data.state);
+    }
+    return EXPLORE_FIELDS.map(function (pair) {
+      return [pair[0], byField[pair[1]] || []];
+    });
+  }
+
   function viewSearch() {
     setActiveNav('search');
     setHeader('Places & Search', 'Search by place, camera, person or description');
@@ -1762,11 +1803,7 @@
 
     api('/search/explore').then(function (data) {
       chipGroups.replaceChildren();
-      var groups = [
-        ['Cities', normalizeExplore(data && data.city)],
-        ['Countries', normalizeExplore(data && data.country)],
-        ['States', normalizeExplore(data && data.state)]
-      ];
+      var groups = exploreGroups(data);
       groups.forEach(function (group) {
         if (!group[1].length) return;
         var wrap = el('div', 'chip-group');
@@ -2143,7 +2180,7 @@
     view.appendChild(page);
 
     function renderStats(data) {
-      var db = (data && (data.db || data.library || data.stats)) || data || {};
+      var db = (data && (data.database || data.db || data.library || data.stats)) || data || {};
       var runtime = (data && (data.runtime || data.go || data.memory)) || data || {};
       var usage = pick(db, ['usageBytes', 'totalBytes', 'storageBytes', 'usedBytes', 'usage'], null);
       if (usage === null) {
