@@ -1,6 +1,7 @@
 package store
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -126,5 +127,119 @@ func TestQueryAssetsSkipCount(t *testing.T) {
 	}
 	if counted != 2 {
 		t.Fatalf("counted total = %d, want 2", counted)
+	}
+}
+
+// TestRepresentativeCityAssetPlanIsACitySeek pins the shape that took the explore
+// screen from 4.6-6.4 s to a handful of seeks. Asking QueryAssets for the same one
+// thumbnail (City filter, size 1) materialised every asset id in the city from
+// asset_exif, joined assets, sorted the lot by date and discarded all but one row.
+// Driven from the city index instead, the walk is a seek into idx_asset_exif_city
+// and a primary-key probe of the one asset, so LIMIT 1 stops immediately.
+//
+// The plan, not the clock: on a test database both shapes measure microseconds, so
+// only EXPLAIN QUERY PLAN can tell them apart.
+func TestRepresentativeCityAssetPlanIsACitySeek(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+	owner := mustUser(t, s, "rep-plan@example.com")
+
+	for _, tc := range []struct {
+		name    string
+		country string
+	}{
+		{"city only", ""},
+		{"city and country", "Portugal"},
+	} {
+		q, args := representativeCityAssetQuery(owner.ID, "Lisbon", tc.country)
+		plan := explainPlan(t, s, q, args...)
+		joined := strings.Join(plan, "\n")
+		if !strings.HasPrefix(plan[0], "SEARCH e USING INDEX idx_asset_exif_city (city=?)") {
+			t.Fatalf("%s: query does not drive from idx_asset_exif_city:\n%s", tc.name, joined)
+		}
+		if !strings.Contains(joined, "SEARCH a USING INDEX") {
+			t.Fatalf("%s: query does not probe assets through an index:\n%s", tc.name, joined)
+		}
+		if strings.Contains(joined, "SCAN") {
+			t.Fatalf("%s: query scans a table:\n%s", tc.name, joined)
+		}
+		if strings.Contains(joined, "TEMP B-TREE") {
+			t.Fatalf("%s: query sorts instead of stopping at the first row:\n%s", tc.name, joined)
+		}
+	}
+}
+
+// TestRepresentativeCityAssetReturnsOneLiveCopy: the explore row must show a photo
+// the user can still open — the owner's, not trashed, not locked — and must say so
+// with a nil rather than an error when a place has none left.
+func TestRepresentativeCityAssetReturnsOneLiveCopy(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+	owner := mustUser(t, s, "rep@example.com")
+	other := mustUser(t, s, "rep-other@example.com")
+	now := time.Now().UTC()
+
+	lisbon := mustAsset(t, s, owner.ID, "lisbon-live.jpg", now, "sum-rep-lisbon")
+	lisbonGone := mustAsset(t, s, owner.ID, "lisbon-gone.jpg", now.Add(time.Minute), "sum-rep-lisbon-gone")
+	lisbonLocked := mustAsset(t, s, owner.ID, "lisbon-locked.jpg", now.Add(2*time.Minute), "sum-rep-lisbon-locked")
+	lisbonForeign := mustAsset(t, s, other.ID, "lisbon-foreign.jpg", now.Add(3*time.Minute), "sum-rep-lisbon-fo")
+	portoGone := mustAsset(t, s, owner.ID, "porto-gone.jpg", now.Add(4*time.Minute), "sum-rep-porto-gone")
+	portoForeign := mustAsset(t, s, other.ID, "porto-foreign.jpg", now.Add(5*time.Minute), "sum-rep-porto-fo")
+	springfieldUS := mustAsset(t, s, owner.ID, "springfield-us.jpg", now.Add(6*time.Minute), "sum-rep-sp-us")
+	springfieldCA := mustAsset(t, s, owner.ID, "springfield-ca.jpg", now.Add(7*time.Minute), "sum-rep-sp-ca")
+
+	for assetID, place := range map[string][2]string{
+		lisbon.ID:        {"Lisbon", "Portugal"},
+		lisbonGone.ID:    {"Lisbon", "Portugal"},
+		lisbonLocked.ID:  {"Lisbon", "Portugal"},
+		lisbonForeign.ID: {"Lisbon", "Portugal"},
+		portoGone.ID:     {"Porto", "Portugal"},
+		portoForeign.ID:  {"Porto", "Portugal"},
+		springfieldUS.ID: {"Springfield", "United States"},
+		springfieldCA.ID: {"Springfield", "Canada"},
+	} {
+		putCity(t, s, assetID, place[0], "", place[1])
+	}
+	setCityVisibility(t, s, owner.ID, lisbonLocked.ID, "locked")
+	setCityVisibility(t, s, owner.ID, springfieldCA.ID, "locked")
+	if err := s.TrashAssets(owner.ID, []string{lisbonGone.ID, portoGone.ID}); err != nil {
+		t.Fatalf("TrashAssets: %v", err)
+	}
+
+	got, err := s.RepresentativeCityAsset(owner.ID, "Lisbon", "")
+	if err != nil {
+		t.Fatalf("RepresentativeCityAsset(Lisbon): %v", err)
+	}
+	if got == nil || got.ID != lisbon.ID {
+		t.Fatalf("Lisbon representative = %+v, want the live unlocked copy", got)
+	}
+	if got.Exif == nil || got.Exif.City != "Lisbon" {
+		t.Fatalf("representative carries no exif: %+v", got.Exif)
+	}
+
+	// Porto holds nothing of this owner's that is still visible, and the other
+	// owner's copy must not stand in for it.
+	if got, err := s.RepresentativeCityAsset(owner.ID, "Porto", ""); err != nil || got != nil {
+		t.Fatalf("Porto representative = %+v (%v), want nil for an emptied place", got, err)
+	}
+	if got, err := s.RepresentativeCityAsset(other.ID, "Porto", ""); err != nil || got == nil || got.ID != portoForeign.ID {
+		t.Fatalf("other owner's Porto representative = %+v (%v)", got, err)
+	}
+
+	// The same name in two countries resolves by country when the caller passes
+	// one, and the locked copy never wins.
+	if got, err := s.RepresentativeCityAsset(owner.ID, "Springfield", "United States"); err != nil || got == nil || got.ID != springfieldUS.ID {
+		t.Fatalf("Springfield/US representative = %+v (%v)", got, err)
+	}
+	if got, err := s.RepresentativeCityAsset(owner.ID, "Springfield", "Canada"); err != nil || got != nil {
+		t.Fatalf("Springfield/CA representative = %+v (%v), want nil where the only copy is locked", got, err)
+	}
+
+	// No place, no asset, no error.
+	if got, err := s.RepresentativeCityAsset(owner.ID, "Atlantis", ""); err != nil || got != nil {
+		t.Fatalf("Atlantis representative = %+v (%v), want nil", got, err)
+	}
+	if got, err := s.RepresentativeCityAsset(owner.ID, "  ", ""); err != nil || got != nil {
+		t.Fatalf("blank city representative = %+v (%v), want nil", got, err)
 	}
 }

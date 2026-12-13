@@ -22,54 +22,40 @@ type DuplicateGroup struct {
 }
 
 // DuplicateGroups lists the groups the dedupe screen shows: the perceptual
-// groups a previous ComputeDuplicateGroups run stored, plus any checksum group
-// the catalogue still holds.
+// groups a previous ComputeDuplicateGroups run stored in asset_duplicates.
 //
-// The stored groups are read from asset_duplicates, which is small by design, so
-// this endpoint never touches the library's indexes. Members are re-checked
-// against the live set on the way out: a copy that was trashed or locked since
-// the run must not be offered for deletion, and a group left with fewer than two
-// live members is dropped rather than shown as a group of one.
+// There is no checksum scan behind this endpoint. idx_assets_checksum_unique
+// makes a second live asset per (owner, checksum) impossible at write time, so a
+// GROUP BY checksum HAVING COUNT(*) > 1 over the assets table can only ever
+// answer []; on a 221k-asset library it still walked every entry of that index,
+// and measured 11-38 s per request to prove the empty answer. The stored groups
+// live in a table sized by the number of groups a human will review, so reading
+// them is microseconds when the dedupe run has found nothing.
+//
+// Members are re-checked against the live set on the way out: a copy that was
+// trashed or locked since the run must not be offered for deletion, and a group
+// left with fewer than two live members is dropped rather than shown as a group
+// of one.
 func (s *Store) DuplicateGroups(ownerID string, limit int) ([]DuplicateGroup, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 100
 	}
-	perceptual, err := s.storedDuplicateGroups(ownerID, limit)
-	if err != nil {
-		return nil, err
-	}
-	checksum, err := s.checksumDuplicateGroups(ownerID, limit)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]DuplicateGroup, 0, len(perceptual)+len(checksum))
-	seen := make(map[string]bool, len(perceptual)+len(checksum))
-	for _, group := range perceptual {
-		seen[assetSetKey(group.AssetIDs)] = true
-		out = append(out, group)
-	}
-	for _, group := range checksum {
-		// A pair the perceptual screen already reported must not appear twice
-		// with two different IDs: the app would show the same two photos in two
-		// cards.
-		if seen[assetSetKey(group.AssetIDs)] {
-			continue
-		}
-		out = append(out, group)
-	}
-	if len(out) > limit {
-		out = out[:limit]
-	}
-	return out, nil
+	return s.storedDuplicateGroups(ownerID, limit)
 }
 
-// storedDuplicateGroups reads the perceptual groups of a previous run.
-func (s *Store) storedDuplicateGroups(ownerID string, limit int) ([]DuplicateGroup, error) {
-	rows, err := s.reader().Query(`SELECT d.duplicate_id, d.asset_id, d.is_suggested
+// storedDuplicateGroupsSQL reads the perceptual groups of a previous run. It is a
+// package variable so the plan test can pin the tables SQLite touches: the walk
+// starts and ends in asset_duplicates, and neither the assets index over checksums
+// nor a scan of assets may appear in it.
+var storedDuplicateGroupsSQL = `SELECT d.duplicate_id, d.asset_id, d.is_suggested
 		FROM asset_duplicates d JOIN assets a ON a.id = d.asset_id
 		WHERE d.owner_id = ? AND d.dismissed = 0
 		  AND a.deleted_at IS NULL AND a.visibility <> 'locked'
-		ORDER BY d.duplicate_id ASC, a.file_created_at ASC, a.id ASC`, ownerID)
+		ORDER BY d.duplicate_id ASC, a.file_created_at ASC, a.id ASC`
+
+// storedDuplicateGroups reads the perceptual groups of a previous run.
+func (s *Store) storedDuplicateGroups(ownerID string, limit int) ([]DuplicateGroup, error) {
+	rows, err := s.reader().Query(storedDuplicateGroupsSQL, ownerID)
 	if err != nil {
 		return nil, fmt.Errorf("store: duplicate groups: %w", err)
 	}
@@ -113,67 +99,9 @@ func (s *Store) storedDuplicateGroups(ownerID string, limit int) ([]DuplicateGro
 	return kept, nil
 }
 
-// checksumDuplicateGroups finds checksums that appear more than once for an
-// owner. It caps the number of groups so a pathological library cannot make this
-// endpoint expensive: duplicates are reviewed by hand, nobody scrolls past a
-// hundred.
-func (s *Store) checksumDuplicateGroups(ownerID string, limit int) ([]DuplicateGroup, error) {
-	// The predicate matches idx_assets_checksum_unique exactly (owner_id,
-	// checksum, WHERE checksum != '' AND deleted_at IS NULL) so the GROUP BY
-	// runs index-only. Adding visibility <> 'locked' here instead forces a table
-	// page per row: 94 s on a 221k-asset library against 0.5 s index-only.
-	// Locked copies are still filtered when the members are loaded below, and a
-	// group left with fewer than two members is dropped, so the answer is the
-	// same. That index also makes a group of two impossible for live assets.
-	rows, err := s.reader().Query(`SELECT checksum, COUNT(*) AS n FROM assets
-		WHERE owner_id = ? AND deleted_at IS NULL AND checksum <> ''
-		GROUP BY checksum HAVING n > 1 ORDER BY n DESC, checksum LIMIT ?`, ownerID, limit)
-	if err != nil {
-		return nil, fmt.Errorf("store: duplicate groups: %w", err)
-	}
-	defer rows.Close()
-	checksums := make([]string, 0, limit)
-	for rows.Next() {
-		var checksum string
-		var n int
-		if err := rows.Scan(&checksum, &n); err != nil {
-			return nil, fmt.Errorf("store: duplicate groups: %w", err)
-		}
-		checksums = append(checksums, checksum)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("store: duplicate groups: %w", err)
-	}
-	out := make([]DuplicateGroup, 0, len(checksums))
-	for _, checksum := range checksums {
-		arows, err := s.reader().Query(`SELECT id FROM assets
-			WHERE owner_id = ? AND checksum = ? AND deleted_at IS NULL AND visibility <> 'locked'
-			ORDER BY file_created_at ASC, id ASC`, ownerID, checksum)
-		if err != nil {
-			return nil, fmt.Errorf("store: duplicate members: %w", err)
-		}
-		ids := make([]string, 0, 4)
-		for arows.Next() {
-			var id string
-			if err := arows.Scan(&id); err != nil {
-				arows.Close()
-				return nil, fmt.Errorf("store: duplicate members: %w", err)
-			}
-			ids = append(ids, id)
-		}
-		if err := arows.Close(); err != nil {
-			return nil, fmt.Errorf("store: duplicate members: %w", err)
-		}
-		if len(ids) < 2 {
-			continue
-		}
-		out = append(out, DuplicateGroup{DuplicateID: checksum, AssetIDs: ids, SuggestedKeepIDs: ids[:1]})
-	}
-	return out, nil
-}
-
-// assetSetKey is a comparable form of a group's membership, used to make sure the
-// same pair of photos is never reported under two IDs.
+// assetSetKey is a comparable form of a group's membership: duplicateGroupID
+// hashes it, so the same set of photos keeps the same ID across runs and a
+// dismissal survives a recompute.
 func assetSetKey(ids []string) string {
 	sorted := append([]string(nil), ids...)
 	sort.Strings(sorted)

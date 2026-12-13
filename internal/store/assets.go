@@ -1107,6 +1107,66 @@ func (s *Store) QueryAssets(f AssetFilter) ([]Asset, int, error) {
 	return assets, total, nil
 }
 
+// RepresentativeCityAsset returns one live asset from a place, the thumbnail the
+// explore screen puts beside each city name.
+//
+// Asking QueryAssets for it (City filter, size 1, newest first) answered the same
+// question the expensive way: the city filter is a set membership test over
+// asset_exif, so SQLite materialised every asset id in the city — tens of
+// thousands for a big one — joined assets, sorted them by date and threw all but
+// one row away. Twelve cities did that twelve times and measured 4.6-6.4 s.
+//
+// Driven from asset_exif instead, idx_asset_exif_city seeks straight to the city
+// and the primary key probes the one asset row, so LIMIT 1 stops at the first
+// live copy. Country narrows the same seek when a name spans two countries.
+func (s *Store) RepresentativeCityAsset(ownerID, city, country string) (*Asset, error) {
+	city = strings.TrimSpace(city)
+	if city == "" {
+		return nil, nil
+	}
+	q, args := representativeCityAssetQuery(ownerID, city, strings.TrimSpace(country))
+	a, err := scanAsset(s.reader().QueryRow(q, args...))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: representative city asset: %w", err)
+	}
+	batch := []Asset{*a}
+	if err := s.attachExif(batch); err != nil {
+		return nil, err
+	}
+	return &batch[0], nil
+}
+
+// representativeCityAssetQuery builds the one-row place query, so the plan test
+// can explain the exact statement the explore screen runs. The CROSS JOIN pins
+// asset_exif as the outer loop the way GetMapMarkers pins its geo index: with a
+// plain JOIN and no statistics, SQLite is free to decide that scanning assets and
+// probing exif per row is the cheaper order, which is the shape that cost seconds.
+//
+// INDEXED BY keeps the walk inside the city even when a country is supplied.
+// Left to itself SQLite prefers idx_asset_exif_country for that variant, which is
+// the broader of the two: a (city, country) pair the library does not hold would
+// walk every row of the country looking for it, where the city index answers in
+// as many seeks as the city has countries.
+func representativeCityAssetQuery(ownerID, city, country string) (string, []any) {
+	where := []string{
+		"e.city = ?",
+		"a.owner_id = ?",
+		"a.deleted_at IS NULL",
+		"a.visibility <> 'locked'",
+	}
+	args := []any{city, ownerID}
+	if country != "" {
+		where = append(where, "e.country = ?")
+		args = append(args, country)
+	}
+	return `SELECT ` + assetSelectColumns + ` FROM asset_exif e INDEXED BY idx_asset_exif_city` +
+		` CROSS JOIN assets a ON a.id = e.asset_id` +
+		` WHERE ` + strings.Join(where, " AND ") + ` LIMIT 1`, args
+}
+
 // UpdateAssetFields applies a partial asset edit. Only non-nil pointers are
 // written; any successful edit bumps update_id for sync.
 func (s *Store) UpdateAssetFields(ownerID, id string, isFav *bool, visibility *string, desc *string, lat, lon *float64, rating *int, dtOrig *time.Time) (*Asset, error) {

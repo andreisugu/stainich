@@ -196,9 +196,8 @@ func (h *Handler) handleSearchExplore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// A city name identifies its group on its own unless the library holds that
-	// name in more than one country. Passing the country otherwise costs a
-	// materialised id set of every asset in it: ~200 ms against ~10 ms, twelve
-	// times over, for the same representative asset.
+	// name in more than one country. Passing the country otherwise narrows a
+	// seek the city index already answers, for the same representative asset.
 	countriesByCity := make(map[string]map[string]bool, len(cities))
 	for _, city := range cities {
 		if city.Exif == nil || city.Exif.City == "" {
@@ -212,27 +211,19 @@ func (h *Handler) handleSearchExplore(w http.ResponseWriter, r *http.Request) {
 		seen[city.Exif.Country] = true
 	}
 	items := make([]map[string]any, 0, 12)
-	notTrashed := false
 	for i := 0; i < len(cities) && i < 12; i++ {
 		city := cities[i]
 		if city.Exif == nil {
 			continue
 		}
 		data := assetToDTO(&cities[i], auth)
-		filter := store.AssetFilter{
-			OwnerID:   auth.User.ID,
-			City:      city.Exif.City,
-			IsTrashed: &notTrashed,
-			Size:      1,
-			Order:     "desc",
-			SkipCount: true,
-		}
+		country := ""
 		if len(countriesByCity[city.Exif.City]) > 1 {
-			filter.Country = city.Exif.Country
+			country = city.Exif.Country
 		}
-		representatives, _, queryErr := h.st.QueryAssets(filter)
-		if queryErr == nil && len(representatives) > 0 {
-			data = assetToDTO(&representatives[0], auth)
+		representative, queryErr := h.st.RepresentativeCityAsset(auth.User.ID, city.Exif.City, country)
+		if queryErr == nil && representative != nil {
+			data = assetToDTO(representative, auth)
 		}
 		items = append(items, map[string]any{
 			"value": city.Exif.City,
