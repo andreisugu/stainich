@@ -7,11 +7,13 @@ v3.4.2 HTTP API, so the official Immich mobile app can use it as its server,
 while originals stay on a WebDAV host and metadata stays in a local SQLite
 database. No Postgres, no Redis, no ML container, no ffmpeg.
 
-> **Status: pre-release.** The tree builds, vets and tests clean and the API is
-> pinned by a conformance test, but Stainich has never been tagged, has no
-> published binaries, and has not been run at scale by anyone else. Treat it as
-> software to evaluate, not to trust with the only copy of your library. No
-> upgrade or migration path is promised before the first tagged release.
+> **Status: early release.** `v0.1.0` is tagged and published with multi-arch
+> binaries: `linux`, `darwin`, `freebsd` and `windows`, including Raspberry Pi
+> ARMv6, ARMv7 and ARM64, each target with `SHA256SUMS.txt`. The tree builds,
+> vets and tests clean and the API is pinned by a conformance test, but it has
+> not been run at scale by anyone else, and no upgrade or migration path is
+> promised between releases yet. Treat it as early software to evaluate, not to
+> trust with the only copy of your library.
 
 ## What it is
 
@@ -19,7 +21,7 @@ database. No Postgres, no Redis, no ML container, no ffmpeg.
   scanner. The only runtime dependency is a WebDAV host you already run.
 - An Immich-compatible front door: login, API keys, timeline, albums, people,
   shared links, search, trash, upload and the v2 sync stream.
-- A frugal server: one binary of about 13.2 MiB stripped (14.0 MiB with the
+- A frugal server: one binary of about 13.3 MiB stripped (14.0 MiB with the
   opt-in video-thumbnail decoder), a self-imposed memory ceiling, and SQLite in
   WAL mode as the only database.
 
@@ -239,17 +241,18 @@ substitute for trying your app version against your deployment.
 
 **One binary, no sidecars.** `CGO_ENABLED=0 go build` produces a static binary.
 The optional video-thumbnail decoder is opt-in: `go build -tags vthumb` adds
-about 0.7 MiB (749,568 bytes measured) and the `gen2brain/h264` + `demux`
+about 0.7 MiB (753,664 bytes measured) and the `gen2brain/h264` + `demux`
 modules. It carries an H.264 patent caveat, which is why it is not in the
 default build; run `go mod tidy` with `GOFLAGS=-tags=vthumb` or the modules are
 pruned again. The Makefile adds `-trimpath -ldflags="-s -w"`. With those flags
-the build measures 13,893,816 bytes without the tag (`linux/amd64`, 13.25 MiB),
-and 14,643,384 bytes (13.97 MiB, `linux/amd64`) or 13,697,208 bytes (13.06 MiB,
+the build measures 13,951,160 bytes without the tag (`linux/amd64`, 13.30 MiB),
+and 14,704,824 bytes (14.02 MiB, `linux/amd64`) or 13,697,208 bytes (13.06 MiB,
 `linux/arm64`) with it, against the 16 MiB design budget in `ARCHITECTURE.md`.
-All three figures are `go build -trimpath -ldflags="-s -w"` on Go 1.25.5. They
-were re-measured after the rename to Stainich and did not move: the one extra
-byte per module path in the symbol table fits in the section padding the linker
-already emits.
+All three figures are `go build -trimpath -ldflags="-s -w"` on Go 1.25.5,
+re-measured on the tree `v0.1.0` was cut from: the two `amd64` builds grew
+53,248 and 61,440 bytes over the pre-release ones while the `arm64` build did
+not move, the section padding absorbing it exactly as it absorbed the rename to
+Stainich.
 
 **Multi-arch releases.** Pushing a `v*` tag runs
 `.github/workflows/release.yml`, which tests and then packages every target as

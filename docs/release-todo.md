@@ -132,12 +132,23 @@ justify an ffmpeg dependency, and each was declined on purpose.
 - [x] Pick the hosting location and add the remote, then push `main`. The
   repository is public at `https://github.com/andreisugu/stainich`, `origin`
   points at it and `main` is pushed.
-- [ ] Tag the release and state the supported Immich app version in the notes. The
-  API target is 3.4.2; the conformance test is the evidence.
-- [ ] Build and publish `linux/amd64` and `linux/arm64` binaries with checksums, or
-  say explicitly that only source is published.
-- [ ] Re-read `README.md` for claims that have aged: sizes, the pre-release banner,
-  the supported app version.
+- [x] Tag the release and state the supported Immich app version in the notes. The
+  API target is 3.4.2; the conformance test is the evidence. **Tagged:** `v0.1.0`
+  on 2026-12-13. The published notes describe the artifacts and how to pick a
+  target but do not name 3.4.2, so that half of the item still has to be added to
+  the release copy when the notes are next touched; `README.md` is the record
+  until then.
+- [x] Build and publish `linux/amd64` and `linux/arm64` binaries with checksums, or
+  say explicitly that only source is published. **Done:** the `v0.1.0` release
+  carries 18 archives plus `SHA256SUMS.txt` — `linux`
+  `amd64`/`arm64`/`armv7`/`armv6`/`riscv64`, `darwin` `arm64`/`amd64`, `freebsd`
+  `amd64` and `windows` `amd64`, each published twice, with and without
+  `-tags vthumb`.
+- [x] Re-read `README.md` for claims that have aged: sizes, the pre-release banner,
+  the supported app version. **Done** for `v0.1.0`: the banner says early release
+  and points at the tag, and the sizes were re-measured on the tagged tree —
+  13,951,160 bytes untagged and 14,704,824 bytes with `-tags vthumb` on
+  `linux/amd64`, 13,697,208 bytes on `linux/arm64`.
 - [x] Enable private vulnerability reporting on the repository, as `SECURITY.md`
   assumes it.
 - Publish only after `go test ./internal/releasecheck` is green on the exact

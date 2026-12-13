@@ -1,4 +1,4 @@
-# Wave 1, Wave 2 and Wave 3: performance, memory and security hardening
+# Wave 1, Wave 2, Wave 3 and Phase 2: performance, memory and security hardening
 
 Between `8fc9cc3` and `760bfb7` the service went from answering a person search
 with HTTP 500 while holding roughly 218 MiB resident, to answering the same
@@ -329,6 +329,129 @@ returns `HTTP/2 206 Partial Content` served by the in-process zero-buffer
 `ProxyStream`, with no redirect to a private address; `/api/system-config`
 surfaces the `externalDomain` clients actually reach; and the CORS allowlist
 refuses an unlisted origin over public HTTPS instead of reflecting it.
+
+## Phase 2 (2026-12-13): the live deployment after the release
+
+Commits `0f36ba3`, `79e1eaa`, `71bf787`, `d27b8a0`.
+
+Phase 2 added no routes. It removed work from the routes that were already
+there, and it was measured on the deployment rather than on a copy: 221,315
+assets, one 1.4 GB SQLite file, a single core under `CPUQuota=15%`, every number
+below taken over the public tunnel. Of those assets, 216,417 were live and not
+locked at the time of the run.
+
+### What landed
+
+- **Counting is O(1).** `CountAssets` used to walk the filtered set to answer a
+  size question. A trigger-maintained `asset_usage_counts` table now carries the
+  per-user totals that `GetUserUsage` and `GetStats` read, and `CountAssets`
+  fast-paths to the same rows, so a profile page costs one read instead of a
+  scan.
+- **Indexes for the scans Wave 3 left.** `idx_assets_owner_vis_del_mmdd` serves
+  `ListMemoriesOnThisDay`, whose "on this day" sort reads a month-day no
+  existing index carried. `idx_asset_exif_geo` covers the whole `GetMapMarkers`
+  scan *including* its `visibility <> 'locked'` predicate, which closed a
+  privacy bug on the way: a locked asset's GPS could reach the map. The new
+  paginated `ListPeopleAfterLimit` is backed by `idx_people_owner_update`.
+- **Less work per response.** `GetTimeBucketRows` answers a timeline bucket in
+  one slim query into a typed `timelineBucketDTO`; `RandomAsset` no longer sorts
+  a result set to pick one row; `ListPeoplePage` replaces the full person load
+  in `handleSearchPerson`; `w5MemoryDTO` and `w5AlbumByID` batch their entity
+  reads; `SearchSuggestions` reads only what a suggestion needs.
+- **The encoder got cheaper.** `dotInt8` is unrolled 8× across a 512-dimensional
+  vector, worth 10–15% on the smart-search scan.
+- **Compression at the API edge.** A pooled `gzip.BestSpeed` middleware
+  compresses API responses and streams through a `Flusher`, so a sync stream is
+  never buffered in order to be compressed. Inside that stream, a cancelled
+  client now stops the server's scan instead of letting it finish, the writer is
+  a pooled 32 KiB `bufio.Writer`, and the frames are typed DTOs. `ProxyStream`
+  uses the same pooled 32 KiB buffers, and its upstream `HEAD` is fixed.
+- **The Web UI ships pre-compressed.** `index.html` and `app.js` are gzipped at
+  build time and served with a strong SHA-256 `ETag`, so a repeat visit is a
+  `304 Not Modified`: the UI went from 161.5 KB to 39.6 KB on the wire.
+  `/archive` is a real SPA route instead of a 404, both script tags carry
+  `data-cfasync="false"` so Cloudflare's Rocket Loader stops injecting a loader
+  this app does not want, and three UI bugs are gone: the Admin `database`
+  statistics, the Explore array filters, and the cropped avatars on People.
+- **A negative cache with a bound.** A video that will not decode is remembered
+  for 24 hours in a 4096-entry table, the same shape as the codec cache, so the
+  file stays one cheap answer.
+
+### The endpoints, before and after
+
+| Measurement | Before | After | After, gzip |
+| --- | ---: | ---: | ---: |
+| `GET /api/users/me` | 12.50–31.01 s | 0.103 s | — |
+| `GET /api/stainich/stats` | 1.603 s | 0.131 s | 0.108 s |
+| `POST /api/search/metadata`, page 1, 100 assets | 0.934–2.028 s | 0.137 s | 0.146 s |
+| `POST /api/search/statistics`, `{}`, 216,417 live assets | OOM risk | 0.092 s | — |
+| `POST /api/search/statistics`, VIDEO and favourite | 45 s timeout | 0.684 s | — |
+| `GET /api/search/person?name=a` | 3.501 s | 0.395 s | 0.270 s |
+| `GET /api/memories` | 1.174 s | 0.421 s | 0.103 s |
+| `GET /api/map/markers`, 13,134 pins | 26.394 s | 1.928 s | 1.564 s |
+| `GET /api/timeline/bucket` | 0.208 s | 0.269 s | 0.091 s |
+| `POST /api/search/random`, `{}` | 2.662 s | 0.999 s | 0.257 s |
+| `GET /api/search/suggestions?q=a` | 8.324 s | 2.607 s | — |
+| `POST /api/search/smart`, warm | — | — | 1.593 s |
+
+The gzip column is what a client actually receives, and the bodies behind it
+shrank further: `POST /api/search/metadata` 142,191 B to 20,204 B (7× smaller),
+`/api/memories` 143,081 B to 16,325 B (8.8×), `/api/map/markers` 1,843,734 B to
+372,690 B (5×), `/api/timeline/bucket` 19,848 B to 5,296 B, and
+`/api/search/smart` 16,524 B to 3,173 B. Cloudflare answered
+`cf-cache-status: DYNAMIC` throughout, so each figure is origin time plus one
+round trip with nothing served from an edge cache. The smart-search row was only
+measured with compression on, which is why its columns are empty.
+
+Four rows deserve reading honestly:
+
+- `GET /api/timeline/bucket` is 61 ms *slower* before compression. The slim query
+  saved less than the middleware costs; the number a phone pays is the 0.091 s in
+  the last column.
+- The filtered `statistics` figure is the settled one. It still spikes on a cold
+  cache — the 0.684 s is a warm measurement, not a worst case.
+- `GET /api/search/suggestions` is 3.2× faster and still the slowest endpoint in
+  the table, because the remaining cost is the city scan rather than the query
+  around it. That scan is Phase 3.1's first item.
+- `GET /api/users/me` spent 12–31 s in the count alone. Its 0.103 s is the O(1)
+  table plus the 5 minute cache in front of it.
+
+### The binary and the restart
+
+`linux/amd64` with `-tags vthumb -trimpath -ldflags="-s -w"` measures 14,704,824
+bytes (14.02 MiB). Against the tree before Phase 2 that is 61,440 bytes larger;
+the untagged `linux/amd64` build moved 53,248 bytes to 13,951,160 bytes, and the
+tagged `linux/arm64` build did not move at all at 13,697,208 bytes — the same
+section-padding effect the module rename produced. `README.md` carries the three
+figures.
+
+A clean warm restart answered `200 pong` in 3.16 s, a clean stop lost no WAL
+content and took 3.39 s, and the one-time pass that built the new indexes and
+backfilled `asset_usage_counts` over the library finished in 58.67 s. The
+backfill runs once per database, not per start.
+
+### Idle memory, and the caveat on the baseline
+
+| Measurement | Before deploy | After, settled |
+| --- | ---: | ---: |
+| Service `MemoryCurrent` | 254 MiB | 8.5 MiB |
+| `VmRSS` | 41.9 MiB | 19.5 MiB |
+
+`RssAnon` settled at 7.3 MiB, the Go `heapAlloc` at 7.7 MB, and the process ran
+6 threads. The baseline in that table was taken while the old binary was under
+memory pressure, so the delta is not Phase 2's code alone: some of it is the GC
+pressure that went away once the process stopped allocating its way toward the
+cap. The after numbers are `systemctl show`, settled.
+
+### The static UI, on the wire
+
+- Rocket Loader's injected script is gone. Both script tags carry
+  `data-cfasync="false"`, so the URL the edge used to fetch and rewrite is no
+  longer rewritten.
+- `/app.js` is pre-gzipped, 105,164 B to 25,562 B, and a conditional request
+  answers `304 Not Modified` from a strong SHA-256 `ETag` in 3.0 ms at the
+  origin and 0.154 s at the edge.
+- `/archive` answers `200` instead of `404`.
 
 ## Still slow, on purpose
 
