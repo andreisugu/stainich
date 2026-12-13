@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -14,10 +15,44 @@ func NewUUIDv4() string {
 	return uuid.New().String()
 }
 
-// NewUpdateID generates a strictly monotonic, sortable UUIDv7 string for Immich Sync Stream v2 cursors.
+// updateIDMu guards the clock reading and the counter NewUpdateID shares, so
+// two ids minted in the same millisecond still sort in creation order.
+var (
+	updateIDMu   sync.Mutex
+	updateIDLast int64
+	updateIDSeq  uint16
+)
+
+// NewUpdateID generates a strictly monotonic, sortable UUIDv7 string for Immich
+// Sync Stream v2 cursors.
+//
+// The cursor is compared as text, so two ids minted inside the same millisecond
+// must still order by creation: a batch of writes (a stack, its members, a
+// re-OCR) routinely happens in one millisecond, and random low bits would make
+// the later row sort first — a stream that pages past it would never send it.
+// The 12 random bits of a stock UUIDv7 therefore become a counter, and the rest
+// of the node is random as before.
 func NewUpdateID() string {
 	var b [16]byte
-	ms := uint64(time.Now().UTC().UnixMilli())
+	updateIDMu.Lock()
+	ms := time.Now().UTC().UnixMilli()
+	if ms <= updateIDLast {
+		ms = updateIDLast
+		updateIDSeq++
+		if updateIDSeq == 1<<12 {
+			// 4096 ids inside one millisecond is not a real write rate; borrow
+			// the next millisecond rather than wrapping into an older id.
+			ms++
+			updateIDLast = ms
+			updateIDSeq = 0
+		}
+	} else {
+		updateIDLast = ms
+		updateIDSeq = 0
+	}
+	seq := updateIDSeq
+	updateIDMu.Unlock()
+
 	b[0] = byte(ms >> 40)
 	b[1] = byte(ms >> 32)
 	b[2] = byte(ms >> 24)
@@ -25,7 +60,8 @@ func NewUpdateID() string {
 	b[4] = byte(ms >> 8)
 	b[5] = byte(ms)
 	_, _ = rand.Read(b[6:])
-	b[6] = (b[6] & 0x0f) | 0x70 // version 7
+	b[6] = byte(seq>>8)&0x0f | 0x70 // version 7, and the counter's high nibble
+	b[7] = byte(seq)
 	b[8] = (b[8] & 0x3f) | 0x80 // variant 10
 	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
 		binary.BigEndian.Uint32(b[0:4]),
@@ -113,6 +149,10 @@ type Asset struct {
 	CreatedAt        time.Time  `json:"createdAt"`
 	UpdatedAt        time.Time  `json:"updatedAt"`
 	UpdateID         string     `json:"updateId"`
+	// FolderPath is the normalized directory of OriginalPath, derived on write
+	// and indexed with the owner, so the folder browser never has to parse a
+	// path. It is not part of the API response: the asset DTOs carry paths.
+	FolderPath string `json:"-"`
 
 	Exif *AssetExif `json:"exif,omitempty"`
 }

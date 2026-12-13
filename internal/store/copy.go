@@ -63,9 +63,12 @@ func (s *Store) CopyAssetData(ownerID, sourceID, targetID string) error {
 
 	var edits sql.NullString
 	if err := tx.QueryRow(`SELECT edits FROM asset_edits WHERE asset_id = ?`, sourceID).Scan(&edits); err == nil && edits.Valid {
-		if _, err := tx.Exec(`INSERT INTO asset_edits(asset_id, edits, updated_at) VALUES(?, ?, ?)
-			ON CONFLICT(asset_id) DO UPDATE SET edits = excluded.edits, updated_at = excluded.updated_at`,
-			targetID, edits.String, ts(time.Now().UTC())); err != nil {
+		// The copy is a new row for sync purposes, so it carries its own cursor.
+		if _, err := tx.Exec(`INSERT INTO asset_edits(asset_id, edits, updated_at, update_id)
+			VALUES(?, ?, ?, ?)
+			ON CONFLICT(asset_id) DO UPDATE SET edits = excluded.edits,
+				updated_at = excluded.updated_at, update_id = excluded.update_id`,
+			targetID, edits.String, ts(time.Now().UTC()), NewUpdateID()); err != nil {
 			return fmt.Errorf("store: copy edits: %w", err)
 		}
 	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {

@@ -192,11 +192,24 @@ func bucketDuration(ms *int64) string {
 
 // ---- Collections (frugal stubs) ----
 
+// handleFolderUniquePaths answers GET /view/folder/unique-paths: every folder the
+// user can browse, sorted. It reads the folder aggregate, so the answer is a
+// primary-key range over a few thousand summaries rather than a directory scan
+// of the library.
 func (h *Handler) handleFolderUniquePaths(w http.ResponseWriter, r *http.Request) {
-	if auth := h.requireUser(w, r); auth == nil {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
 		return
 	}
-	writeJSON(w, http.StatusOK, []any{})
+	paths, err := h.st.UniqueFolderPaths(auth.User.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not list folders")
+		return
+	}
+	if paths == nil {
+		paths = []string{}
+	}
+	writeJSON(w, http.StatusOK, paths)
 }
 
 func (h *Handler) handleLibraries(w http.ResponseWriter, r *http.Request) {

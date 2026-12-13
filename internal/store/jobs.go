@@ -70,6 +70,7 @@ func (s *Store) enqueueJobTx(ex execer, jobType, assetID, payload string) error 
 
 type execer interface {
 	Exec(query string, args ...any) (sql.Result, error)
+	QueryRow(query string, args ...any) *sql.Row
 }
 
 // ClaimJobs atomically leases up to limit queued jobs, or jobs whose lease has

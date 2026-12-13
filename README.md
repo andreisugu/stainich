@@ -99,9 +99,10 @@ and no external assets.
   A query with no cached embedding enqueues a `clip-text` job and waits 900 ms
   for a worker; if no worker answers it falls back to the same structured
   metadata filters rather than failing.
-- **Some routes are shape-compatible placeholders.** Partners, stacks, tags,
-  notifications and folder unique-paths answer with empty lists so the client
-  keeps working. Do not expect those screens to show data.
+- **Some routes are shape-compatible placeholders.** Server version history and
+  a few asset extras answer with an empty list so the client keeps working.
+  Partners, stacks, tags, notifications and the folder browser are backed by the
+  database, and also stream over sync.
 - **One process, one writer.** SQLite runs in WAL mode on a single connection;
   there is no horizontal scale-out and no external cache.
 - **WebDAV is required.** There is no local-disk storage backend.

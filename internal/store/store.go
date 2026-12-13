@@ -58,6 +58,14 @@ const cityCountsRebuildSQL = `INSERT INTO asset_city_counts
 	GROUP BY a.owner_id, a.visibility,
 		CASE WHEN a.deleted_at IS NULL THEN 0 ELSE 1 END, e.city, e.state, e.country`
 
+// folderCountsMarker records that assets.folder_path and asset_folder_counts
+// match the assets table.
+const folderCountsMarker = "asset_folder_counts_v1"
+
+// extraUpdateIDsMarker records that the tables which only gained an update_id
+// for Sync Stream v2 have a non-empty value on every row that predates it.
+const extraUpdateIDsMarker = "sync_extra_update_ids_v1"
+
 // usageCountsRebuildSQL refills asset_usage_counts from assets in one pass.
 //
 // The table is an aggregate, not a cache with a TTL: a full rebuild is what makes
@@ -227,6 +235,12 @@ func (s *Store) FinalizeImport() error {
 	// Same argument for the place aggregate: the import wrote asset_exif rows
 	// before the triggers accounted for them.
 	if err := s.rebuildCityCounts(); err != nil {
+		return err
+	}
+	// The importer writes assets as plain rows, without folder_path, so the
+	// folder browser's aggregate is rebuilt from the paths just as the storage
+	// totals were.
+	if err := s.refreshFolderCounts(); err != nil {
 		return err
 	}
 	return s.SetForeignKeys(true)
@@ -506,7 +520,8 @@ var schemaStatements = []string{
 		deleted_at          TEXT,
 		created_at          TEXT NOT NULL,
 		updated_at          TEXT NOT NULL,
-		update_id           TEXT NOT NULL
+		update_id           TEXT NOT NULL,
+		folder_path         TEXT NOT NULL DEFAULT ''
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_assets_owner ON assets(owner_id, file_created_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_assets_owner_update ON assets(owner_id, update_id)`,
@@ -772,13 +787,25 @@ var schemaStatements = []string{
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_tag_asset_asset ON tag_asset(asset_id)`,
 	// Partner sharing: a directed row per (owner, partner). in_timeline controls
-	// whether the partner's photos appear in the owner's timeline.
+	// whether the partner's photos appear in the owner's timeline. update_id and
+	// created_at are the PartnersV1 sync cursor; older rows gain the column in
+	// migrate().
 	`CREATE TABLE IF NOT EXISTS partners (
 		owner_id    TEXT NOT NULL,
 		partner_id  TEXT NOT NULL,
 		in_timeline INTEGER NOT NULL DEFAULT 1,
 		created_at  TEXT NOT NULL,
+		update_id   TEXT NOT NULL DEFAULT '',
 		PRIMARY KEY (owner_id, partner_id)
+	)`,
+	// A stack's identity lives in assets.stack_id; this table only records which
+	// member the user chose as the primary. Created with the rest of the schema
+	// rather than lazily, so a stack query never has to care which branch of the
+	// code created it first.
+	`CREATE TABLE IF NOT EXISTS stack_primary (
+		stack_id         TEXT PRIMARY KEY,
+		owner_id         TEXT NOT NULL,
+		primary_asset_id TEXT NOT NULL
 	)`,
 	// Notifications are server-generated; the app only lists, marks read and
 	// dismisses them.
@@ -812,7 +839,8 @@ var schemaStatements = []string{
 		asset_id TEXT PRIMARY KEY,
 		text TEXT NOT NULL DEFAULT '',
 		lines TEXT NOT NULL DEFAULT '[]',
-		updated_at TEXT NOT NULL
+		updated_at TEXT NOT NULL,
+		update_id TEXT NOT NULL DEFAULT ''
 	)`,
 	`CREATE TABLE IF NOT EXISTS asset_embeddings (
 		asset_id TEXT PRIMARY KEY,
@@ -1153,7 +1181,8 @@ var schemaStatements = []string{
 	`CREATE TABLE IF NOT EXISTS asset_edits (
 		asset_id   TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
 		edits      TEXT NOT NULL,
-		updated_at TEXT NOT NULL
+		updated_at TEXT NOT NULL,
+		update_id  TEXT NOT NULL DEFAULT ''
 	)`,
 	// Sharing rows: a person the owner let another user see. The role is
 	// recorded, not enforced; this deployment is one user.
@@ -1200,6 +1229,28 @@ func (s *Store) migrate() error {
 	if err := s.ensureColumn("jobs", "lease_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
+	// The folder browser and the sync-only entity types below add columns the
+	// tables above may not have yet.
+	if err := s.ensureColumn("assets", "folder_path", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	for _, table := range []string{"partners", "asset_ocr", "asset_edits"} {
+		if err := s.ensureColumn(table, "update_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	// Same rule as above: these read the columns the ALTERs just added.
+	for _, stmt := range append([]string{
+		`CREATE INDEX IF NOT EXISTS idx_assets_owner_folder
+			ON assets(owner_id, folder_path, deleted_at, visibility, original_file_name, id)`,
+		`CREATE INDEX IF NOT EXISTS idx_partners_update ON partners(update_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_asset_ocr_update ON asset_ocr(update_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_asset_edits_update ON asset_edits(update_id)`,
+	}, folderCountsSchema...) {
+		if _, err := s.db.Exec(stmt); err != nil {
+			return fmt.Errorf("store: migrate index: %w", err)
+		}
+	}
 	if err := s.backfillMonthCounts(); err != nil {
 		return err
 	}
@@ -1207,6 +1258,12 @@ func (s *Store) migrate() error {
 		return err
 	}
 	if err := s.backfillCityCounts(); err != nil {
+		return err
+	}
+	if err := s.backfillExtraUpdateIDs(); err != nil {
+		return err
+	}
+	if err := s.backfillFolderCounts(); err != nil {
 		return err
 	}
 	return s.backfillFTSRowids()

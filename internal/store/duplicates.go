@@ -74,24 +74,28 @@ func (s *Store) DuplicateGroups(ownerID string, limit int) ([]DuplicateGroup, er
 	return out, nil
 }
 
+// assetsInFolderSQL pages one folder. It is a package variable so the plan test
+// can pin the index SQLite must use for it.
+var assetsInFolderSQL = `SELECT ` + assetSelectColumns + ` FROM assets a
+	WHERE a.owner_id = ? AND a.folder_path = ?
+	  AND a.deleted_at IS NULL AND a.visibility <> 'locked'
+	ORDER BY a.original_file_name ASC, a.id ASC LIMIT ?`
+
 // AssetsInFolder returns the assets whose original_path sits directly in dir, so
 // the app's folder view can list a folder without walking the whole library.
+//
+// folder_path is the normalized directory of every asset, kept current on write,
+// so "in this folder" is one equality on idx_assets_owner_folder rather than a
+// LIKE plus an instr() over every row of the owner's library.
 func (s *Store) AssetsInFolder(ownerID, dir string, limit int) ([]Asset, error) {
-	dir = strings.TrimSpace(dir)
-	if dir == "" {
+	folder := strings.Trim(strings.TrimSpace(dir), "/")
+	if folder == "" {
 		return nil, fmt.Errorf("store: folder path is required")
 	}
 	if limit <= 0 || limit > 5000 {
 		limit = 500
 	}
-	trimmed := strings.TrimSuffix(dir, "/")
-	prefix := trimmed + "/"
-	rows, err := s.reader().Query(`SELECT `+assetSelectColumns+` FROM assets a
-		WHERE a.owner_id = ? AND a.deleted_at IS NULL AND a.visibility <> 'locked'
-		  AND (a.original_path = ? OR (a.original_path LIKE ? ESCAPE '\'
-		       AND instr(substr(a.original_path, length(?) + 2), '/') = 0))
-		ORDER BY a.original_file_name ASC, a.id ASC LIMIT ?`,
-		ownerID, trimmed, prefix+"%", prefix, limit)
+	rows, err := s.reader().Query(assetsInFolderSQL, ownerID, folder, limit)
 	if err != nil {
 		return nil, fmt.Errorf("store: folder assets: %w", err)
 	}

@@ -17,37 +17,24 @@ type Stack struct {
 	AssetIDs       []string `json:"assetIds"`
 }
 
-// stackPrimarySchema is created lazily by EnsureStackPrimaryTable so a database
-// that never uses stacks pays nothing for it.
-var stackPrimarySchema = []string{
-	`CREATE TABLE IF NOT EXISTS stack_primary (
-		stack_id         TEXT PRIMARY KEY,
-		owner_id         TEXT NOT NULL,
-		primary_asset_id TEXT NOT NULL
-	)`,
-}
-
-var stackPrimaryReady bool
-
-func (s *Store) ensureStackPrimary() error {
-	if stackPrimaryReady {
-		return nil
+// stackTombstone records a StackDeleteV1 tombstone so the app drops a stack
+// that was dissolved, from either side of the share.
+func stackTombstone(ex execer, ownerID, stackID, deletedAt, updateID string) error {
+	_, err := ex.Exec(`INSERT INTO sync_deletes
+		(entity_type, entity_id, parent_id, owner_id, deleted_at, update_id)
+		VALUES('StackDeleteV1', ?, '', ?, ?, ?)
+		ON CONFLICT(entity_type, entity_id, parent_id) DO UPDATE SET
+			deleted_at = excluded.deleted_at, update_id = excluded.update_id`,
+		stackID, ownerID, deletedAt, updateID)
+	if err != nil {
+		return fmt.Errorf("store: stack tombstone: %w", err)
 	}
-	for _, stmt := range stackPrimarySchema {
-		if _, err := s.db.Exec(stmt); err != nil {
-			return fmt.Errorf("store: stack schema: %w", err)
-		}
-	}
-	stackPrimaryReady = true
 	return nil
 }
 
 // ListStacks groups the owner's stacked assets. It reads assets.stack_id rather
 // than a separate table, so stacks imported from Immich appear immediately.
 func (s *Store) ListStacks(ownerID string) ([]Stack, error) {
-	if err := s.ensureStackPrimary(); err != nil {
-		return nil, err
-	}
 	rows, err := s.reader().Query(`SELECT stack_id, id FROM assets
 		WHERE owner_id = ? AND stack_id IS NOT NULL AND stack_id <> '' AND deleted_at IS NULL
 		ORDER BY stack_id, file_created_at ASC, id ASC`, ownerID)
@@ -120,6 +107,9 @@ func (s *Store) CreateStack(ownerID string, assetIDs []string) (*Stack, error) {
 	}
 	stackID := NewUUIDv4()
 	now := ts(time.Now().UTC())
+	// Every member carries the same update_id: a stack has no row of its own in
+	// Sync Stream v2, so its cursor is the newest update_id among its assets.
+	updateID := NewUpdateID()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, fmt.Errorf("store: create stack: %w", err)
@@ -127,8 +117,9 @@ func (s *Store) CreateStack(ownerID string, assetIDs []string) (*Stack, error) {
 	defer tx.Rollback()
 	applied := make([]string, 0, len(clean))
 	for _, assetID := range clean {
-		res, err := tx.Exec(`UPDATE assets SET stack_id = ?, updated_at = ?
-			WHERE id = ? AND owner_id = ? AND deleted_at IS NULL`, stackID, now, assetID, ownerID)
+		res, err := tx.Exec(`UPDATE assets SET stack_id = ?, updated_at = ?, update_id = ?
+			WHERE id = ? AND owner_id = ? AND deleted_at IS NULL`,
+			stackID, now, updateID, assetID, ownerID)
 		if err != nil {
 			return nil, fmt.Errorf("store: create stack: %w", err)
 		}
@@ -161,12 +152,16 @@ func (s *Store) SetStackPrimary(ownerID, stackID, assetID string) (*Stack, error
 	if !found {
 		return nil, errors.New("store: primary asset is not part of the stack")
 	}
-	if err := s.ensureStackPrimary(); err != nil {
-		return nil, err
-	}
+	updateID := NewUpdateID()
 	if _, err := s.db.Exec(`INSERT INTO stack_primary(stack_id, owner_id, primary_asset_id)
 		VALUES(?,?,?) ON CONFLICT(stack_id) DO UPDATE SET primary_asset_id = excluded.primary_asset_id`,
 		stackID, ownerID, assetID); err != nil {
+		return nil, fmt.Errorf("store: set stack primary: %w", err)
+	}
+	// The primary is not an asset column, so the stack's cursor is advanced
+	// through its members: without this a new primary never reached the app.
+	if _, err := s.db.Exec(`UPDATE assets SET update_id = ?
+		WHERE owner_id = ? AND stack_id = ?`, updateID, ownerID, stackID); err != nil {
 		return nil, fmt.Errorf("store: set stack primary: %w", err)
 	}
 	stack.PrimaryAssetID = assetID
@@ -175,38 +170,80 @@ func (s *Store) SetStackPrimary(ownerID, stackID, assetID string) (*Stack, error
 
 // DeleteStack dissolves a stack: the assets stay, they just stop being grouped.
 func (s *Store) DeleteStack(ownerID, stackID string) error {
-	if err := s.ensureStackPrimary(); err != nil {
-		return err
-	}
 	now := ts(time.Now().UTC())
-	res, err := s.db.Exec(`UPDATE assets SET stack_id = NULL, updated_at = ?
-		WHERE owner_id = ? AND stack_id = ?`, now, ownerID, stackID)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("store: delete stack: %w", err)
+	}
+	defer tx.Rollback()
+	updateID := NewUpdateID()
+	res, err := tx.Exec(`UPDATE assets SET stack_id = NULL, updated_at = ?, update_id = ?
+		WHERE owner_id = ? AND stack_id = ?`, now, updateID, ownerID, stackID)
 	if err != nil {
 		return fmt.Errorf("store: delete stack: %w", err)
 	}
 	if n, err := res.RowsAffected(); err == nil && n == 0 {
 		return ErrNotFound
 	}
-	if _, err := s.db.Exec(`DELETE FROM stack_primary WHERE stack_id = ? AND owner_id = ?`, stackID, ownerID); err != nil {
+	if _, err := tx.Exec(`DELETE FROM stack_primary WHERE stack_id = ? AND owner_id = ?`, stackID, ownerID); err != nil {
 		return fmt.Errorf("store: delete stack primary: %w", err)
+	}
+	if err := stackTombstone(tx, ownerID, stackID, now, updateID); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: delete stack: %w", err)
 	}
 	return nil
 }
 
 // DeleteAllStacks dissolves every stack the owner has.
 func (s *Store) DeleteAllStacks(ownerID string) (int, error) {
-	if err := s.ensureStackPrimary(); err != nil {
-		return 0, err
-	}
 	now := ts(time.Now().UTC())
-	res, err := s.db.Exec(`UPDATE assets SET stack_id = NULL, updated_at = ?
-		WHERE owner_id = ? AND stack_id IS NOT NULL AND stack_id <> ''`, now, ownerID)
+	rows, err := s.reader().Query(`SELECT DISTINCT stack_id FROM assets
+		WHERE owner_id = ? AND stack_id IS NOT NULL AND stack_id <> ''`, ownerID)
+	if err != nil {
+		return 0, fmt.Errorf("store: delete stacks: %w", err)
+	}
+	ids := make([]string, 0, 8)
+	for rows.Next() {
+		var stackID string
+		if err := rows.Scan(&stackID); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("store: delete stacks: %w", err)
+		}
+		ids = append(ids, stackID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, fmt.Errorf("store: delete stacks: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return 0, fmt.Errorf("store: delete stacks: %w", err)
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, fmt.Errorf("store: delete stacks: %w", err)
+	}
+	defer tx.Rollback()
+	updateID := NewUpdateID()
+	res, err := tx.Exec(`UPDATE assets SET stack_id = NULL, updated_at = ?, update_id = ?
+		WHERE owner_id = ? AND stack_id IS NOT NULL AND stack_id <> ''`, now, updateID, ownerID)
 	if err != nil {
 		return 0, fmt.Errorf("store: delete stacks: %w", err)
 	}
 	affected, _ := res.RowsAffected()
-	if _, err := s.db.Exec(`DELETE FROM stack_primary WHERE owner_id = ?`, ownerID); err != nil {
+	if _, err := tx.Exec(`DELETE FROM stack_primary WHERE owner_id = ?`, ownerID); err != nil {
 		return 0, fmt.Errorf("store: delete stack primaries: %w", err)
+	}
+	for _, stackID := range ids {
+		if err := stackTombstone(tx, ownerID, stackID, now, NewUpdateID()); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("store: delete stacks: %w", err)
 	}
 	return int(affected), nil
 }
@@ -214,8 +251,9 @@ func (s *Store) DeleteAllStacks(ownerID string) (int, error) {
 // RemoveAssetFromStack pulls one asset out of its stack.
 func (s *Store) RemoveAssetFromStack(ownerID, stackID, assetID string) error {
 	now := ts(time.Now().UTC())
-	res, err := s.db.Exec(`UPDATE assets SET stack_id = NULL, updated_at = ?
-		WHERE id = ? AND owner_id = ? AND stack_id = ?`, now, assetID, ownerID, stackID)
+	res, err := s.db.Exec(`UPDATE assets SET stack_id = NULL, updated_at = ?, update_id = ?
+		WHERE id = ? AND owner_id = ? AND stack_id = ?`,
+		now, NewUpdateID(), assetID, ownerID, stackID)
 	if err != nil {
 		return fmt.Errorf("store: remove asset from stack: %w", err)
 	}

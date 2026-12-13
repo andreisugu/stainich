@@ -58,9 +58,12 @@ func TestAssetsInFolderListsOnlyDirectChildren(t *testing.T) {
 	u := mustUser(t, s, "folders@example.com")
 	now := time.Now().UTC()
 
+	// A raw path rewrite has to carry folder_path with it: the folder browser
+	// reads the derived column, and nothing else in the codebase moves an asset.
 	setPath := func(a *Asset, p string) {
 		t.Helper()
-		if _, err := s.db.Exec(`UPDATE assets SET original_path = ? WHERE id = ?`, p, a.ID); err != nil {
+		if _, err := s.db.Exec(`UPDATE assets SET original_path = ?, folder_path = ? WHERE id = ?`,
+			p, assetFolderPath(p), a.ID); err != nil {
 			t.Fatalf("set path: %v", err)
 		}
 	}

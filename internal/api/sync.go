@@ -408,6 +408,20 @@ func (h *Handler) streamSyncType(ctx context.Context, out *syncStream, ownerID, 
 		return h.streamAssetFaces(ctx, out, ownerID, "AssetFaceV3", acks)
 	case "AssetMetadataV1":
 		return h.streamAssetMetadata(ctx, out, ownerID, acks)
+	case "PartnersV1":
+		return h.streamPartners(ctx, out, ownerID, acks)
+	case "PartnerAssetsV2":
+		return h.streamPartnerAssets(ctx, out, ownerID, acks)
+	case "PartnerAssetExifsV1":
+		return h.streamPartnerAssetExifs(ctx, out, ownerID, acks)
+	case "StacksV1":
+		return h.streamStacks(ctx, out, ownerID, false, acks)
+	case "PartnerStacksV1":
+		return h.streamStacks(ctx, out, ownerID, true, acks)
+	case "AssetOcrV1":
+		return h.streamAssetOcr(ctx, out, ownerID, acks)
+	case "AssetEditsV1":
+		return h.streamAssetEdits(ctx, out, ownerID, acks)
 	case "MemoriesV1":
 		return h.streamMemories(ctx, out, ownerID, false, acks)
 	case "MemoriesV2":
@@ -415,8 +429,8 @@ func (h *Handler) streamSyncType(ctx context.Context, out *syncStream, ownerID, 
 	case "MemoryToAssetsV1":
 		return h.streamMemoryAssets(ctx, out, ownerID, acks)
 	default:
-		// Deprecated or not-yet-modelled entity types (AssetsV1, partners,
-		// stacks, OCR, edits) stream cleanly with no items.
+		// AssetsV1 and PartnerAssetsV1 are deprecated in Immich v3.4.2 itself,
+		// in favour of their V2 types, so they stream cleanly with no items.
 		return nil
 	}
 }
@@ -900,6 +914,311 @@ func (h *Handler) streamMemoryAssets(ctx context.Context, out *syncStream, owner
 	}
 }
 
+// streamPartners sends the partnerships this user is part of. Immich publishes
+// the same row to the sharer and to the recipient, so both sides see the pairing
+// appear and, on removal, disappear.
+func (h *Handler) streamPartners(ctx context.Context, out *syncStream, userID string, acks map[string]string) error {
+	deletes, err := h.st.ListPartnerTombstonesAfter(userID, checkpointUpdateID(acks, "PartnerDeleteV1"))
+	if err != nil {
+		return err
+	}
+	for i := range deletes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rec := &deletes[i]
+		if err := out.emit("PartnerDeleteV1", rec.UpdateID, partnerDeleteV1DTO{
+			SharedByID:   rec.ParentID,
+			SharedWithID: rec.EntityID,
+		}); err != nil {
+			return err
+		}
+	}
+
+	after := checkpointUpdateID(acks, "PartnerV1")
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		page, err := h.st.ListPartnersAfter(userID, after, syncPageSize)
+		if err != nil {
+			return err
+		}
+		for i := range page {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			edge := &page[i]
+			if err := out.emit("PartnerV1", edge.UpdateID, partnerV1DTO{
+				SharedByID:   edge.SharedByID,
+				SharedWithID: edge.SharedWithID,
+				InTimeline:   edge.InTimeline,
+			}); err != nil {
+				return err
+			}
+		}
+		if len(page) < syncPageSize {
+			return nil
+		}
+		after = page[len(page)-1].UpdateID
+	}
+}
+
+// streamPartnerAssets sends the assets partners shared with this user, minus
+// anything behind their locked folder: the store filter is what keeps a locked
+// asset out of the recipient's stream.
+func (h *Handler) streamPartnerAssets(ctx context.Context, out *syncStream, userID string, acks map[string]string) error {
+	deletes, err := h.st.ListPartnerSyncDeletesAfter(userID, "AssetDeleteV1",
+		checkpointUpdateID(acks, "PartnerAssetDeleteV1"))
+	if err != nil {
+		return err
+	}
+	for i := range deletes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rec := &deletes[i]
+		if err := out.emit("PartnerAssetDeleteV1", rec.UpdateID,
+			assetDeleteV1DTO{AssetID: rec.EntityID}); err != nil {
+			return err
+		}
+	}
+
+	after := checkpointUpdateID(acks, "PartnerAssetV2")
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		page, err := h.st.ListPartnerAssetsAfter(userID, after, syncPageSize)
+		if err != nil {
+			return err
+		}
+		for i := range page {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			a := &page[i]
+			if err := out.emit("PartnerAssetV2", a.UpdateID, syncAssetV2Data(a)); err != nil {
+				return err
+			}
+		}
+		if len(page) < syncPageSize {
+			return nil
+		}
+		after = page[len(page)-1].UpdateID
+	}
+}
+
+// streamPartnerAssetExifs sends the EXIF rows of those assets. There is no
+// tombstone type for a partner EXIF: it goes away with its asset.
+func (h *Handler) streamPartnerAssetExifs(ctx context.Context, out *syncStream, userID string, acks map[string]string) error {
+	after := checkpointUpdateID(acks, "PartnerAssetExifV1")
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		page, err := h.st.ListPartnerAssetExifsAfter(userID, after, syncPageSize)
+		if err != nil {
+			return err
+		}
+		for i := range page {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			ex := &page[i]
+			if err := out.emit("PartnerAssetExifV1", ex.UpdateID, syncAssetExifV1Data(ex)); err != nil {
+				return err
+			}
+		}
+		if len(page) < syncPageSize {
+			return nil
+		}
+		after = page[len(page)-1].UpdateID
+	}
+}
+
+// streamStacks sends stacks, either the user's own or the ones owned by their
+// partners, with the tombstones of the ones that were dissolved.
+func (h *Handler) streamStacks(ctx context.Context, out *syncStream, userID string, partner bool, acks map[string]string) error {
+	upsertType, deleteType := "StackV1", "StackDeleteV1"
+	if partner {
+		upsertType, deleteType = "PartnerStackV1", "PartnerStackDeleteV1"
+	}
+
+	var (
+		deletes []store.SyncDeleteRecord
+		err     error
+	)
+	if partner {
+		deletes, err = h.st.ListPartnerSyncDeletesAfter(userID, "StackDeleteV1",
+			checkpointUpdateID(acks, deleteType))
+	} else {
+		deletes, err = h.st.ListSyncDeletesAfter(userID, deleteType, checkpointUpdateID(acks, deleteType))
+	}
+	if err != nil {
+		return err
+	}
+	for i := range deletes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rec := &deletes[i]
+		if err := out.emit(deleteType, rec.UpdateID, stackDeleteV1DTO{StackID: rec.EntityID}); err != nil {
+			return err
+		}
+	}
+
+	after := checkpointUpdateID(acks, upsertType)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var (
+			page []store.SyncStack
+			err  error
+		)
+		if partner {
+			page, err = h.st.ListPartnerStacksAfter(userID, after, syncPageSize)
+		} else {
+			page, err = h.st.ListStacksAfter(userID, after, syncPageSize)
+		}
+		if err != nil {
+			return err
+		}
+		for i := range page {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			st := &page[i]
+			if err := out.emit(upsertType, st.UpdateID, stackV1DTO{
+				ID:             st.ID,
+				CreatedAt:      isoTime(st.CreatedAt),
+				UpdatedAt:      isoTime(st.UpdatedAt),
+				PrimaryAssetID: st.PrimaryAssetID,
+				OwnerID:        st.OwnerID,
+			}); err != nil {
+				return err
+			}
+		}
+		if len(page) < syncPageSize {
+			return nil
+		}
+		after = page[len(page)-1].UpdateID
+	}
+}
+
+// streamAssetOcr sends recognized text boxes, oldest change first, and the
+// tombstones of the boxes a newer OCR pass dropped.
+func (h *Handler) streamAssetOcr(ctx context.Context, out *syncStream, ownerID string, acks map[string]string) error {
+	deletes, err := h.st.ListSyncDeletesAfter(ownerID, "AssetOcrDeleteV1",
+		checkpointUpdateID(acks, "AssetOcrDeleteV1"))
+	if err != nil {
+		return err
+	}
+	for i := range deletes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rec := &deletes[i]
+		if err := out.emit("AssetOcrDeleteV1", rec.UpdateID, assetOcrDeleteV1DTO{
+			ID:        rec.EntityID,
+			AssetID:   rec.ParentID,
+			DeletedAt: isoTime(rec.DeletedAt),
+		}); err != nil {
+			return err
+		}
+	}
+
+	after := checkpointUpdateID(acks, "AssetOcrV1")
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		page, err := h.st.ListAssetOcrAfter(ownerID, after, syncPageSize)
+		if err != nil {
+			return err
+		}
+		for i := range page {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			entry := &page[i]
+			if err := out.emit("AssetOcrV1", entry.UpdateID, assetOcrV1DTO{
+				ID:        entry.ID,
+				AssetID:   entry.AssetID,
+				X1:        entry.X1,
+				Y1:        entry.Y1,
+				X2:        entry.X2,
+				Y2:        entry.Y2,
+				X3:        entry.X3,
+				Y3:        entry.Y3,
+				X4:        entry.X4,
+				Y4:        entry.Y4,
+				BoxScore:  entry.BoxScore,
+				TextScore: entry.TextScore,
+				Text:      entry.Text,
+				IsVisible: entry.IsVisible,
+			}); err != nil {
+				return err
+			}
+		}
+		if len(page) < syncPageSize {
+			return nil
+		}
+		after = page[len(page)-1].UpdateID
+	}
+}
+
+// streamAssetEdits sends the non-destructive edit actions, one line per action,
+// and the tombstones of the actions that were removed.
+func (h *Handler) streamAssetEdits(ctx context.Context, out *syncStream, ownerID string, acks map[string]string) error {
+	deletes, err := h.st.ListSyncDeletesAfter(ownerID, "AssetEditDeleteV1",
+		checkpointUpdateID(acks, "AssetEditDeleteV1"))
+	if err != nil {
+		return err
+	}
+	for i := range deletes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rec := &deletes[i]
+		if err := out.emit("AssetEditDeleteV1", rec.UpdateID,
+			assetEditDeleteV1DTO{EditID: rec.EntityID}); err != nil {
+			return err
+		}
+	}
+
+	after := checkpointUpdateID(acks, "AssetEditV1")
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		page, err := h.st.ListAssetEditsAfter(ownerID, after, syncPageSize)
+		if err != nil {
+			return err
+		}
+		for i := range page {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			edit := &page[i]
+			if err := out.emit("AssetEditV1", edit.UpdateID, assetEditV1DTO{
+				ID:         edit.ID,
+				AssetID:    edit.AssetID,
+				Action:     edit.Action,
+				Parameters: edit.Parameters,
+				Sequence:   edit.Sequence,
+			}); err != nil {
+				return err
+			}
+		}
+		if len(page) < syncPageSize {
+			return nil
+		}
+		after = page[len(page)-1].UpdateID
+	}
+}
+
 // ---- Sync line DTOs ----
 //
 // The entity shapes below are structs, not map[string]any literals, for the
@@ -1089,6 +1408,76 @@ type assetMetadataDeleteV1DTO struct {
 
 type memoryDeleteV1DTO struct {
 	MemoryID string `json:"memoryId"`
+}
+
+// partnerV1DTO is one partnership line. Immich publishes the pair, not a single
+// user id: the client learns who shares with whom and whether the partner's
+// photos belong in the timeline.
+type partnerV1DTO struct {
+	SharedByID   string `json:"sharedById"`
+	SharedWithID string `json:"sharedWithId"`
+	InTimeline   bool   `json:"inTimeline"`
+}
+
+type partnerDeleteV1DTO struct {
+	SharedByID   string `json:"sharedById"`
+	SharedWithID string `json:"sharedWithId"`
+}
+
+// stackV1DTO is one stack line; PartnerStackV1 shares the shape.
+type stackV1DTO struct {
+	ID             string `json:"id"`
+	CreatedAt      string `json:"createdAt"`
+	UpdatedAt      string `json:"updatedAt"`
+	PrimaryAssetID string `json:"primaryAssetId"`
+	OwnerID        string `json:"ownerId"`
+}
+
+type stackDeleteV1DTO struct {
+	StackID string `json:"stackId"`
+}
+
+// assetOcrV1DTO is one recognized text box. Immich names eight coordinates, one
+// per corner of the quadrilateral; a stored line has a rectangle, so the four
+// corners are its four sides.
+type assetOcrV1DTO struct {
+	ID        string  `json:"id"`
+	AssetID   string  `json:"assetId"`
+	X1        float64 `json:"x1"`
+	Y1        float64 `json:"y1"`
+	X2        float64 `json:"x2"`
+	Y2        float64 `json:"y2"`
+	X3        float64 `json:"x3"`
+	Y3        float64 `json:"y3"`
+	X4        float64 `json:"x4"`
+	Y4        float64 `json:"y4"`
+	BoxScore  float64 `json:"boxScore"`
+	TextScore float64 `json:"textScore"`
+	Text      string  `json:"text"`
+	IsVisible bool    `json:"isVisible"`
+}
+
+// assetOcrDeleteV1DTO is the OCR tombstone. It carries the deleted entry's id,
+// the asset it belonged to and when it went, which is everything the app needs
+// to drop the box.
+type assetOcrDeleteV1DTO struct {
+	ID        string `json:"id"`
+	AssetID   string `json:"assetId"`
+	DeletedAt string `json:"deletedAt"`
+}
+
+// assetEditV1DTO is one non-destructive edit action. parameters stays a raw
+// message because the app renders whatever the action defines.
+type assetEditV1DTO struct {
+	ID         string          `json:"id"`
+	AssetID    string          `json:"assetId"`
+	Action     string          `json:"action"`
+	Parameters json.RawMessage `json:"parameters"`
+	Sequence   int             `json:"sequence"`
+}
+
+type assetEditDeleteV1DTO struct {
+	EditID string `json:"editId"`
 }
 
 func syncAlbumOrder(order string) string {

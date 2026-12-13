@@ -60,9 +60,10 @@ func (s *Store) AddPartner(ownerID, partnerID string) (*Partner, error) {
 	if _, err := s.GetUserByID(partnerID); err != nil {
 		return nil, err
 	}
-	if _, err := s.db.Exec(`INSERT INTO partners(owner_id, partner_id, in_timeline, created_at)
-		VALUES(?,?,1,?) ON CONFLICT(owner_id, partner_id) DO NOTHING`,
-		ownerID, partnerID, ts(time.Now().UTC())); err != nil {
+	if _, err := s.db.Exec(`INSERT INTO partners(owner_id, partner_id, in_timeline, created_at, update_id)
+		VALUES(?,?,1,?,?)
+		ON CONFLICT(owner_id, partner_id) DO UPDATE SET update_id = excluded.update_id`,
+		ownerID, partnerID, ts(time.Now().UTC()), NewUpdateID()); err != nil {
 		return nil, fmt.Errorf("store: add partner: %w", err)
 	}
 	partners, err := s.ListPartners(ownerID)
@@ -79,8 +80,9 @@ func (s *Store) AddPartner(ownerID, partnerID string) (*Partner, error) {
 
 // SetPartnerTimeline toggles whether a partner's assets appear in the timeline.
 func (s *Store) SetPartnerTimeline(ownerID, partnerID string, inTimeline bool) error {
-	res, err := s.db.Exec(`UPDATE partners SET in_timeline = ? WHERE owner_id = ? AND partner_id = ?`,
-		b2i(inTimeline), ownerID, partnerID)
+	res, err := s.db.Exec(`UPDATE partners SET in_timeline = ?, update_id = ?
+		WHERE owner_id = ? AND partner_id = ?`,
+		b2i(inTimeline), NewUpdateID(), ownerID, partnerID)
 	if err != nil {
 		return fmt.Errorf("store: update partner: %w", err)
 	}
@@ -91,13 +93,36 @@ func (s *Store) SetPartnerTimeline(ownerID, partnerID string, inTimeline bool) e
 }
 
 // RemovePartner stops sharing.
+//
+// The removal leaves one PartnerDeleteV1 tombstone holding the pair:
+// parent_id is the user who shared, entity_id the user they shared with. A
+// single row is enough for both sides because ListPartnerTombstonesAfter looks a
+// user up in either column, and the partnership row is gone by then, so a join
+// could not answer the question for the recipient at all.
 func (s *Store) RemovePartner(ownerID, partnerID string) error {
-	res, err := s.db.Exec(`DELETE FROM partners WHERE owner_id = ? AND partner_id = ?`, ownerID, partnerID)
+	now := ts(time.Now().UTC())
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("store: remove partner: %w", err)
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`DELETE FROM partners WHERE owner_id = ? AND partner_id = ?`, ownerID, partnerID)
 	if err != nil {
 		return fmt.Errorf("store: remove partner: %w", err)
 	}
 	if n, err := res.RowsAffected(); err == nil && n == 0 {
 		return ErrNotFound
+	}
+	if _, err := tx.Exec(`INSERT INTO sync_deletes
+		(entity_type, entity_id, parent_id, owner_id, deleted_at, update_id)
+		VALUES('PartnerDeleteV1', ?, ?, ?, ?, ?)
+		ON CONFLICT(entity_type, entity_id, parent_id) DO UPDATE SET
+			deleted_at = excluded.deleted_at, update_id = excluded.update_id`,
+		partnerID, ownerID, ownerID, now, NewUpdateID()); err != nil {
+		return fmt.Errorf("store: partner tombstone: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: remove partner: %w", err)
 	}
 	return nil
 }

@@ -50,12 +50,27 @@ func applyOCRResultTx(ex execer, assetID, result string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("store: encode ocr lines: %w", err)
 	}
-	if _, err := ex.Exec(`INSERT INTO asset_ocr(asset_id, text, lines, updated_at)
-		VALUES(?, ?, ?, ?)
-		ON CONFLICT(asset_id) DO UPDATE SET text = excluded.text, lines = excluded.lines,
-			updated_at = excluded.updated_at`,
-		assetID, text, string(linesJSON), ts(time.Now().UTC())); err != nil {
+	// The previous line count decides which AssetOcrV1 entries disappeared:
+	// their ids are derived from the asset and the line's position, so anything
+	// past the new list has to be deleted on the client too.
+	var ownerID, previousLines string
+	if err := ex.QueryRow(`SELECT COALESCE(a.owner_id, ''), COALESCE(oc.lines, '[]')
+		FROM assets a LEFT JOIN asset_ocr oc ON oc.asset_id = a.id
+		WHERE a.id = ?`, assetID).Scan(&ownerID, &previousLines); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, fmt.Errorf("store: save ocr: %w", err)
+	}
+	now := ts(time.Now().UTC())
+	if _, err := ex.Exec(`INSERT INTO asset_ocr(asset_id, text, lines, updated_at, update_id)
+		VALUES(?, ?, ?, ?, ?)
+		ON CONFLICT(asset_id) DO UPDATE SET text = excluded.text, lines = excluded.lines,
+			updated_at = excluded.updated_at, update_id = excluded.update_id`,
+		assetID, text, string(linesJSON), now, NewUpdateID()); err != nil {
+		return false, fmt.Errorf("store: save ocr: %w", err)
+	}
+	if ownerID != "" {
+		if err := pruneOCRLineTombstones(ex, ownerID, assetID, previousLines, len(parsed.Lines), now); err != nil {
+			return false, err
+		}
 	}
 	return text != "", nil
 }

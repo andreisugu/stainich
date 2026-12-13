@@ -75,7 +75,7 @@ Each item was implemented, tested and then probed live against a scratch library
 | People | 4 | Merge (one transaction, ownership-checked), delete (faces kept with a null person) and create (all fields optional, future birth dates refused). |
 | Search | 2 | `GET /search/person` and `POST /search/random`. |
 | Duplicates | 4 | Implemented, and honest: Stainich enforces one live asset per (owner, checksum), so the list is empty by design here. |
-| Folder view | 1 | Lists files directly inside a folder, capped by `?size`. |
+| Folder view | 2 | Lists files directly inside a folder, capped by `?size`, and answers the sidebar's `/view/folder/unique-paths` from the `asset_folder_counts` summary instead of an empty list. |
 | Activities | 4 | Album comments and likes; a repeated like is idempotent. |
 | API keys | 4 | Detail, rename, rotation (old secret stops working) and `/me`. |
 | Sessions | 3 | Child session for casting (returns a working token), the pending-sync flag stored as sent, and locking a session by id. |
@@ -104,9 +104,39 @@ tombstones in `sync_deletes` (`AssetMetadataDeleteV1` carrying the key in
 `parent_id`, `MemoryDeleteV1`). Memories gained the `update_id` column that made
 that possible, and `asset_metadata` the index the first version went without.
 
-Still not streamed: partners, stacks, OCR and edits. Those tables have no
-`update_id` of their own, so each needs a derived ordering before it can join the
-stream; nothing there is more than a page of work once that exists.
+The last of Immich v3.4.2's sync types followed, which closes the stream: every
+request type in `SyncRequestType` is now answered with its own rows instead of an
+empty list.
+
+| Type | Where the cursor comes from | Tombstones |
+|---|---|---|
+| `PartnersV1` | `partners.update_id`, bumped on share and on an `inTimeline` change | `PartnerDeleteV1` holds the pair (`parent_id` shared by, `entity_id` shared with), so both sides of the share receive it |
+| `PartnerAssetsV2` | `assets.update_id` of the partners who shared with the caller | `PartnerAssetDeleteV1` from the partner's own `AssetDeleteV1` rows |
+| `PartnerAssetExifsV1` | `asset_exif.update_id` of those assets | none; an EXIF row goes with its asset |
+| `StacksV1`, `PartnerStacksV1` | `MAX(assets.update_id)` over the members, bumped by create, primary change, member removal and dissolve | `StackDeleteV1` on dissolve and on "delete all stacks" |
+| `AssetOcrV1` | `asset_ocr.update_id` | `AssetOcrDeleteV1` when a re-OCR keeps fewer lines |
+| `AssetEditsV1` | `asset_edits.update_id` | `AssetEditDeleteV1` when an action leaves the list or the list is cleared |
+
+Two shapes are worth stating because they are not rows: a stack is
+`assets.stack_id`, so it has no table of its own and its cursor is the newest
+member; and an OCR entry or an edit is one element of a JSON list, so each gets a
+deterministic id from its parent and its position (`entityIndexID`), which is
+what lets a later pass leave a tombstone for exactly the elements it dropped.
+`partner_id = caller` never sees a `visibility = 'locked'` asset: the filter is in
+the store query, not applied afterwards, and a test asserts a locked partner asset
+and its EXIF stay out of both streams.
+
+`GET /view/folder/unique-paths` is no longer a placeholder either. `assets` gained
+a `folder_path` column, derived on every write (`assetFolderPath`: separators
+trimmed, `""` for a file at the root) and indexed as
+`idx_assets_owner_folder(owner_id, folder_path, deleted_at, visibility,
+original_file_name, id)`; `asset_folder_counts` is a `WITHOUT ROWID` summary kept
+exact by `AFTER INSERT/DELETE/UPDATE` triggers, the same pattern as
+`asset_month_counts`. The sidebar is a primary-key range over that summary and the
+folder page is one equality, both pinned by an `EXPLAIN QUERY PLAN` test, where
+the old page was a `LIKE` plus `instr()` that decoded every path of the owner's
+library for one folder. Both are backfilled once behind the `asset_folder_counts_v1`
+marker and refreshed in `FinalizeImport`.
 
 The archive streams for the same reason and at the same cost: a selection holds
 one 64 KiB buffer and one storage read at a time, and nothing is re-encoded.

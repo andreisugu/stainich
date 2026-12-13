@@ -36,7 +36,7 @@ var assetColumns = []string{
 	"file_modified_at", "local_date_time", "duration_ms", "width", "height",
 	"size_bytes", "is_favorite", "is_external", "is_offline", "is_edited",
 	"visibility", "live_photo_video_id", "stack_id", "library_id",
-	"deleted_at", "created_at", "updated_at", "update_id",
+	"deleted_at", "created_at", "updated_at", "update_id", "folder_path",
 }
 
 var assetSelectColumns = withPrefix("a.", assetColumns)
@@ -88,7 +88,7 @@ func scanAsset(sc rowScanner) (*Asset, error) {
 		&modified, &local, &durationMs, &width, &height,
 		&a.SizeBytes, &isFavorite, &isExternal, &isOffline, &isEdited,
 		&a.Visibility, &livePhoto, &stackID, &libraryID,
-		&deletedAt, &createdAt, &updatedAt, &a.UpdateID,
+		&deletedAt, &createdAt, &updatedAt, &a.UpdateID, &a.FolderPath,
 	); err != nil {
 		return nil, err
 	}
@@ -145,6 +145,7 @@ func assetArgs(a *Asset) []any {
 		b2i(a.IsEdited), a.Visibility, nullStr(a.LivePhotoVideoID),
 		nullStr(a.StackID), nullStr(a.LibraryID), tsPtr(a.DeletedAt),
 		ts(a.CreatedAt), ts(a.UpdatedAt), a.UpdateID,
+		assetFolderPath(a.OriginalPath),
 	}
 }
 
