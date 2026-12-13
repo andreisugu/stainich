@@ -495,3 +495,16 @@ ended, with the numbers that changed:
   earlier. One worker, or an arena cap, is the cheap mitigation.
 - **`clip_text_embeddings` cache.** Any query embedded by the old worker is
   cached in the wrong space; delete the table's rows and rebuild the index.
+
+## The database underneath these numbers (2026-12-12/13)
+
+None of this would have survived the weekend intact by luck: on 2026-12-12 the
+live database opened as `database disk image is malformed`, with 309 zero-filled
+pages in the last 325 of a file whose header still promised 614,040, and the
+library was rebuilt from whatever a raw page scan could still read. Every table
+this document measures — `asset_embeddings`, `clip_index`, `assets_fts` — came
+through complete, so no figure above was re-derived. What did change is the
+store: `synchronous=FULL`, a 64 MiB WAL limit, a truncated checkpoint on close,
+and a shutdown path that cancels requests instead of being killed with them in
+flight (`3a9761e`). The incident, its causes and the salvage are in
+[`freevm-db-recovery.md`](freevm-db-recovery.md).
