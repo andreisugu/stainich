@@ -82,8 +82,8 @@ func (s *Store) reader() *sql.DB { return s.rdb }
 func (s *Store) SetForeignKeys(enabled bool) error {
 	s.bulkImport = !enabled
 	if enabled {
-		if _, err := s.db.Exec("PRAGMA synchronous = NORMAL"); err != nil {
-			return fmt.Errorf("store: synchronous NORMAL: %w", err)
+		if _, err := s.db.Exec("PRAGMA synchronous = FULL"); err != nil {
+			return fmt.Errorf("store: synchronous FULL: %w", err)
 		}
 		if _, err := s.db.Exec("PRAGMA foreign_keys = ON"); err != nil {
 			return fmt.Errorf("store: foreign_keys ON: %w", err)
@@ -101,7 +101,7 @@ func (s *Store) SetForeignKeys(enabled bool) error {
 
 // FinalizeImport backfills missing owners/dimensions from imported tables,
 // removes any orphan links from skipped rows, rebuilds the FTS5 index once,
-// and re-enables foreign keys and NORMAL sync.
+// and re-enables foreign keys and FULL sync.
 func (s *Store) FinalizeImport() error {
 	var defaultOwner string
 	_ = s.db.QueryRow(`SELECT id FROM users WHERE deleted_at IS NULL ORDER BY is_admin DESC, created_at ASC LIMIT 1`).Scan(&defaultOwner)
@@ -258,10 +258,16 @@ func fileDSN(dbPath string, cacheKiB int, writer bool) (string, error) {
 		// the upgrade with SQLITE_BUSY_SNAPSHOT (517) the moment another worker
 		// commits in between, and busy_timeout does not apply to that case: a
 		// job completion was being lost that way while the queue looked healthy.
+		// synchronous(FULL) makes every WAL commit and checkpoint fsync its
+		// frames. The host's root filesystem is ext4 with commit=30, so a
+		// NORMAL commit could sit in the page cache for 30s and vanish on a
+		// power cut; journal_size_limit keeps the -wal file bounded at 64 MiB
+		// instead of growing to hundreds of megabytes of stale frames.
 		pragmas = append(pragmas,
 			"_txlock=immediate",
 			"_pragma=journal_mode(WAL)",
-			"_pragma=synchronous(NORMAL)",
+			"_pragma=synchronous(FULL)",
+			"_pragma=journal_size_limit(67108864)",
 			"_pragma=foreign_keys(1)",
 		)
 	} else {
@@ -273,7 +279,8 @@ func fileDSN(dbPath string, cacheKiB int, writer bool) (string, error) {
 func (s *Store) applyPragmas() error {
 	for _, p := range []string{
 		"PRAGMA journal_mode = WAL",
-		"PRAGMA synchronous = NORMAL",
+		"PRAGMA synchronous = FULL",
+		"PRAGMA journal_size_limit = 67108864",
 		"PRAGMA foreign_keys = ON",
 		"PRAGMA busy_timeout = 30000",
 		"PRAGMA cache_size = -4000",
@@ -1004,6 +1011,13 @@ func (s *Store) backfillMonthCounts() error {
 }
 
 // Close releases the reader pool and the writer connection.
+//
+// It truncates the WAL between the two: once the read pool is gone no local
+// reader holds a read mark, so a truncating checkpoint can fold every committed
+// frame onto the main database file and shrink the -wal file to zero. Without
+// it a shutdown left a WAL full of already-checkpointed frames, and the next
+// process had to replay or grow past them. Best effort — an in-memory store or
+// a read-only handle simply refuses the pragma and Close carries on.
 func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
@@ -1011,6 +1025,9 @@ func (s *Store) Close() error {
 	if s.rdb != nil && s.rdb != s.db {
 		_ = s.rdb.Close()
 	}
+	// Best effort: an in-memory store or a peer connection holding a read mark
+	// refuses the truncate without blocking the close.
+	_, _ = s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
 	return s.db.Close()
 }
 

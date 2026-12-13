@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -238,14 +239,7 @@ func runServe(args []string) error {
 		go periodicScans(ctx, sc, time.Duration(cfg.ScanIntervalMin)*time.Minute)
 	}
 
-	srv := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           handler,
-		ReadHeaderTimeout: 15 * time.Second,
-		WriteTimeout:      0, // streaming uploads, downloads and sync must not be cut off
-		IdleTimeout:       120 * time.Second,
-		MaxHeaderBytes:    1 << 20,
-	}
+	srv := newHTTPServer(ctx, cfg.ListenAddr, handler)
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.ListenAndServe() }()
@@ -273,6 +267,26 @@ func runServe(args []string) error {
 		}
 	}
 	return nil
+}
+
+// newHTTPServer builds the API server. WriteTimeout stays 0 because uploads,
+// downloads and sync streams legitimately run long.
+//
+// BaseContext hands every request a context derived from the process context,
+// so SIGTERM/SIGINT cancels in-flight long-poll and streaming handlers the
+// moment shutdown starts. Without it those handlers only noticed a dead client,
+// and Shutdown sat on its 20s deadline logging "graceful shutdown: context
+// deadline exceeded" whenever a phone kept a Socket.IO long-poll open.
+func newHTTPServer(ctx context.Context, addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 15 * time.Second,
+		WriteTimeout:      0, // streaming uploads, downloads and sync must not be cut off
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
 }
 
 func periodicScans(ctx context.Context, sc *scanner.Scanner, every time.Duration) {
