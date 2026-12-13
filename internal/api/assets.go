@@ -93,6 +93,23 @@ func (h *Handler) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The phone sends the SHA-1 of the file it is about to upload in a header,
+	// so a re-backup of a file the server already holds is answered before a
+	// single byte reaches the spool file: no body read, no temp file, no
+	// WebDAV write. Immich deduplicates the same way, which is why the client
+	// keeps sending the header on every attempt instead of trusting its own
+	// record of what the server has.
+	headerChecksum := w5NormalizeSHA1(r.Header.Get("x-immich-checksum"))
+	if headerChecksum != "" {
+		if existing, err := h.st.GetAssetByChecksum(auth.User.ID, headerChecksum); err == nil && existing != nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"id":     existing.ID,
+				"status": "duplicate",
+			})
+			return
+		}
+	}
+
 	mr, err := r.MultipartReader()
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "expected multipart/form-data")
@@ -179,13 +196,11 @@ func (h *Handler) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	headerChecksum := w5NormalizeSHA1(r.Header.Get("x-immich-checksum"))
-	for _, sum := range []string{checksumB64, headerChecksum} {
-		if sum == "" {
-			continue
-		}
-		existing, err := h.st.GetAssetByChecksum(auth.User.ID, sum)
-		if err == nil && existing != nil {
+	// The header checksum was already answered above; this one comes out of the
+	// body PicLite has just spooled, which is the checksum of what actually
+	// arrived.
+	if checksumB64 != "" {
+		if existing, err := h.st.GetAssetByChecksum(auth.User.ID, checksumB64); err == nil && existing != nil {
 			writeJSON(w, http.StatusOK, map[string]any{
 				"id":     existing.ID,
 				"status": "duplicate",
@@ -278,12 +293,23 @@ func (h *Handler) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 	thumbhash := ""
 	if meta.AssetType == "IMAGE" {
 		if _, err := tmp.Seek(0, io.SeekStart); err == nil {
-			_, th, origW, origH, genErr := h.thumbs.GenerateFromReader(tmp, assetID, "thumbnail", meta.Orientation)
-			if genErr == nil {
-				thumbhash = th
-				if origW > 0 && origH > 0 {
-					width, height = origW, origH
-				}
+			// A phone backing up a first batch uploads four files at once, and
+			// four concurrent decodes are what pushed the service past its
+			// cgroup limit. Uploading shares the decode budget with the grid,
+			// and the slot is released even if the decoder panics: a leaked slot
+			// would stop every thumbnail in the process.
+			if release, ok := w5AcquireDecode(r.Context()); ok {
+				func() {
+					defer release()
+					_, th, origW, origH, genErr := h.thumbs.GenerateFromReader(tmp, assetID, "thumbnail", meta.Orientation)
+					if genErr != nil {
+						return
+					}
+					thumbhash = th
+					if origW > 0 && origH > 0 {
+						width, height = origW, origH
+					}
+				}()
 			}
 		}
 	}
@@ -961,22 +987,33 @@ func (h *Handler) handleAssetStatistics(w http.ResponseWriter, r *http.Request) 
 // Thumbnails
 // ---------------------------------------------------------------------------
 
-var w5ThumbLocks = struct {
-	sync.Mutex
-	m map[string]*sync.Mutex
-}{m: make(map[string]*sync.Mutex)}
+// w5ThumbLockStripes is a fixed array of locks indexed by a hash of the
+// asset/variant key. It used to be a map[string]*sync.Mutex that kept one entry
+// per (asset, size) pair for the process lifetime, so a library of 50k assets
+// leaked 100k mutexes and their map buckets; 256 stripes are 2 KB of memory,
+// hold no pointers for the collector and cannot grow.
+var w5ThumbLockStripes [256]sync.Mutex
 
-// w5LockThumb serialises generation for one asset/variant. Entries are kept
-// for the process lifetime: at a few words each that is negligible compared to
-// a decoded image, and it removes the unlock/delete race entirely.
-func w5LockThumb(key string) func() {
-	w5ThumbLocks.Lock()
-	mu := w5ThumbLocks.m[key]
-	if mu == nil {
-		mu = &sync.Mutex{}
-		w5ThumbLocks.m[key] = mu
+// w5FNV1a32 hashes a key with FNV-1a. It is inlined instead of using hash/fnv
+// so the lock path neither allocates a hasher nor escapes anything to the heap.
+func w5FNV1a32(key string) uint32 {
+	const (
+		offset32 = 2166136261
+		prime32  = 16777619
+	)
+	sum := uint32(offset32)
+	for i := 0; i < len(key); i++ {
+		sum ^= uint32(key[i])
+		sum *= prime32
 	}
-	w5ThumbLocks.Unlock()
+	return sum
+}
+
+// w5LockThumb serialises generation for one asset/variant. Two keys that hash
+// to the same stripe also serialise, which costs nothing here: the decode slot
+// already bounds generation to one image at a time.
+func w5LockThumb(key string) func() {
+	mu := &w5ThumbLockStripes[w5FNV1a32(key)%uint32(len(w5ThumbLockStripes))]
 	mu.Lock()
 	return mu.Unlock
 }
@@ -1027,6 +1064,78 @@ func w5NormalizeThumbSize(size string) string {
 	}
 }
 
+// videoFailureCache remembers the video thumbnails that can never be rendered:
+// the demuxer does not read the container, or this build has no decoder for the
+// codec. Without it, scrolling a grid past an HEVC clip downloaded the file from
+// the router again for every tile and failed to decode it every time. A
+// transient failure — the router was busy, the stream broke, the spool failed —
+// is deliberately not stored, so a recovered host still renders its frames.
+type videoFailureCache struct {
+	mu      sync.Mutex
+	entries map[string]time.Time // asset id -> expiry
+}
+
+const (
+	videoFailureCacheMaxEntries = 1024
+	videoFailureCacheTTL        = time.Hour
+)
+
+// get reports whether assetID failed permanently and recently.
+func (c *videoFailureCache) get(assetID string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	expiry, ok := c.entries[assetID]
+	if !ok {
+		return false
+	}
+	if time.Now().After(expiry) {
+		delete(c.entries, assetID)
+		return false
+	}
+	return true
+}
+
+// put records one permanent failure, dropping expired entries first and the
+// entry closest to expiry after that, so the map never exceeds its cap however
+// many videos an import brings in.
+func (c *videoFailureCache) put(assetID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string]time.Time, 64)
+	}
+	now := time.Now()
+	if len(c.entries) >= videoFailureCacheMaxEntries {
+		for key, expiry := range c.entries {
+			if now.After(expiry) {
+				delete(c.entries, key)
+			}
+		}
+		for len(c.entries) >= videoFailureCacheMaxEntries {
+			oldest, oldestExpiry := "", time.Time{}
+			for key, expiry := range c.entries {
+				if oldest == "" || expiry.Before(oldestExpiry) {
+					oldest, oldestExpiry = key, expiry
+				}
+			}
+			delete(c.entries, oldest)
+		}
+	}
+	c.entries[assetID] = now.Add(videoFailureCacheTTL)
+}
+
+// w5PermanentVideoFailure reports whether a decode error is a property of the
+// file rather than of this attempt at it. The decoder names both cases it can
+// never recover from, so the message is the contract.
+func w5PermanentVideoFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := err.Error()
+	return strings.Contains(message, "unsupported codec") ||
+		strings.Contains(message, "is not read by the demuxer")
+}
+
 // videoFrameThumbnail renders a thumbnail from the first frame of a video. It
 // reports false whenever that is not possible — this build has no decoder, the
 // original is unreachable, the file is too large to spool, or the decode fails —
@@ -1039,7 +1148,34 @@ func (h *Handler) videoFrameThumbnail(ctx context.Context, asset *store.Asset, s
 		log.Printf("thumbnail: no video frame for %s: "+format, append([]any{asset.ID}, args...)...)
 		return "", false
 	}
-	if !vthumb.Enabled() || h.dav == nil || asset.OriginalPath == "" {
+	// A permanent failure is answered before the cache lookup below the decode
+	// slot and before any WebDAV request, which is the whole point of the cache.
+	if h.videoFailures.get(asset.ID) {
+		return "", false
+	}
+	// failPermanent also remembers the outcome, so a grid full of HEVC clips
+	// costs one router read each rather than one per tile.
+	failPermanent := func(format string, args ...any) (string, bool) {
+		h.videoFailures.put(asset.ID)
+		return fail(format, args...)
+	}
+	if h.dav == nil || asset.OriginalPath == "" {
+		return "", false
+	}
+
+	// Containers the demuxers read: ISO base media (mp4, quicktime, 3gp, m4v —
+	// the same family under different mime labels), Matroska and FLV. An AVI or
+	// an MTS would cost a download and then fail, and it would fail on every
+	// request, so it is refused and remembered here, before the decode slot and
+	// before any byte is fetched.
+	switch strings.ToLower(strings.TrimSpace(asset.OriginalMimeType)) {
+	case "video/mp4", "video/quicktime", "video/3gpp", "video/x-m4v", "video/m4v",
+		"video/x-matroska", "video/matroska", "video/x-flv":
+	default:
+		return failPermanent("container %q is not read by the demuxer", asset.OriginalMimeType)
+	}
+
+	if !vthumb.Enabled() {
 		return "", false
 	}
 	release, ok := w5AcquireDecode(ctx)
@@ -1047,16 +1183,6 @@ func (h *Handler) videoFrameThumbnail(ctx context.Context, asset *store.Asset, s
 		return "", false
 	}
 	defer release()
-
-	// Containers the demuxers read: ISO base media (mp4, quicktime, 3gp, m4v —
-	// the same family under different mime labels), Matroska and FLV. An AVI or
-	// an MTS would cost a download and then fail.
-	switch strings.ToLower(strings.TrimSpace(asset.OriginalMimeType)) {
-	case "video/mp4", "video/quicktime", "video/3gpp", "video/x-m4v", "video/m4v",
-		"video/x-matroska", "video/matroska", "video/x-flv":
-	default:
-		return fail("container %q is not read by the demuxer", asset.OriginalMimeType)
-	}
 
 	// Matroska has no sample index: the demuxer walks the clusters, so it needs
 	// the whole file and byte ranges buy nothing. Refuse the large ones instead
@@ -1078,7 +1204,11 @@ func (h *Handler) videoFrameThumbnail(ctx context.Context, asset *store.Asset, s
 		}
 		img, decodeErr := vthumb.Frame(ranged, ranged.Size())
 		if decodeErr != nil {
-			// Same bytes as the spool would give: retrying cannot help.
+			// Same bytes as the spool would give: retrying cannot help, and an
+			// unsupported codec is worth remembering.
+			if w5PermanentVideoFailure(decodeErr) {
+				return failPermanent("%v", decodeErr)
+			}
 			return fail("%v", decodeErr)
 		}
 		file, cacheErr := h.thumbs.GenerateFromVideoFrame(img, asset.ID, size, "")
@@ -1119,6 +1249,9 @@ spool:
 	defer file.Close()
 	img, err := vthumb.Frame(file, written)
 	if err != nil {
+		if w5PermanentVideoFailure(err) {
+			return failPermanent("%v", err)
+		}
 		return fail("%v", err)
 	}
 	cached, err := h.thumbs.GenerateFromVideoFrame(img, asset.ID, size, "")

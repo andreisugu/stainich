@@ -46,6 +46,8 @@ func (h *Handler) handleUpdateMyUser(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Name, avatar and password all ride on the cached caller.
+	h.authCache.clear()
 	writeJSON(w, http.StatusOK, userAdminToDTO(user, h.userUsageBytes(user.ID)))
 }
 
@@ -278,6 +280,7 @@ func (h *Handler) handleUploadUserProfileImage(w http.ResponseWriter, r *http.Re
 		_ = os.Remove(oldPath)
 	}
 	imagePath = ""
+	h.authCache.clear()
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"userId":           updated.ID,
 		"profileImagePath": updated.ProfileImagePath,
@@ -300,6 +303,7 @@ func (h *Handler) handleDeleteUserProfileImage(w http.ResponseWriter, r *http.Re
 		strings.HasPrefix(oldPath, filepath.Join(h.cfg.AvatarsDir(), auth.User.ID)+string(os.PathSeparator)) {
 		_ = os.Remove(oldPath)
 	}
+	h.authCache.clear()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -389,6 +393,9 @@ func (h *Handler) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) 
 	if reloaded, err := h.st.GetUserByID(id); err == nil {
 		user = reloaded
 	}
+	// The edited user may be the caller, or may hold a cached session, and the
+	// profile fields and password it just changed live in that cache.
+	h.authCache.clear()
 	writeJSON(w, http.StatusOK, userAdminToDTO(user, h.userUsageBytes(user.ID)))
 }
 
@@ -400,6 +407,8 @@ func (h *Handler) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusNotFound, "User not found")
 		return
 	}
+	// A deleted user's sessions must stop authenticating immediately.
+	h.authCache.clear()
 	w.WriteHeader(http.StatusNoContent)
 }
 

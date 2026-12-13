@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -424,13 +425,71 @@ func (h *Handler) handlePersonThumbnail(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusNotFound, "person thumbnail not found")
 		return
 	}
+	// The crop is derived from the asset thumbnail and the face box, and neither
+	// changes under a face id, so it is written to the thumbnail cache: a reload
+	// of the People tab then costs a static file serve per avatar instead of a
+	// decode, a crop and a JPEG encode.
+	if h.thumbs != nil {
+		if file, ok := h.thumbs.Exists(face.ID, "face"); ok {
+			h.w5ServeFaceCrop(w, r, file)
+			return
+		}
+	}
 	if crop := h.w5FaceCrop(asset.ID, face); len(crop) > 0 {
+		if h.thumbs != nil {
+			if file, cacheErr := h.w5CacheFaceCrop(face.ID, crop); cacheErr == nil {
+				h.w5ServeFaceCrop(w, r, file)
+				return
+			}
+		}
 		w.Header().Set("Content-Type", "image/jpeg")
 		w.Header().Set("Cache-Control", "private, max-age=86400")
 		_, _ = w.Write(crop)
 		return
 	}
 	h.w5ServeThumbnail(w, r, asset, "thumbnail")
+}
+
+// w5ServeFaceCrop writes a cached face crop. The bytes never change for a face
+// id, so the client may keep them for a day, exactly as the uncropped thumbnail
+// it was cut from.
+func (h *Handler) w5ServeFaceCrop(w http.ResponseWriter, r *http.Request, file string) {
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "private, max-age=86400")
+	http.ServeFile(w, r, file)
+}
+
+// w5CacheFaceCrop stores a crop in the thumbnail cache atomically, so a
+// concurrent request either misses the entry or serves a complete file.
+func (h *Handler) w5CacheFaceCrop(faceID string, crop []byte) (string, error) {
+	path := h.thumbs.PathFor(faceID, "face")
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-face-*")
+	if err != nil {
+		return "", err
+	}
+	name := tmp.Name()
+	if _, err := tmp.Write(crop); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(name)
+		return "", err
+	}
+	if err := os.Chmod(name, 0o644); err != nil {
+		_ = os.Remove(name)
+		return "", err
+	}
+	if err := os.Rename(name, path); err != nil {
+		_ = os.Remove(name)
+		return "", err
+	}
+	return path, nil
 }
 
 func (h *Handler) handlePersonStatistics(w http.ResponseWriter, r *http.Request) {

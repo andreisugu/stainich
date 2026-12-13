@@ -230,6 +230,8 @@ func (h *Handler) handleAdminRestoreUser(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "could not read user")
 		return
 	}
+	// Restoring clears deleted_at, which the cached caller carries.
+	h.authCache.clear()
 	writeJSON(w, http.StatusOK, userAdminToDTO(user, h.userUsageBytes(user.ID)))
 }
 

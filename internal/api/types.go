@@ -66,6 +66,8 @@ type Handler struct {
 	webUI          http.Handler
 	mux            *routeMux
 	usageCache     usageCacheMap
+	authCache      authCacheMap
+	videoFailures  videoFailureCache
 }
 
 // AuthContext represents an authenticated caller (session, API key, or shared link).

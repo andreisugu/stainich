@@ -67,6 +67,8 @@ func (h *Handler) handleUpdateAPIKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not update API key")
 		return
 	}
+	// The cached caller carries the key as it was before the rename.
+	h.authCache.clear()
 	writeJSON(w, http.StatusOK, apiKeyToDTO(key))
 }
 
@@ -86,6 +88,8 @@ func (h *Handler) handleRotateAPIKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not rotate API key")
 		return
 	}
+	// The old secret must stop authenticating as soon as the new one exists.
+	h.authCache.clear()
 	dto := apiKeyToDTO(key)
 	dto["secret"] = secret
 	writeJSON(w, http.StatusOK, dto)

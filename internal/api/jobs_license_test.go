@@ -121,6 +121,12 @@ func TestQueueEndpointsScanJobsOnce(t *testing.T) {
 	srv, st := newSearchTestServer(t)
 	token, _ := signUpAdmin(t, srv.URL)
 
+	// Warm the credential cache. The first authenticated request on a fresh
+	// handler also carries the session lookup, and this guard measures the queue
+	// endpoints, not the auth path: without the warm-up the small-library
+	// measurement would include that one statement and the larger one would not.
+	w5Do(t, http.MethodGet, srv.URL+"/api/auth/status", token, nil, nil)
+
 	seedJobs := func(perType int) {
 		t.Helper()
 		for _, jobType := range []string{"face", "ocr", "clip"} {

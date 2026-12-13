@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/subtle"
 	"errors"
 	"net/http"
 	"regexp"
@@ -89,15 +90,24 @@ func (h *Handler) authenticate(r *http.Request) (*AuthContext, error) {
 }
 
 // authFromAccessToken accepts either a session token or an API key, matching
-// Immich's bearer-token handling.
+// Immich's bearer-token handling. Resolved callers are cached briefly; every
+// path that changes a session, a user, a PIN or an API key clears that cache.
 func (h *Handler) authFromAccessToken(raw string) (*AuthContext, error) {
+	if cached := h.authCache.get(raw); cached != nil {
+		return cached, nil
+	}
 	if sess, user, err := h.st.LookupSession(raw); err == nil {
-		return &AuthContext{User: user, Session: sess, RawToken: raw}, nil
+		auth := &AuthContext{User: user, Session: sess, RawToken: raw}
+		h.authCache.put(raw, auth)
+		return auth, nil
 	}
 	return h.authFromAPIKey(raw)
 }
 
 func (h *Handler) authFromAPIKey(raw string) (*AuthContext, error) {
+	if cached := h.authCache.get(raw); cached != nil {
+		return cached, nil
+	}
 	key, user, err := h.st.LookupAPIKey(raw)
 	if err != nil {
 		return nil, errUnauthorized
@@ -105,7 +115,9 @@ func (h *Handler) authFromAPIKey(raw string) (*AuthContext, error) {
 	if user.DeletedAt != nil {
 		return nil, errUnauthorized
 	}
-	return &AuthContext{User: user, APIKey: key, RawToken: raw}, nil
+	auth := &AuthContext{User: user, APIKey: key, RawToken: raw}
+	h.authCache.put(raw, auth)
+	return auth, nil
 }
 
 func (h *Handler) authFromShareKey(key string, r *http.Request) (*AuthContext, error) {
@@ -121,7 +133,9 @@ func (h *Handler) authFromShareKey(key string, r *http.Request) (*AuthContext, e
 		if supplied == "" {
 			supplied = strings.TrimSpace(r.Header.Get("x-immich-share-password"))
 		}
-		if supplied == "" || supplied != link.Password {
+		// The comparison is constant time so the response cannot be timed into
+		// revealing how much of a guessed link password was right.
+		if supplied == "" || subtle.ConstantTimeCompare([]byte(supplied), []byte(link.Password)) != 1 {
 			return nil, errUnauthorized
 		}
 	}
@@ -235,6 +249,7 @@ func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
 			_ = h.st.DeleteSessionByToken(auth.RawToken)
 		}
 	}
+	h.authCache.clear()
 	clearAuthCookies(w, r)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"successful":  true,
@@ -351,6 +366,9 @@ func (h *Handler) handlePinSetup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "Could not set PIN")
 		return
 	}
+	// Elevation is decided through the PIN, so a caller cached before this
+	// change must not answer for it.
+	h.authCache.clear()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -382,6 +400,9 @@ func (h *Handler) handlePinChange(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "Could not set PIN")
 		return
 	}
+	// Elevation is decided through the PIN, so a caller cached before this
+	// change must not answer for it.
+	h.authCache.clear()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -421,6 +442,7 @@ func (h *Handler) handlePinReset(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "Could not reset PIN")
 		return
 	}
+	h.authCache.clear()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -461,6 +483,9 @@ func (h *Handler) handleSessionUnlock(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "Could not unlock session")
 		return
 	}
+	// The cached caller still says the session is locked; the very next
+	// thumbnail of a locked asset would be refused without this.
+	h.authCache.clear()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -477,6 +502,9 @@ func (h *Handler) handleSessionLock(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Locking must take effect at once, including for a cached caller that was
+	// elevated a moment ago.
+	h.authCache.clear()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -506,6 +534,9 @@ func (h *Handler) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "Could not update password")
 		return
 	}
+	// Cached callers hold the previous password hash and every session this
+	// call is about to drop, so the cache goes before the response.
+	h.authCache.clear()
 
 	user, err := h.st.GetUserByID(auth.User.ID)
 	if err != nil {
@@ -578,6 +609,7 @@ func (h *Handler) handleDeleteAllSessions(w http.ResponseWriter, r *http.Request
 			_ = h.st.DeleteSession(s.ID)
 		}
 	}
+	h.authCache.clear()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -598,6 +630,9 @@ func (h *Handler) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusNotFound, "Session not found")
 				return
 			}
+			// A deleted session must stop authenticating on its next request,
+			// not when its cache entry expires.
+			h.authCache.clear()
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -719,6 +754,7 @@ func (h *Handler) handleLockSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "Could not lock session")
 		return
 	}
+	h.authCache.clear()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -790,6 +826,8 @@ func (h *Handler) handleDeleteAPIKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "API key not found")
 		return
 	}
+	// A deleted key must stop authenticating at once.
+	h.authCache.clear()
 	w.WriteHeader(http.StatusNoContent)
 }
 

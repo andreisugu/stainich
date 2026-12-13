@@ -178,11 +178,16 @@ func emptyBucketDTO() map[string]any {
 	}
 }
 
+// w5ZeroDuration is what a photo reports for a duration it does not have. The
+// mobile model requires the field, and formatting the same five characters for
+// every still on a timeline page is pure CPU against a fixed answer.
+const w5ZeroDuration = "0:00:00.00000"
+
 func bucketDuration(ms *int64) string {
-	var value int64
-	if ms != nil && *ms > 0 {
-		value = *ms
+	if ms == nil || *ms <= 0 {
+		return w5ZeroDuration
 	}
+	value := *ms
 	hours := value / 3_600_000
 	minutes := (value % 3_600_000) / 60_000
 	seconds := (value % 60_000) / 1000
