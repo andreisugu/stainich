@@ -57,9 +57,28 @@ uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python rapidocr
 ```
 
 Every worker takes `PICLITE_URL`, `PICLITE_KEY`/`PICLITE_KEY_FILE`, `--lease`,
-`--batch`, `--poll` and `--once`. The CLIP worker polls fast (0.3 s) so a smart
-search can be answered inside the API's ~0.9 s budget; the server caches each
-query embedding, so repeat searches never touch the model again.
+`--batch`, `--poll` and `--once`.
+
+### Cost knobs (RSS, CPU and idle writes)
+
+One connection per worker thread is kept alive for every API call instead of a
+new TCP/TLS handshake per request, and a socket the other end dropped is
+reconnected once and retried, so an idle keep-alive timeout is invisible.
+
+| Knob | Worker | Default | Why |
+|---|---|---|---|
+| `--types` (`JOB_TYPES`) | clip | `clip,clip-text` | Fetches and loads only the half this worker serves; a text-only worker never holds the visual encoder (~half the RSS) and never downloads its 75 MiB |
+| `--threads` (`ORT_THREADS`) | clip | `min(4, cpus)` | onnxruntime intra-op threads, with one inter-op thread: a batch of 2 must not claim every core |
+| `--size` (`THUMB_SIZE`) | clip | `thumbnail` | CLIP resizes to 224×224 anyway; `thumbnail` is PicLite's EXIF-embedded preview (no full-res decode) |
+| `--poll` / `--max-poll` | clip | `0.5 s` → `2 s` (`clip-text`), `10 s` (images only) | An idle claim is a SQLite write on the server; the poll backs off ×1.5 while empty and snaps back to `--poll` on the first claim |
+
+The CLIP worker keeps a short 2 s ceiling whenever it answers `clip-text`, so a
+smart search is still served inside the API's ~0.9 s budget; the server caches
+each query embedding, so repeat searches never touch the model again. Face and
+OCR keep their own `--poll` (10 s and 5 s).
+
+`python3 -m unittest discover -s workers -p 'test_*.py' -v` runs the worker tests
+(stdlib only, no models needed; it drives real sockets on 127.0.0.1).
 
 ## On-demand waking (don't burn compute on an idle queue)
 
@@ -268,6 +287,7 @@ loop), so a fresh VM needs nothing staged:
 | Type | Script | Needs | Flags that matter |
 |---|---|---|---|
 | `clip` | `workers/clip/worker.py` | 150 MiB encoders (default URLs) | `--drain`, `--poll 2` |
+| `clip-text` only | same script | ~75 MiB textual encoder | `--types clip-text --drain --poll 1` |
 | `ocr` | `workers/ocr/worker.py` | `rapidocr-onnxruntime` only (bundles ~15 MB of models) | `--drain` |
 | `face` | `workers/face/worker.py` | YuNet (default URL, ~230 KB) | `--mode detect --drain` |
 | `face-embed` | same script | ArcFace 512-d ONNX (**no default** in code; pass a URL) | `--mode embed --embed-model-url <url> --drain` |

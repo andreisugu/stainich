@@ -20,13 +20,15 @@ Config (env or --flags):
 """
 
 import argparse
+import http.client
 import json
 import os
 import socket
 import subprocess
 import sys
+import threading
 import time
-import urllib.error
+import urllib.parse
 import urllib.request
 
 # YuNet is the OpenCV-zoo detector (small CNN, made for cv2.dnn); ArcFace needs
@@ -89,26 +91,131 @@ class HTTPStatusError(RuntimeError):
         self.body = body
 
 
-def http_json(base, key, method, path, body=None, timeout=30):
-    url = base.rstrip("/") + path
-    data = None
-    headers = {"x-api-key": key}
-    if body is not None:
-        data = json.dumps(body).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+# A pooled socket can die without telling us: the server's keep-alive timeout
+# fires, a NAT entry expires, a VPN drops the flow. Those failures all surface
+# while sending or reading the *response status line*, never after a complete
+# response, so replaying the request once on a fresh socket is safe here.
+_RECONNECT_ON = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    http.client.ResponseNotReady,
+    BrokenPipeError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+)
+
+
+class KeepAliveClient:
+    """One persistent HTTP/1.1 connection per calling thread to the PicLite API.
+
+    urllib.request dials a new TCP connection (and, for https, a new TLS
+    handshake) for every call, and this worker makes three calls per job -- image
+    bytes, stored faces, result -- plus one per idle poll. Over a VPN that
+    handshake costs more than the job, and the API keeps the connection alive
+    anyway.
+
+    One socket per thread, not per process: the claim loop and the heartbeat
+    thread must never take turns on the same connection. Reconnection is handled
+    by retrying once on a dead pooled socket; a *fresh* socket that fails is a
+    real network failure and propagates.
+
+    Duplicated in the three workers on purpose: `colab run .../worker.py` copies
+    a single file to the VM, so a shared module would not be there.
+    """
+
+    def __init__(self, base, key):
+        parts = urllib.parse.urlsplit(base)
+        if parts.scheme not in ("http", "https"):
+            raise ValueError(f"unsupported URL scheme in {base!r}: need http:// or https://")
+        self.scheme = parts.scheme
+        self.host = parts.hostname or "localhost"
+        self.port = parts.port  # None keeps the scheme default (80/443)
+        self.prefix = parts.path.rstrip("/")
+        self.key = key
+        self._local = threading.local()
+
+    def _open(self, timeout):
+        factory = (http.client.HTTPSConnection if self.scheme == "https"
+                   else http.client.HTTPConnection)
+        # HTTPSConnection verifies certificates by default, as urlopen did.
+        return factory(self.host, self.port, timeout=timeout)
+
+    def _connection(self, timeout):
+        """This thread's connection, carrying this call's deadline."""
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = self._open(timeout)
+            self._local.conn = conn
+            return conn
+        # Same socket, per-call deadline: an idle claim poll must not wait as long
+        # as an image download.
+        conn.timeout = timeout
+        if conn.sock is not None:
+            try:
+                conn.sock.settimeout(timeout)
+            except OSError:
+                self.close()
+                conn = self._open(timeout)
+                self._local.conn = conn
+        return conn
+
+    def close(self):
+        conn = getattr(self._local, "conn", None)
+        self._local.conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _send(self, method, path, data, headers, timeout):
+        conn = self._connection(timeout)
+        try:
+            conn.request(method, self.prefix + path, body=data, headers=headers)
+            resp = conn.getresponse()
             raw = resp.read()
+            status, will_close = resp.status, resp.will_close
+        except BaseException:
+            # A socket that raised mid-request is unusable: drop it so the next
+            # call dials afresh instead of inheriting the broken state.
+            self.close()
+            raise
+        if will_close:
+            self.close()
+        return status, raw
+
+    def call(self, method, path, body=None, timeout=30):
+        """(status, body bytes) for one request, reconnecting once if needed."""
+        data = None
+        headers = {"x-api-key": self.key, "Connection": "keep-alive"}
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        reused = getattr(self._local, "conn", None) is not None
+        try:
+            return self._send(method, path, data, headers, timeout)
+        except _RECONNECT_ON as e:
+            if not reused:
+                raise
+            log(f"pooled connection to {self.host} died ({e}); reconnecting")
+            self.close()
+            return self._send(method, path, data, headers, timeout)
+
+    def json(self, method, path, body=None, timeout=30):
+        status, raw = self.call(method, path, body, timeout)
+        self._check(status, path, raw)
         return json.loads(raw) if raw else {}
-    except urllib.error.HTTPError as e:
-        raise HTTPStatusError(e.code, path, e.read().decode("utf-8", "replace")) from e
 
+    def bytes(self, path, timeout=30):
+        status, raw = self.call("GET", path, None, timeout)
+        self._check(status, path, raw)
+        return raw
 
-def http_bytes(base, key, path, timeout=30):
-    req = urllib.request.Request(base.rstrip("/") + path, headers={"x-api-key": key})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+    @staticmethod
+    def _check(status, path, raw):
+        if status >= 400:
+            raise HTTPStatusError(status, path, raw.decode("utf-8", "replace"))
 
 
 class Detector:
@@ -126,6 +233,10 @@ class Detector:
         self.det = cv2.FaceDetectorYN.create(
             model_path, "", (self.size, self.size), float(min_score), float(nms), 5000
         )
+        # The letterbox canvas is the same size for every photo, so keep one and
+        # clear it per call instead of allocating (and zeroing) 1.2 MB at 640 px
+        # for every job in the backfill.
+        self._canvas = np.zeros((self.size, self.size, 3), dtype=np.uint8)
 
     def boxes(self, jpeg_bytes):
         np = self.np
@@ -138,7 +249,8 @@ class Detector:
         nw = max(1, int(round(w * scale)))
         nh = max(1, int(round(h * scale)))
         resized = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA)
-        canvas = np.zeros((self.size, self.size, 3), dtype=np.uint8)
+        canvas = self._canvas
+        canvas.fill(0)
         xoff = (self.size - nw) // 2
         yoff = (self.size - nh) // 2
         canvas[yoff : yoff + nh, xoff : xoff + nw] = resized
@@ -225,7 +337,13 @@ class Embedder:
         available = ort.get_available_providers()
         self.providers = [p for p in ("CUDAExecutionProvider", "CPUExecutionProvider")
                           if p in available]
-        self.sess = ort.InferenceSession(model_path, providers=self.providers)
+        # One 112x112 face at a time: let onnxruntime claim a small fixed pool
+        # instead of one thread per core with parallel graph branches, which
+        # oversubscribes a laptop that is also decoding images and floats the RSS.
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = min(4, os.cpu_count() or 2)
+        opts.inter_op_num_threads = 1
+        self.sess = ort.InferenceSession(model_path, sess_options=opts, providers=self.providers)
         self.input_name = self.sess.get_inputs()[0].name
 
     def align(self, img, landmarks):
@@ -306,6 +424,7 @@ def main():
         job_type = "face"
         log(f"ready detect (worker={args.worker_id}, batch={args.batch}, size={args.size}, input={args.input_size}, model={os.path.basename(args.model)})")
 
+    client = KeepAliveClient(args.url, key)
     running = True
 
     def stop(_signum, _frame):
@@ -320,16 +439,14 @@ def main():
     # Heartbeat keeps this worker's leases alive. If it cannot reach the server,
     # leases expire and another worker may take over; we then conform when our
     # result is rejected with 409 rather than fighting over the job.
-    import threading
-
     stop_heartbeat = threading.Event()
 
     def heartbeat():
         interval = max(15, args.lease // 3)
         while not stop_heartbeat.wait(interval):
             try:
-                http_json(args.url, key, "POST", "/api/jobs/heartbeat",
-                          {"workerId": args.worker_id, "leaseSeconds": args.lease})
+                client.json("POST", "/api/jobs/heartbeat",
+                            {"workerId": args.worker_id, "leaseSeconds": args.lease})
             except Exception as e:
                 log(f"heartbeat failed: {e}")
 
@@ -340,8 +457,8 @@ def main():
         """Return True when the job is still ours (retry later), False when the
         claim was lost and the new owner's outcome stands."""
         try:
-            http_json(args.url, key, "POST", f"/api/jobs/{jid}/fail",
-                      {"workerId": args.worker_id, "claimToken": claim_token, "error": message})
+            client.json("POST", f"/api/jobs/{jid}/fail",
+                        {"workerId": args.worker_id, "claimToken": claim_token, "error": message})
             return True
         except HTTPStatusError as e:
             if e.code == 409:
@@ -358,8 +475,8 @@ def main():
     failures = 0
     while running:
         try:
-            claimed = http_json(
-                args.url, key, "POST", "/api/jobs/claim",
+            claimed = client.json(
+                "POST", "/api/jobs/claim",
                 {"workerId": args.worker_id, "types": [job_type],
                  "limit": args.batch, "leaseSeconds": args.lease},
             ).get("jobs", [])
@@ -391,12 +508,12 @@ def main():
             asset_id = job.get("assetId", "")
             claim_token = job.get("claimToken", "")
             try:
-                payload = http_bytes(args.url, key, f"/api/jobs/{jid}/image?size={args.size}")
+                payload = client.bytes(f"/api/jobs/{jid}/image?size={args.size}")
                 if args.mode == "embed":
-                    faces = http_json(args.url, key, "GET", f"/api/jobs/{jid}/faces").get("faces", [])
+                    faces = client.json("GET", f"/api/jobs/{jid}/faces").get("faces", [])
                     if not faces:
-                        http_json(
-                            args.url, key, "POST", f"/api/jobs/{jid}/result",
+                        client.json(
+                            "POST", f"/api/jobs/{jid}/result",
                             {"workerId": args.worker_id, "claimToken": claim_token, "result": "[]"},
                         )
                         total += 1
@@ -421,8 +538,8 @@ def main():
                     boxes = detector.boxes(payload)
                     result_json = json.dumps(boxes)
                     done_msg = f"{len(boxes)} face(s)"
-                http_json(
-                    args.url, key, "POST", f"/api/jobs/{jid}/result",
+                client.json(
+                    "POST", f"/api/jobs/{jid}/result",
                     {"workerId": args.worker_id, "claimToken": claim_token,
                      "result": result_json},
                 )

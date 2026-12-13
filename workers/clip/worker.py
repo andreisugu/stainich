@@ -5,6 +5,11 @@ Two job types:
   clip       image -> 512-d embedding (ViT-B/32 visual encoder ONNX)
   clip-text  search query -> 512-d embedding (textual encoder + CLIP BPE)
 
+--types (env JOB_TYPES) picks which of the two this worker serves. Each half is
+fetched and loaded only when it is in the list, so a text-only worker never holds
+the visual encoder and the BPE tables it cannot use, and an image-only worker
+never holds the textual encoder: roughly half the RSS either way.
+
 The server stores only BLOBs and ranks by cosine; no model touches the VM. The
 text side answers smart-search queries: the worker polls quickly so an online
 worker can answer inside the API's ~0.9 s budget, and the server caches the
@@ -26,6 +31,7 @@ Config (env or --flags): PICLITE_URL / PICLITE_KEY(_FILE) / WORKER_ID / LEASE.
 """
 
 import argparse
+import http.client
 import io
 import json
 import os
@@ -35,7 +41,7 @@ import socket
 import sys
 import threading
 import time
-import urllib.error
+import urllib.parse
 import urllib.request
 
 import subprocess
@@ -102,28 +108,134 @@ class HTTPStatusError(RuntimeError):
     def __init__(self, code, path, body):
         super().__init__(f"HTTP {code} on {path}: {body[:200]!r}")
         self.code = code
+        self.body = body
 
 
-def http_json(base, key, method, path, body=None, timeout=60):
-    url = base.rstrip("/") + path
-    data = None
-    headers = {"x-api-key": key}
-    if body is not None:
-        data = json.dumps(body).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+# A pooled socket can die without telling us: the server's keep-alive timeout
+# fires, a NAT entry expires, a VPN drops the flow. Those failures all surface
+# while sending or reading the *response status line*, never after a complete
+# response, so replaying the request once on a fresh socket is safe here.
+_RECONNECT_ON = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    http.client.ResponseNotReady,
+    BrokenPipeError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+)
+
+
+class KeepAliveClient:
+    """One persistent HTTP/1.1 connection per calling thread to the PicLite API.
+
+    urllib.request dials a new TCP connection (and, for https, a new TLS
+    handshake) for every call, and this worker makes up to three per job -- job
+    detail, image bytes, result -- plus one per idle poll. Over a VPN that
+    handshake dominates a small job, and the API keeps the connection alive
+    anyway.
+
+    One socket per thread, not per process: the claim loop and the heartbeat
+    thread must never take turns on the same connection. Reconnection is handled
+    by retrying once on a dead pooled socket; a *fresh* socket that fails is a
+    real network failure and propagates.
+
+    Duplicated in the three workers on purpose: `colab run .../worker.py` copies
+    a single file to the VM, so a shared module would not be there.
+    """
+
+    def __init__(self, base, key):
+        parts = urllib.parse.urlsplit(base)
+        if parts.scheme not in ("http", "https"):
+            raise ValueError(f"unsupported URL scheme in {base!r}: need http:// or https://")
+        self.scheme = parts.scheme
+        self.host = parts.hostname or "localhost"
+        self.port = parts.port  # None keeps the scheme default (80/443)
+        self.prefix = parts.path.rstrip("/")
+        self.key = key
+        self._local = threading.local()
+
+    def _open(self, timeout):
+        factory = (http.client.HTTPSConnection if self.scheme == "https"
+                   else http.client.HTTPConnection)
+        # HTTPSConnection verifies certificates by default, as urlopen did.
+        return factory(self.host, self.port, timeout=timeout)
+
+    def _connection(self, timeout):
+        """This thread's connection, carrying this call's deadline."""
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = self._open(timeout)
+            self._local.conn = conn
+            return conn
+        # Same socket, per-call deadline: an idle claim poll must not wait as long
+        # as an image download.
+        conn.timeout = timeout
+        if conn.sock is not None:
+            try:
+                conn.sock.settimeout(timeout)
+            except OSError:
+                self.close()
+                conn = self._open(timeout)
+                self._local.conn = conn
+        return conn
+
+    def close(self):
+        conn = getattr(self._local, "conn", None)
+        self._local.conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _send(self, method, path, data, headers, timeout):
+        conn = self._connection(timeout)
+        try:
+            conn.request(method, self.prefix + path, body=data, headers=headers)
+            resp = conn.getresponse()
             raw = resp.read()
+            status, will_close = resp.status, resp.will_close
+        except BaseException:
+            # A socket that raised mid-request is unusable: drop it so the next
+            # call dials afresh instead of inheriting the broken state.
+            self.close()
+            raise
+        if will_close:
+            self.close()
+        return status, raw
+
+    def call(self, method, path, body=None, timeout=60):
+        """(status, body bytes) for one request, reconnecting once if needed."""
+        data = None
+        headers = {"x-api-key": self.key, "Connection": "keep-alive"}
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        reused = getattr(self._local, "conn", None) is not None
+        try:
+            return self._send(method, path, data, headers, timeout)
+        except _RECONNECT_ON as e:
+            if not reused:
+                raise
+            log(f"pooled connection to {self.host} died ({e}); reconnecting")
+            self.close()
+            return self._send(method, path, data, headers, timeout)
+
+    def json(self, method, path, body=None, timeout=60):
+        status, raw = self.call(method, path, body, timeout)
+        self._check(status, path, raw)
         return json.loads(raw) if raw else {}
-    except urllib.error.HTTPError as e:
-        raise HTTPStatusError(e.code, path, e.read().decode("utf-8", "replace")) from e
 
+    def bytes(self, path, timeout=60):
+        status, raw = self.call("GET", path, None, timeout)
+        self._check(status, path, raw)
+        return raw
 
-def http_bytes(base, key, path, timeout=60):
-    req = urllib.request.Request(base.rstrip("/") + path, headers={"x-api-key": key})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+    @staticmethod
+    def _check(status, path, raw):
+        if status >= 400:
+            raise HTTPStatusError(status, path, raw.decode("utf-8", "replace"))
 
 
 def bytes_to_unicode():
@@ -232,22 +344,57 @@ class Encoders:
     OpenCV's DNN importer cannot read a real CLIP export (it chokes on the
     dynamic `Shape` nodes), and its blobs are float-only while the text encoder
     wants int64 token ids, so onnxruntime owns the inference here.
+
+    Either half may be absent: `--types clip-text` loads only the textual encoder
+    and its tokenizer, `--types clip` only the visual one. Callers that ask for a
+    half the worker does not serve get a clear error instead of a None crash.
     """
 
-    def __init__(self, image_model, text_model, tokenizer):
+    def __init__(self, image_model="", text_model="", tokenizer=None, threads=None):
         import onnxruntime as ort
 
         available = ort.get_available_providers()
         self.providers = [p for p in ("CUDAExecutionProvider", "CPUExecutionProvider")
                           if p in available]
         log(f"onnxruntime {ort.__version__} providers={self.providers}")
-        self.image_sess = ort.InferenceSession(image_model, providers=self.providers)
-        self.text_sess = ort.InferenceSession(text_model, providers=self.providers)
-        self.image_input = self.image_sess.get_inputs()[0].name
-        self.text_input = self.text_sess.get_inputs()[0].name
+        if threads is None:
+            threads = default_threads()
+        self.threads = int(threads)
+        self.image_sess = self.text_sess = None
         self.tokenizer = tokenizer
+        if image_model:
+            self.image_sess = ort.InferenceSession(
+                image_model, sess_options=self._options(ort), providers=self.providers
+            )
+            self.image_input = self.image_sess.get_inputs()[0].name
+        if text_model:
+            if tokenizer is None:
+                raise RuntimeError("the textual encoder needs a tokenizer (--vocab/--merges)")
+            self.text_sess = ort.InferenceSession(
+                text_model, sess_options=self._options(ort), providers=self.providers
+            )
+            self.text_input = self.text_sess.get_inputs()[0].name
+
+    def _options(self, ort):
+        """Cap the CPU appetite.
+
+        Default onnxruntime grabs one thread per core and lets parallel graph
+        branches run concurrently, which on a shared laptop (or next to cv2's own
+        pool) oversubscribes the CPU and inflates RSS for no latency win on one
+        224x224 image. One inter-op thread plus a small intra-op pool keeps a batch
+        of 2 inside a couple of cores; the arenas and mem patterns are kept so the
+        per-job allocations are reused instead of returned to the OS.
+        """
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = self.threads
+        opts.inter_op_num_threads = 1
+        opts.enable_mem_pattern = True
+        opts.enable_cpu_mem_arena = True
+        return opts
 
     def image_embedding(self, image_bytes):
+        if self.image_sess is None:
+            raise RuntimeError("no visual encoder loaded (start with --types clip)")
         arr = np.frombuffer(image_bytes, dtype=np.uint8)
         img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if img is None:
@@ -267,6 +414,8 @@ class Encoders:
         return self._normalize(out)
 
     def text_embedding(self, query):
+        if self.text_sess is None:
+            raise RuntimeError("no textual encoder loaded (start with --types clip-text)")
         ids = self.tokenizer.encode(query)
         tokens = np.zeros((1, self.tokenizer.context), dtype=np.int64)
         tokens[0, : len(ids)] = ids
@@ -282,7 +431,44 @@ class Encoders:
         return [round(float(x), 6) for x in v]
 
 
-def main():
+JOB_TYPES = ("clip", "clip-text")
+
+
+def parse_types(value):
+    """`clip,clip-text` -> the ordered job types this worker serves.
+
+    Normalizing through JOB_TYPES keeps the claim request stable across argument
+    order, and a typo fails at startup instead of silently claiming nothing.
+    """
+    types = [t.strip() for t in str(value).split(",") if t.strip()]
+    if not types:
+        raise ValueError("no job types given; expected a subset of clip,clip-text")
+    unknown = sorted(set(types) - set(JOB_TYPES))
+    if unknown:
+        raise ValueError(f"unknown job type(s): {', '.join(unknown)}; "
+                         f"choose from {', '.join(JOB_TYPES)}")
+    return [t for t in JOB_TYPES if t in types]
+
+
+def default_threads():
+    """ONNX Runtime intra-op threads: enough for one 224x224 image, no more."""
+    return min(4, os.cpu_count() or 2)
+
+
+def poll_ceiling(args, need_text):
+    """How far the idle poll may back off.
+
+    A worker that answers `clip-text` sits inside the API's ~0.9 s smart-search
+    budget, so it must never be asleep for long. A worker that only embeds images
+    has no such deadline: its jobs arrive from uploads and backfills, and 10 s of
+    extra latency costs nothing while cutting the claim traffic by 20x.
+    """
+    fast = max(0.05, float(args.poll))
+    ceiling = float(args.max_poll) if args.max_poll else (2.0 if need_text else 10.0)
+    return max(fast, ceiling)
+
+
+def build_arg_parser():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default=os.getenv("PICLITE_URL", "http://piclite.example:2283"))
     ap.add_argument("--key-file", default=os.getenv("PICLITE_KEY_FILE", ""))
@@ -303,27 +489,65 @@ def main():
     ap.add_argument("--text-model", default=os.getenv("CLIP_TEXT_MODEL", ""))
     ap.add_argument("--vocab", default=os.getenv("CLIP_VOCAB", ""))
     ap.add_argument("--merges", default=os.getenv("CLIP_MERGES", ""))
+    ap.add_argument("--types", type=parse_types,
+                    default=os.getenv("JOB_TYPES", "clip,clip-text"),
+                    help="comma-separated job types this worker serves: "
+                         "clip, clip-text or both (default both)")
     ap.add_argument("--batch", type=int, default=int(os.getenv("BATCH", "2")))
-    ap.add_argument("--size", default=os.getenv("THUMB_SIZE", "preview"))
-    ap.add_argument("--poll", type=float, default=float(os.getenv("POLL", "0.3")),
-                    help="idle sleep seconds; keep small so smart search finds a worker")
+    # CLIP resizes to 224x224 anyway, so ask for the smallest rendition: the
+    # thumbnail is PicLite's EXIF-embedded preview (instant, no full-res decode),
+    # while `preview` decodes a 12-24 MP original to hand back 1440 px.
+    ap.add_argument("--size", default=os.getenv("THUMB_SIZE", "thumbnail"))
+    ap.add_argument("--threads", type=int,
+                    default=int(os.getenv("ORT_THREADS") or default_threads()),
+                    help="onnxruntime intra-op threads (default min(4, cpus))")
+    ap.add_argument("--poll", type=float, default=float(os.getenv("POLL", "0.5")),
+                    help="fastest idle sleep seconds; keep small so smart search "
+                         "finds a worker inside the API's budget")
+    ap.add_argument("--max-poll", type=float,
+                    default=float(os.getenv("POLL_MAX") or 0) or None,
+                    help="idle backoff ceiling (default 2 s when serving clip-text, "
+                         "10 s when serving images only)")
     ap.add_argument("--lease", type=int, default=int(os.getenv("LEASE", "180")))
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--drain", action="store_true",
                     help="exit once the queue stays empty (for on-demand/Colab sessions)")
-    args = ap.parse_args()
+    return ap
+
+
+def missing_models(args, types):
+    """(label, path) for every model file this mode needs and does not have."""
+    wanted = []
+    if "clip" in types:
+        wanted.append(("image model", args.image_model))
+    if "clip-text" in types:
+        wanted.extend((("text model", args.text_model), ("vocab", args.vocab),
+                       ("merges", args.merges)))
+    return [(label, path) for label, path in wanted if not path or not os.path.isfile(path)]
+
+
+def main(argv=None):
+    args = build_arg_parser().parse_args(argv)
+    types = args.types
+    need_image = "clip" in types
+    need_text = "clip-text" in types
 
     if args.model_dir:
-        args.image_model = args.image_model or _fetch(args.image_model_url, os.path.join(args.model_dir, "visual.onnx"))
-        args.text_model = args.text_model or _fetch(args.text_model_url, os.path.join(args.model_dir, "textual.onnx"))
-        args.vocab = args.vocab or _fetch(args.vocab_url, os.path.join(args.model_dir, "vocab.json"))
-        args.merges = args.merges or _fetch(args.merges_url, os.path.join(args.model_dir, "merges.txt"))
+        # Fetch only the half this worker serves: a text-only worker that also
+        # downloads vision_model_quantized.onnx spends 75 MiB of VM disk on
+        # weights it will never load.
+        if need_image:
+            args.image_model = args.image_model or _fetch(args.image_model_url, os.path.join(args.model_dir, "visual.onnx"))
+        if need_text:
+            args.text_model = args.text_model or _fetch(args.text_model_url, os.path.join(args.model_dir, "textual.onnx"))
+            args.vocab = args.vocab or _fetch(args.vocab_url, os.path.join(args.model_dir, "vocab.json"))
+            args.merges = args.merges or _fetch(args.merges_url, os.path.join(args.model_dir, "merges.txt"))
 
-    for label, path in (("image model", args.image_model), ("text model", args.text_model),
-                        ("vocab", args.vocab), ("merges", args.merges)):
-        if not path or not os.path.isfile(path):
-            log(f"missing {label}: {path or '(unset)'} — pass --image-model/--text-model/--vocab/--merges")
-            return 2
+    missing = missing_models(args, types)
+    for label, path in missing:
+        log(f"missing {label}: {path or '(unset)'} — pass --image-model/--text-model/--vocab/--merges")
+    if missing:
+        return 2
 
     key = os.getenv("PICLITE_KEY", "")
     if args.key_file:
@@ -333,8 +557,15 @@ def main():
         log("no API key: set PICLITE_KEY or PICLITE_KEY_FILE")
         return 2
 
-    encoders = Encoders(args.image_model, args.text_model, Tokenizer(args.vocab, args.merges))
-    log(f"ready (worker={args.worker_id}, batch={args.batch})")
+    encoders = Encoders(
+        image_model=args.image_model if need_image else "",
+        text_model=args.text_model if need_text else "",
+        tokenizer=Tokenizer(args.vocab, args.merges) if need_text else None,
+        threads=args.threads,
+    )
+    client = KeepAliveClient(args.url, key)
+    log(f"ready (worker={args.worker_id}, batch={args.batch}, types={','.join(types)}, "
+        f"size={args.size}, threads={args.threads})")
 
     running = True
 
@@ -351,20 +582,23 @@ def main():
         interval = max(15, args.lease // 3)
         while not stop_heartbeat.wait(interval):
             try:
-                http_json(args.url, key, "POST", "/api/jobs/heartbeat",
-                          {"workerId": args.worker_id, "leaseSeconds": args.lease})
+                client.json("POST", "/api/jobs/heartbeat",
+                            {"workerId": args.worker_id, "leaseSeconds": args.lease})
             except Exception as e:
                 log(f"heartbeat failed: {e}")
 
     threading.Thread(target=heartbeat, daemon=True).start()
 
+    fast_poll = max(0.05, float(args.poll))
+    max_poll = poll_ceiling(args, need_text)
+    delay = fast_poll
     total = 0
     idle_polls = 0
     while running:
         try:
-            claimed = http_json(
-                args.url, key, "POST", "/api/jobs/claim",
-                {"workerId": args.worker_id, "types": ["clip", "clip-text"],
+            claimed = client.json(
+                "POST", "/api/jobs/claim",
+                {"workerId": args.worker_id, "types": types,
                  "limit": args.batch, "leaseSeconds": args.lease},
             ).get("jobs", [])
         except Exception as e:
@@ -381,10 +615,16 @@ def main():
                 break
             if args.once:
                 return 0
-            time.sleep(args.poll)
+            time.sleep(delay)
+            # Every empty claim is a write on a 1-vCPU SQLite server, so an idle
+            # worker that asks twice a second costs 120 writes a minute all night.
+            # Back off gently (x1.5) so a new job is still noticed within the
+            # smart-search budget, and snap back to fast on the first claim.
+            delay = min(max_poll, delay * 1.5)
             continue
 
         idle_polls = 0
+        delay = fast_poll
         for job in claimed:
             if not running:
                 break
@@ -395,17 +635,17 @@ def main():
             try:
                 if job_type == "clip-text":
                     # The server stores the query in the job payload.
-                    detail = http_json(args.url, key, "GET", f"/api/jobs/{jid}")
+                    detail = client.json("GET", f"/api/jobs/{jid}")
                     query = (detail.get("payload") or {}).get("query") or ""
                     if not query:
                         raise RuntimeError("clip-text job without a query payload")
                     vec = encoders.text_embedding(query)
                 else:
-                    img = http_bytes(args.url, key, f"/api/jobs/{jid}/image?size={args.size}")
+                    img = client.bytes(f"/api/jobs/{jid}/image?size={args.size}")
                     vec = encoders.image_embedding(img)
-                http_json(args.url, key, "POST", f"/api/jobs/{jid}/result",
-                          {"workerId": args.worker_id, "claimToken": claim_token,
-                           "result": json.dumps({"embedding": vec})})
+                client.json("POST", f"/api/jobs/{jid}/result",
+                            {"workerId": args.worker_id, "claimToken": claim_token,
+                             "result": json.dumps({"embedding": vec})})
                 total += 1
                 log(f"done {job_type} {asset_id or query}: {len(vec)}-d")
             except HTTPStatusError as e:
@@ -416,9 +656,9 @@ def main():
             except Exception as e:
                 log(f"failed {jid}: {e}")
                 try:
-                    http_json(args.url, key, "POST", f"/api/jobs/{jid}/fail",
-                              {"workerId": args.worker_id, "claimToken": claim_token,
-                               "error": str(e)[:300]})
+                    client.json("POST", f"/api/jobs/{jid}/fail",
+                                {"workerId": args.worker_id, "claimToken": claim_token,
+                                 "error": str(e)[:300]})
                 except Exception as inner:
                     log(f"could not report failure: {inner}")
 

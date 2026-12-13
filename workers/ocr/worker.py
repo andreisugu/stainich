@@ -18,6 +18,7 @@ Config (env or --flags):
 """
 
 import argparse
+import http.client
 import json
 import os
 import signal
@@ -26,8 +27,7 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
+import urllib.parse
 
 
 def _ensure_runtime():
@@ -67,26 +67,131 @@ class HTTPStatusError(RuntimeError):
         self.body = body
 
 
-def http_json(base, key, method, path, body=None, timeout=60):
-    url = base.rstrip("/") + path
-    data = None
-    headers = {"x-api-key": key}
-    if body is not None:
-        data = json.dumps(body).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+# A pooled socket can die without telling us: the server's keep-alive timeout
+# fires, a NAT entry expires, a VPN drops the flow. Those failures all surface
+# while sending or reading the *response status line*, never after a complete
+# response, so replaying the request once on a fresh socket is safe here.
+_RECONNECT_ON = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    http.client.ResponseNotReady,
+    BrokenPipeError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+)
+
+
+class KeepAliveClient:
+    """One persistent HTTP/1.1 connection per calling thread to the PicLite API.
+
+    urllib.request dials a new TCP connection (and, for https, a new TLS
+    handshake) for every call, and this worker makes three per job -- image
+    bytes, result, and the failure report -- plus one per idle poll. Over a VPN
+    that handshake costs more than the job, and the API keeps the connection
+    alive anyway.
+
+    One socket per thread, not per process: the claim loop and the heartbeat
+    thread must never take turns on the same connection. Reconnection is handled
+    by retrying once on a dead pooled socket; a *fresh* socket that fails is a
+    real network failure and propagates.
+
+    Duplicated in the three workers on purpose: `colab run .../worker.py` copies
+    a single file to the VM, so a shared module would not be there.
+    """
+
+    def __init__(self, base, key):
+        parts = urllib.parse.urlsplit(base)
+        if parts.scheme not in ("http", "https"):
+            raise ValueError(f"unsupported URL scheme in {base!r}: need http:// or https://")
+        self.scheme = parts.scheme
+        self.host = parts.hostname or "localhost"
+        self.port = parts.port  # None keeps the scheme default (80/443)
+        self.prefix = parts.path.rstrip("/")
+        self.key = key
+        self._local = threading.local()
+
+    def _open(self, timeout):
+        factory = (http.client.HTTPSConnection if self.scheme == "https"
+                   else http.client.HTTPConnection)
+        # HTTPSConnection verifies certificates by default, as urlopen did.
+        return factory(self.host, self.port, timeout=timeout)
+
+    def _connection(self, timeout):
+        """This thread's connection, carrying this call's deadline."""
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = self._open(timeout)
+            self._local.conn = conn
+            return conn
+        # Same socket, per-call deadline: an idle claim poll must not wait as long
+        # as an image download.
+        conn.timeout = timeout
+        if conn.sock is not None:
+            try:
+                conn.sock.settimeout(timeout)
+            except OSError:
+                self.close()
+                conn = self._open(timeout)
+                self._local.conn = conn
+        return conn
+
+    def close(self):
+        conn = getattr(self._local, "conn", None)
+        self._local.conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _send(self, method, path, data, headers, timeout):
+        conn = self._connection(timeout)
+        try:
+            conn.request(method, self.prefix + path, body=data, headers=headers)
+            resp = conn.getresponse()
             raw = resp.read()
+            status, will_close = resp.status, resp.will_close
+        except BaseException:
+            # A socket that raised mid-request is unusable: drop it so the next
+            # call dials afresh instead of inheriting the broken state.
+            self.close()
+            raise
+        if will_close:
+            self.close()
+        return status, raw
+
+    def call(self, method, path, body=None, timeout=60):
+        """(status, body bytes) for one request, reconnecting once if needed."""
+        data = None
+        headers = {"x-api-key": self.key, "Connection": "keep-alive"}
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        reused = getattr(self._local, "conn", None) is not None
+        try:
+            return self._send(method, path, data, headers, timeout)
+        except _RECONNECT_ON as e:
+            if not reused:
+                raise
+            log(f"pooled connection to {self.host} died ({e}); reconnecting")
+            self.close()
+            return self._send(method, path, data, headers, timeout)
+
+    def json(self, method, path, body=None, timeout=60):
+        status, raw = self.call(method, path, body, timeout)
+        self._check(status, path, raw)
         return json.loads(raw) if raw else {}
-    except urllib.error.HTTPError as e:
-        raise HTTPStatusError(e.code, path, e.read().decode("utf-8", "replace")) from e
 
+    def bytes(self, path, timeout=60):
+        status, raw = self.call("GET", path, None, timeout)
+        self._check(status, path, raw)
+        return raw
 
-def http_bytes(base, key, path, timeout=60):
-    req = urllib.request.Request(base.rstrip("/") + path, headers={"x-api-key": key})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+    @staticmethod
+    def _check(status, path, raw):
+        if status >= 400:
+            raise HTTPStatusError(status, path, raw.decode("utf-8", "replace"))
 
 
 class Engine:
@@ -153,6 +258,7 @@ def main():
         return 2
 
     engine = Engine(args.min_score)
+    client = KeepAliveClient(args.url, key)
     log(f"ready (worker={args.worker_id}, batch={args.batch}, size={args.size})")
 
     running = True
@@ -170,8 +276,8 @@ def main():
         interval = max(15, args.lease // 3)
         while not stop_heartbeat.wait(interval):
             try:
-                http_json(args.url, key, "POST", "/api/jobs/heartbeat",
-                          {"workerId": args.worker_id, "leaseSeconds": args.lease})
+                client.json("POST", "/api/jobs/heartbeat",
+                            {"workerId": args.worker_id, "leaseSeconds": args.lease})
             except Exception as e:
                 log(f"heartbeat failed: {e}")
 
@@ -179,8 +285,8 @@ def main():
 
     def report_failure(job_id, claim_token, message):
         try:
-            http_json(args.url, key, "POST", f"/api/jobs/{job_id}/fail",
-                      {"workerId": args.worker_id, "claimToken": claim_token, "error": message})
+            client.json("POST", f"/api/jobs/{job_id}/fail",
+                        {"workerId": args.worker_id, "claimToken": claim_token, "error": message})
             return True
         except HTTPStatusError as e:
             if e.code == 409:
@@ -196,8 +302,8 @@ def main():
     idle_polls = 0
     while running:
         try:
-            claimed = http_json(
-                args.url, key, "POST", "/api/jobs/claim",
+            claimed = client.json(
+                "POST", "/api/jobs/claim",
                 {"workerId": args.worker_id, "types": ["ocr"], "limit": args.batch,
                  "leaseSeconds": args.lease},
             ).get("jobs", [])
@@ -226,13 +332,13 @@ def main():
             asset_id = job.get("assetId", "")
             claim_token = job.get("claimToken", "")
             try:
-                img = http_bytes(args.url, key, f"/api/jobs/{jid}/image?size={args.size}")
+                img = client.bytes(f"/api/jobs/{jid}/image?size={args.size}")
                 lines = engine.lines(img)
                 text = " ".join(line["text"] for line in lines)
                 result = json.dumps({"text": text, "lines": lines})
-                http_json(args.url, key, "POST", f"/api/jobs/{jid}/result",
-                          {"workerId": args.worker_id, "claimToken": claim_token,
-                           "result": result})
+                client.json("POST", f"/api/jobs/{jid}/result",
+                            {"workerId": args.worker_id, "claimToken": claim_token,
+                             "result": result})
                 total += 1
                 log(f"done {asset_id}: {len(lines)} line(s), {len(text)} chars")
             except HTTPStatusError as e:
