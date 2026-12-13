@@ -160,8 +160,9 @@ the table in a single `INSERT … SELECT` over the non-empty city rows (about 6%
 a library), and `FinalizeImport` rebuilds it again so a bulk import that wrote
 exif while the triggers were off still leaves exact counts.
 
-The twelve per-city lookups are still a real N+1, but they cost 0.2 s of a
-request that no longer spends 9.5 s, so they were left alone.
+The twelve per-city lookups were left alone here: they cost 0.2 s of a request
+that no longer spent 9.5 s. They are fixed in the section below, where they had
+grown to the whole cost of the endpoint.
 
 Before the city counts, explore had already got faster — 42.4 s to 12.4 s cold,
 4.3 s to 1.5 s warm — but not because anything in it changed: it still measured
@@ -183,13 +184,71 @@ adds a map of a few dozen entries per request and no cache, goroutine, daemon or
 dependency, so the movement is thumbnail and scanner work rather than this
 change.
 
+## `GET /api/duplicates` and explore's per-city lookups: read the small table
+
+Two endpoints were paying seconds for an answer that could not change.
+
+`GET /api/duplicates` read `asset_duplicates` — the perceptual groups a
+`ComputeDuplicateGroups` run stores — and then also ran
+`SELECT checksum, COUNT(*) FROM assets WHERE owner_id = ? AND deleted_at IS NULL
+AND checksum <> '' GROUP BY checksum HAVING n > 1` on every request. The partial
+unique index `idx_assets_checksum_unique` makes a second live asset per
+`(owner, checksum)` unstorable, so that scan could only ever answer `[]`, and it
+walked all 221,315 entries of the index to prove it.
+
+`/api/search/explore`'s twelve per-city lookups were the N+1 left open when the
+city counts landed. `QueryAssets` applies `City` as a set membership test —
+`a.id IN (SELECT e.asset_id FROM asset_exif e WHERE e.city = ?)` — so each city
+materialised every asset id it holds (Slatina and Bucharest are tens of thousands),
+joined `assets`, sorted the lot by date and kept one row.
+
+Both measured against the live deployment, one run each before the restart and
+three after:
+
+| Endpoint | Before (cold-ish) | After (3 runs) |
+|---|---|---|
+| `GET /api/duplicates` | 23,439 ms (11.2–38.0 s through the day) | 95 / 107 / 124 ms |
+| `GET /api/search/explore` | 5,533 ms (4.59–6.44 s through the day) | 121 / 209 / 270 ms |
+| `GET /api/search/cities` | — | 131 ms |
+| `GET /api/view/folder/unique-paths` | — | 135 ms |
+
+`DuplicateGroups` now reads only `asset_duplicates`, through
+`idx_asset_duplicates_owner`; `TestDuplicateGroupsNeverScansTheLibrary` fails if
+the plan touches `idx_assets_checksum` or scans `assets` again.
+
+`RepresentativeCityAsset` drives the place thumbnail from the city index instead:
+
+```
+SEARCH e USING INDEX idx_asset_exif_city (city=?)
+SEARCH a USING INDEX idx_assets_id_owner_vis (id=? AND owner_id=? AND deleted_at=?)
+```
+
+No `SCAN`, no `USE TEMP B-TREE`, so `LIMIT 1` stops at the first live copy of the
+city rather than sorting the city first. Country is still passed only when a name
+spans two countries; the statement carries `INDEXED BY idx_asset_exif_city`
+because with both predicates SQLite prefers the broader `idx_asset_exif_country`,
+and a `(city, country)` pair the library does not hold would then walk every row
+of the country looking for it. `TestRepresentativeCityAssetPlanIsACitySeek` pins
+both variants and `TestRepresentativeCityAssetReturnsOneLiveCopy` pins the
+owner/trash/lock rules. The explore payload is unchanged: the same twelve cities
+with the same non-empty representative ids as before the change.
+
+No migration, no new index, no new dependency: both endpoints already had the
+data, they were just reading too much of it. Restart readiness after installing
+the binary measured 2,625 ms to the first `{"res":"pong"}`, `NRestarts=0`, no
+failed units, and `/api/stainich/stats` still reads 198,181 photos / 23,134 videos
+/ 494,362,269,416 bytes. Memory after that restart: `MemoryCurrent=15,405,056`,
+`MemoryPeak=15,851,520` (`VmRSS` 25,544 kB) against a `MemoryMax` of
+402,653,184 — this endpoint set does not touch the CLIP matrix or the thumbnails,
+so the box grows into the cap with real browsing, as before.
+
 ## Re-measuring
 
 ```sh
 # endpoint latency (before/after); STAINICH_URL is the deployment's API base
 K=$(cat ~/.config/stainich/face-worker.key)
-for ep in /api/jobs /api/queues /api/search/explore; do
-  curl -s -o /dev/null -w "$ep %{http_code} %{time_total}\n" \
+for ep in /api/jobs /api/queues /api/search/explore /api/duplicates; do
+  curl -s --compressed -o /dev/null -w "$ep %{http_code} %{time_total}\n" \
     -H "x-api-key: $K" "${STAINICH_URL:?}$ep"
 done
 
@@ -215,10 +274,9 @@ go test ./internal/store -run TestQueueCounts -bench 'QueueCounts|StatisticsPerT
 
 ## Not fixed here, on purpose
 
-- The twelve per-city `QueryAssets` lookups inside `/api/search/explore`: a real
-  N+1, but 0.2 s beside a `GetDistinctCities` that used to be 9.5 s.
 - No cache, no background refresh, no eager precompute, no new dependency, no
-  goroutine: the place counts are trigger-maintained rows, read per request.
+  goroutine: the place counts are trigger-maintained rows and the duplicate
+  groups are stored rows, read per request.
 - The 20-second graceful shutdown on restart (`stainich: graceful shutdown:
   context deadline exceeded`, systemd then reports the unit as failed before
   starting the new binary). Noticed while deploying, unrelated to this change,
