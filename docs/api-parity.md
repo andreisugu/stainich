@@ -74,7 +74,7 @@ Each item was implemented, tested and then probed live against a scratch library
 | Notifications | 6 | Server-generated rows; the app lists, marks read and dismisses. |
 | People | 4 | Merge (one transaction, ownership-checked), delete (faces kept with a null person) and create (all fields optional, future birth dates refused). |
 | Search | 2 | `GET /search/person` and `POST /search/random`. |
-| Duplicates | 4 | Implemented, and honest: Stainich enforces one live asset per (owner, checksum), so the list is empty by design here. |
+| Duplicates | 4 | List, resolve, delete-group and dismiss. Checksum duplicates are structurally impossible (one live asset per owner+checksum), so the groups shown are perceptual: `asset_hashes` holds a 64-bit dHash per image, `stainich find-duplicates` fills it from cached thumbnails and runs the dHash + bucket-local CLIP screens, and `asset_duplicates` stores the result. `suggestedKeepAssetIds` is the highest-resolution copy, and a resolved or kept group stays dismissed. |
 | Folder view | 2 | Lists files directly inside a folder, capped by `?size`, and answers the sidebar's `/view/folder/unique-paths` from the `asset_folder_counts` summary instead of an empty list. |
 | Activities | 4 | Album comments and likes; a repeated like is idempotent. |
 | API keys | 4 | Detail, rename, rotation (old secret stops working) and `/me`. |

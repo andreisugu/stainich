@@ -2,11 +2,54 @@ package api
 
 import (
 	"errors"
+	"image/jpeg"
+	"log"
 	"net/http"
+	"os"
 	"strconv"
 
+	"github.com/andreisugu/stainich/internal/dedup"
 	"github.com/andreisugu/stainich/internal/store"
 )
+
+// recordAssetDHash stores the perceptual difference hash of an image asset,
+// computed from the 250px thumbnail the cache already holds.
+//
+// The tile is 250x250 at most, so the decode is a few hundred kilobytes, and the
+// hash itself measured 52 us with no allocation. Nothing is fetched over the
+// network: the cache file is the input, which is what makes hashing every
+// uploaded photo affordable on a box without a second core to spare.
+//
+// Every failure is logged and swallowed. A missing hash only means the asset is
+// not offered for near-duplicate cleanup; it must never fail an upload or a
+// thumbnail request.
+func (h *Handler) recordAssetDHash(ownerID, assetID string) {
+	if h.st == nil || h.thumbs == nil || ownerID == "" || assetID == "" {
+		return
+	}
+	file, ok := h.thumbs.Exists(assetID, "thumbnail")
+	if !ok {
+		return
+	}
+	handle, err := os.Open(file)
+	if err != nil {
+		return
+	}
+	img, err := jpeg.Decode(handle)
+	_ = handle.Close()
+	if err != nil {
+		return
+	}
+	hash, ok := dedup.DHash64(img)
+	if !ok {
+		// A blank frame hashes to a value every blank frame shares, so there is
+		// nothing worth storing.
+		return
+	}
+	if err := h.st.UpsertAssetDHash(ownerID, assetID, hash); err != nil {
+		log.Printf("duplicates: could not store the perceptual hash of %s: %v", assetID, err)
+	}
+}
 
 // handleDuplicates answers GET /duplicates: groups of assets that share a
 // checksum, which is what the dedupe screen lists.
@@ -95,11 +138,25 @@ func (h *Handler) handleResolveDuplicates(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
+	// A group the user has just answered for is dismissed, whether they trashed
+	// a copy or kept every one of them. Trashing alone is not enough: a group of
+	// three that loses one copy still has two live members, and it would come
+	// back on the very next GET /duplicates asking the same question again. A
+	// failure here costs a repeated question, not a lost file, so it is logged
+	// rather than turning a successful resolve into an error.
+	for _, group := range body.Groups {
+		if group.DuplicateID == "" {
+			continue
+		}
+		if err := h.st.DismissDuplicateGroup(auth.User.ID, group.DuplicateID); err != nil {
+			log.Printf("duplicates: could not dismiss group %s: %v", group.DuplicateID, err)
+		}
+	}
 	writeJSON(w, http.StatusOK, []map[string]any{})
 }
 
-// handleDeleteDuplicateGroup answers DELETE /duplicates/{id}: the id is the
-// checksum, so every copy beyond the oldest goes to the trash.
+// handleDeleteDuplicateGroup answers DELETE /duplicates/{id}: the group's
+// suggested copy is kept and every other member goes to the trash.
 func (h *Handler) handleDeleteDuplicateGroup(w http.ResponseWriter, r *http.Request) {
 	auth := h.requireUser(w, r)
 	if auth == nil || auth.User == nil {
@@ -118,9 +175,30 @@ func (h *Handler) handleDeleteDuplicateGroup(w http.ResponseWriter, r *http.Requ
 		if len(group.AssetIDs) < 2 {
 			break
 		}
-		if err := h.st.TrashAssets(auth.User.ID, group.AssetIDs[1:]); err != nil {
+		// The suggestion is the highest-resolution copy, so keeping it rather
+		// than "everything after the first ID" is the difference between losing
+		// pixels and not. The member order is by capture time, not by resolution.
+		keep := ""
+		if len(group.SuggestedKeepIDs) > 0 {
+			keep = group.SuggestedKeepIDs[0]
+		}
+		trash := make([]string, 0, len(group.AssetIDs)-1)
+		for _, assetID := range group.AssetIDs {
+			if assetID != keep {
+				trash = append(trash, assetID)
+			}
+		}
+		if len(trash) == 0 {
+			break
+		}
+		if err := h.st.TrashAssets(auth.User.ID, trash); err != nil {
 			writeError(w, http.StatusInternalServerError, "could not trash duplicates")
 			return
+		}
+		// The group has one live member left, so it is gone from the list; the
+		// dismissal also clears the stored rows a rerun would otherwise reuse.
+		if err := h.st.DismissDuplicateGroup(auth.User.ID, id); err != nil {
+			log.Printf("duplicates: could not dismiss resolved group %s: %v", id, err)
 		}
 		w.WriteHeader(http.StatusNoContent)
 		return

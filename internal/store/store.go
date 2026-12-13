@@ -849,6 +849,32 @@ var schemaStatements = []string{
 		updated_at TEXT NOT NULL
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_asset_embeddings_owner ON asset_embeddings(owner_id)`,
+	// Perceptual dedupe needs the 64-bit difference hash of a picture, which is
+	// 8 bytes per asset and survives a resize or a re-encode. It is computed
+	// from a cached 250px thumbnail, so filling it costs a decode and no network
+	// read, and it is nullable by absence: an asset without a row has simply not
+	// been hashed yet.
+	`CREATE TABLE IF NOT EXISTS asset_hashes (
+		asset_id   TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+		owner_id   TEXT NOT NULL,
+		dhash      INTEGER NOT NULL,
+		updated_at TEXT NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_asset_hashes_owner ON asset_hashes(owner_id)`,
+	// Groups the perceptual and checksum screens agreed on, so GET
+	// /api/duplicates answers from a small table instead of re-scanning the
+	// library per request. dismissed is the user's last word: a rerun must not
+	// bring back a group they explicitly kept.
+	`CREATE TABLE IF NOT EXISTS asset_duplicates (
+		duplicate_id TEXT NOT NULL,
+		owner_id     TEXT NOT NULL,
+		asset_id     TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+		is_suggested INTEGER NOT NULL DEFAULT 0,
+		dismissed    INTEGER NOT NULL DEFAULT 0,
+		created_at   TEXT NOT NULL,
+		PRIMARY KEY (duplicate_id, asset_id)
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_asset_duplicates_owner ON asset_duplicates(owner_id, dismissed, duplicate_id)`,
 	`CREATE TABLE IF NOT EXISTS clip_text_embeddings (
 		query TEXT PRIMARY KEY,
 		embedding BLOB NOT NULL,

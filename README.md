@@ -75,13 +75,17 @@ and no external assets.
   smart search falls back to metadata. Faces are clustered into people here
   (`internal/store/recognition.go`), OCR text is folded into the full-text row,
   and `importFaces` stays false because face data is not pulled out of an
-  Immich instance. Near-duplicate (perceptual) grouping is still not
-  implemented, and upload deduplication is exact and checksum-based: the same
+  Immich instance. Upload deduplication is exact and checksum-based: the same
   bytes are never stored or transferred twice, and `duplicateDetection` is
   advertised so the app checks before sending a re-backup. `/api/duplicates`
-  exists because the app calls it, but the partial unique index makes a group
-  of two live assets impossible, so it answers with an empty list rather than
-  pretending to find work.
+  also lists perceptual near-duplicates — copies that were resized, recompressed
+  or re-shared and so share no checksum. Two screens find them: a 64-bit
+  difference hash compared with multi-index hashing (52 µs and no allocation per
+  thumbnail, so it runs on upload), and a cosine scan inside one CLIP k-means
+  bucket at a time, which keeps the cost at a few hundred vectors in RAM instead
+  of the whole index. Groups are stored, so the list is a small table read rather
+  than a library scan per request, and a group the user kept stays dismissed.
+  `stainich find-duplicates` backfills the hashes from cached thumbnails.
 - **Password login only.** The version endpoint advertises feature level 1
   (`ServerFeatureLevel.Password` in Immich's terms). Passkeys are not
   implemented, so level 2 is never claimed; a regression test fails the build if
@@ -207,6 +211,7 @@ stainich backup         --config ... [--out /path/or/webdav/path]
 stainich migrate        --config ...
 stainich geodata-update [--config ... | --data-dir ...] [--dataset cities500|cities5000]
 stainich geodata-backfill --config ... [--batch N] [--limit N] [--dry-run]
+stainich find-duplicates [--config ... | --data-dir ...] [--hamming 6] [--clip-cosine 0.97] [--hash-cache]
 stainich restore        [--config ... | --data-dir ...] [--file backup[.gz]]
 stainich apply-staged-restore [--data-dir ... | --config ...]
 stainich version
@@ -235,6 +240,15 @@ stainich version
   `country` back, which the `asset_city_counts` triggers fold into the place
   browser immediately. Interrupting it is safe; the rows already written stay
   written. `--dry-run` reports the counts without writing.
+- `find-duplicates` runs perceptual near-duplicate detection over a library that
+  already exists: it hashes the 250px thumbnails the cache holds (never the
+  originals, so a big library costs no WebDAV reads), then groups the pictures
+  whose 64-bit difference hashes are within `--hamming` bits and the ones whose
+  CLIP embeddings in the same k-means bucket score at least `--clip-cosine`. The
+  groups are what `GET /api/duplicates` lists afterwards. `--hash-cache=false`
+  skips the hashing pass, and a picture with no cached thumbnail stays unhashed
+  until something renders it. Interrupting it is safe; the hashes already stored
+  are kept.
 - `restore` swaps a backup into place with the service stopped: it verifies the
   file, keeps the outgoing database as `restore-backup-<time>.db`, clears
   maintenance mode in the restored copy and exits. Without `--file` it takes the

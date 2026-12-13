@@ -194,6 +194,10 @@ func TestHardDeleteAssetsRemovesEveryDerivedRow(t *testing.T) {
 		asset.ID, u.ID, vec, now)
 	exec(`INSERT INTO clip_index(owner_id, bucket, asset_id, vector) VALUES(?, 7, ?, ?)`,
 		u.ID, asset.ID, make([]byte, 32))
+	exec(`INSERT INTO asset_hashes(asset_id, owner_id, dhash, updated_at) VALUES(?, ?, 12345, ?)`,
+		asset.ID, u.ID, now)
+	exec(`INSERT INTO asset_duplicates(duplicate_id, owner_id, asset_id, is_suggested, dismissed, created_at)
+		VALUES('dup-hard-delete', ?, ?, 1, 0, ?)`, u.ID, asset.ID, now)
 	exec(`INSERT INTO clip_graph(owner_id, level, node, asset_id, links, vector) VALUES(?, 0, 3, ?, ?, ?)`,
 		u.ID, asset.ID, []byte{}, make([]byte, 32))
 	exec(`INSERT INTO tag_asset(tag_id, asset_id) VALUES(?, ?)`, tag.ID, asset.ID)
@@ -226,6 +230,8 @@ func TestHardDeleteAssetsRemovesEveryDerivedRow(t *testing.T) {
 		{"asset_embeddings", `SELECT COUNT(*) FROM asset_embeddings WHERE asset_id = ?`, []any{asset.ID}},
 		{"clip_index", `SELECT COUNT(*) FROM clip_index WHERE asset_id = ?`, []any{asset.ID}},
 		{"clip_graph", `SELECT COUNT(*) FROM clip_graph WHERE asset_id = ?`, []any{asset.ID}},
+		{"asset_hashes", `SELECT COUNT(*) FROM asset_hashes WHERE asset_id = ?`, []any{asset.ID}},
+		{"asset_duplicates", `SELECT COUNT(*) FROM asset_duplicates WHERE asset_id = ?`, []any{asset.ID}},
 		{"jobs", `SELECT COUNT(*) FROM jobs WHERE asset_id = ?`, []any{asset.ID}},
 		{"tag_asset", `SELECT COUNT(*) FROM tag_asset WHERE asset_id = ?`, []any{asset.ID}},
 		{"memory_assets", `SELECT COUNT(*) FROM memory_assets WHERE asset_id = ?`, []any{asset.ID}},

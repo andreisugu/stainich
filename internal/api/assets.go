@@ -434,6 +434,10 @@ func (h *Handler) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 		_ = h.st.EnqueueJob("face", asset.ID)
 		_ = h.st.EnqueueJob("ocr", asset.ID)
 		_ = h.st.EnqueueJob("clip", asset.ID)
+		// The perceptual hash comes from the thumbnail rendered a few lines
+		// above, so near-duplicate detection covers a photo from the moment it
+		// arrives instead of waiting for a backfill to notice it.
+		h.recordAssetDHash(asset.OwnerID, asset.ID)
 	}
 
 	writeJSON(w, http.StatusCreated, map[string]any{
@@ -1415,6 +1419,11 @@ func (h *Handler) w5ServeThumbnail(w http.ResponseWriter, r *http.Request, asset
 	if thumbhash != "" && width > 0 && height > 0 &&
 		(asset.Thumbhash == "" || asset.Width == nil || asset.Height == nil) {
 		_ = h.st.UpdateThumbhashAndDims(asset.ID, thumbhash, width, height)
+	}
+	// The 250px tile has just been rendered and cached, which is the cheapest
+	// moment to hash it: the pixels are on disk and no original is read.
+	if size == "thumbnail" && asset.Type == "IMAGE" {
+		h.recordAssetDHash(asset.OwnerID, asset.ID)
 	}
 	http.ServeFile(w, r, file)
 }

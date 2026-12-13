@@ -1306,6 +1306,11 @@ func (s *Store) HardDeleteAssets(ownerID string, ids []string) ([]string, error)
 				(SELECT id FROM asset_faces WHERE asset_id IN (` + in + `))`,
 			`DELETE FROM asset_ocr WHERE asset_id IN (` + in + `)`,
 			`DELETE FROM asset_embeddings WHERE asset_id IN (` + in + `)`,
+			// The perceptual dedupe tables reference an asset by column, and
+			// asset_hashes is keyed by asset_id rather than owned by a face, so
+			// neither cascades: both are cleaned here or they outlive the row.
+			`DELETE FROM asset_hashes WHERE asset_id IN (` + in + `)`,
+			`DELETE FROM asset_duplicates WHERE asset_id IN (` + in + `)`,
 			`DELETE FROM clip_index WHERE asset_id IN (` + in + `)`,
 			`DELETE FROM clip_graph WHERE asset_id IN (` + in + `)`,
 			`DELETE FROM jobs WHERE asset_id IN (` + in + `)`,

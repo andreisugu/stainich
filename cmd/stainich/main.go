@@ -70,6 +70,8 @@ func main() {
 		err = runGeodataUpdate(os.Args[2:])
 	case "geodata-backfill":
 		err = runGeodataBackfill(os.Args[2:])
+	case "find-duplicates":
+		err = runFindDuplicates(os.Args[2:])
 	case "restore":
 		err = runRestore(os.Args[2:])
 	case "apply-staged-restore":
@@ -113,6 +115,7 @@ Usage:
   stainich migrate        --config ...
   stainich geodata-update [--config ... | --data-dir ...] [--dataset cities500|cities5000]
   stainich geodata-backfill --config ... [--data-dir ...] [--batch N] [--limit N] [--dry-run]
+  stainich find-duplicates [--config ... | --data-dir ...] [--hamming 6] [--clip-cosine 0.97] [--hash-cache]
   stainich restore        [--config ... | --data-dir ...] [--file /path/to/backup[.gz]]
   stainich apply-staged-restore [--data-dir ... | --config ...]
   stainich version
@@ -131,6 +134,8 @@ Notes:
   geodata-update builds <data_dir>/geodata.db from the public GeoNames dump;
   serve and scan use it when it exists and skip reverse geocoding when it does
   not. geodata-backfill names the geotagged assets that have no city yet.
+  find-duplicates hashes cached 250px thumbnails (never the originals) and
+  records the perceptual near-duplicate groups /api/duplicates then lists.
 `, versionLine())
 }
 
