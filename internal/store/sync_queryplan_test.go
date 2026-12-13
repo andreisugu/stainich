@@ -242,8 +242,62 @@ func TestSyncQueryPlans(t *testing.T) {
 	}
 }
 
-// scansTable reports whether a plan line is a table scan, and of which table or
-// alias. A scan that walks an index instead of the table is not one: the stack
+// TestQueueQueryPlans pins the two statements the admin queue view runs.
+//
+// JobDepths groups every job by type and reads its status, lease and created_at;
+// JobStatus groups the same table by status. Both have to be answered by
+// idx_jobs_depth — which carries those four columns with type leading — as a
+// covering scan with no temp b-tree, because the queue view polls them every few
+// seconds while the table holds 60k rows.
+func TestQueueQueryPlans(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+
+	depthQuery, depthArgs := jobDepthsQuery("")
+	cases := []struct {
+		name  string
+		query string
+		args  []any
+		want  []string
+	}{
+		{
+			name:  "JobDepths/all types",
+			query: depthQuery,
+			args:  depthArgs,
+			want:  []string{"USING COVERING INDEX idx_jobs_depth"},
+		},
+		{
+			name:  "JobDepths/one type",
+			query: func() string { q, _ := jobDepthsQuery("ocr"); return q }(),
+			args:  func() []any { _, a := jobDepthsQuery("ocr"); return a }(),
+			want:  []string{"USING COVERING INDEX idx_jobs_depth"},
+		},
+		{
+			name:  "JobStatus",
+			query: jobStatusQuery,
+			want:  []string{"USING COVERING INDEX"},
+		},
+	}
+	for _, tc := range cases {
+		plan := strings.Join(explainPlan(t, s, tc.query, tc.args...), "\n")
+		for _, want := range tc.want {
+			if !strings.Contains(plan, want) {
+				t.Errorf("%s: plan lost %q:\n%s", tc.name, want, plan)
+			}
+		}
+		if strings.Contains(plan, "TEMP B-TREE") {
+			t.Errorf("%s: groups through a temp b-tree:\n%s", tc.name, plan)
+		}
+		// A covering index scan is the point; reading the table itself is not.
+		for _, line := range strings.Split(plan, "\n") {
+			if table, scanned := scansTable(line); scanned && table == "jobs" {
+				t.Errorf("%s: scans the jobs table instead of an index:\n%s", tc.name, plan)
+			}
+		}
+	}
+}
+
+// scansTable reports whether a plan line is a table scan, and of which table or alias. A scan that walks an index instead of the table is not one: the stack
 // stream has to walk idx_assets_stack, and that is the fix, not the bug.
 func scansTable(line string) (string, bool) {
 	if !strings.Contains(line, "SCAN ") || strings.Contains(line, "USING") {

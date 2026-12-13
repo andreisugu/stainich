@@ -124,6 +124,14 @@ type Client struct {
 
 	propfindLimit   int64
 	propfindTimeout time.Duration
+
+	// knownDirs is the set of collections this client has already created, so a
+	// second upload into the same directory does not spend a MKCOL per path
+	// segment. Every upload into one Immich folder otherwise re-asked MKCOL for
+	// each of its parents. It is bounded: a cache directory that grows a folder
+	// per day would grow this map with it.
+	dirsMu    sync.RWMutex
+	knownDirs map[string]struct{}
 }
 
 // NewClient builds a WebDAV client. baseURL must be absolute (http/https).
@@ -445,7 +453,56 @@ func listingError(err error, dir string, timeout time.Duration, parent context.C
 	return err
 }
 
+// maxKnownDirs bounds the created-directory cache. The set is dropped whole when
+// it fills rather than tracked as an LRU: the directories behind it still exist,
+// so forgetting them only means the next upload re-asks, and a 409 or 404 on PUT
+// re-creates a directory that was removed behind our back (see putStream).
+const maxKnownDirs = 4096
+
+// markDirKnown records that relDir exists remotely.
+func (c *Client) markDirKnown(dir string) {
+	if dir == "" {
+		return
+	}
+	c.dirsMu.Lock()
+	if c.knownDirs == nil {
+		c.knownDirs = make(map[string]struct{}, 64)
+	}
+	if len(c.knownDirs) >= maxKnownDirs {
+		c.knownDirs = make(map[string]struct{}, 64)
+	}
+	c.knownDirs[dir] = struct{}{}
+	c.dirsMu.Unlock()
+}
+
+// dirKnown reports whether relDir has already been created by this client.
+func (c *Client) dirKnown(dir string) bool {
+	c.dirsMu.RLock()
+	_, ok := c.knownDirs[dir]
+	c.dirsMu.RUnlock()
+	return ok
+}
+
+// forgetDirChain drops dir and every ancestor from the cache, which is what a PUT
+// answered with 404/409 tells us: a collection in the chain is gone even though
+// this client made it. Re-asking for the whole chain costs one MKCOL per level on
+// the retry, which is cheaper than tracking which level the host removed.
+func (c *Client) forgetDirChain(dir string) {
+	if dir == "" {
+		return
+	}
+	c.dirsMu.Lock()
+	for d := dir; d != "" && d != "." && d != "/"; d = path.Dir(d) {
+		delete(c.knownDirs, d)
+	}
+	c.dirsMu.Unlock()
+}
+
 // MkcolAll creates relDir and every missing parent (201/200/301/405 are OK).
+//
+// A directory this client already created is skipped, so uploading into the same
+// folder again costs no MKCOL at all. An external delete is handled by the caller
+// evicting the parent and retrying (see putStream).
 func (c *Client) MkcolAll(ctx context.Context, relDir string) error {
 	if c.localRoot != "" {
 		return c.mkcolAllLocal(relDir)
@@ -454,7 +511,7 @@ func (c *Client) MkcolAll(ctx context.Context, relDir string) error {
 	if err != nil {
 		return err
 	}
-	if clean == "" {
+	if clean == "" || c.dirKnown(clean) {
 		return nil
 	}
 	segs := strings.Split(clean, "/")
@@ -464,6 +521,9 @@ func (c *Client) MkcolAll(ctx context.Context, relDir string) error {
 			current = seg
 		} else {
 			current += "/" + seg
+		}
+		if c.dirKnown(current) {
+			continue
 		}
 		req, err := http.NewRequestWithContext(ctx, "MKCOL", c.pathURL(current), nil)
 		if err != nil {
@@ -476,7 +536,9 @@ func (c *Client) MkcolAll(ctx context.Context, relDir string) error {
 		resp.Body.Close()
 		switch resp.StatusCode {
 		case http.StatusCreated, http.StatusOK, http.StatusNoContent, http.StatusMovedPermanently, http.StatusMethodNotAllowed:
-			// Already exists or created.
+			// Created, or already there (405 is what a WebDAV host answers for an
+			// existing collection): either way the directory exists now.
+			c.markDirKnown(current)
 		case http.StatusConflict:
 			return fmt.Errorf("storage: MKCOL %s: parent still missing (409)", current)
 		default:
@@ -600,35 +662,77 @@ func (c *Client) putStream(ctx context.Context, relPath string, r io.Reader, siz
 	if err != nil {
 		return err
 	}
-	if createParents {
-		if dir := path.Dir(clean); dir != "." && dir != "/" {
-			if err := c.MkcolAll(ctx, dir); err != nil {
-				return err
-			}
+	dir := path.Dir(clean)
+	if dir == "." || dir == "/" {
+		dir = ""
+	}
+	if createParents && dir != "" {
+		if err := c.MkcolAll(ctx, dir); err != nil {
+			return err
 		}
 	}
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.pathURL(clean), r)
+	resp, err := c.put(ctx, clean, r, size, contentType)
 	if err != nil {
 		return err
+	}
+	if putAccepted(resp.StatusCode) {
+		resp.Body.Close()
+		return nil
+	}
+	// A 404 or 409 says the collection this client believed it had created is
+	// gone: the host pruned the tree, or something recreated it. Evict the
+	// cached answer, recreate the parents once and replay the body — which is
+	// what makes the cache safe and why the retry needs a reader that can
+	// rewind. Every caller streams from a file or an in-memory buffer.
+	if createParents && dir != "" &&
+		(resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusConflict) {
+		if seeker, ok := r.(io.Seeker); ok {
+			drainAndClose(resp.Body)
+			c.forgetDirChain(dir)
+			if _, err := seeker.Seek(0, io.SeekStart); err != nil {
+				return fmt.Errorf("storage: PUT %s: %w", clean, err)
+			}
+			if err := c.MkcolAll(ctx, dir); err != nil {
+				return err
+			}
+			retry, retryErr := c.put(ctx, clean, r, size, contentType)
+			if retryErr != nil {
+				return retryErr
+			}
+			defer retry.Body.Close()
+			if putAccepted(retry.StatusCode) {
+				return nil
+			}
+			return c.statusError("PUT", clean, retry)
+		}
+	}
+	defer resp.Body.Close()
+	return c.statusError("PUT", clean, resp)
+}
+
+// put issues one PUT of r at clean. The caller owns the response body.
+func (c *Client) put(ctx context.Context, clean string, r io.Reader, size int64, contentType string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.pathURL(clean), r)
+	if err != nil {
+		return nil, err
 	}
 	if size >= 0 {
 		req.ContentLength = size
 	}
 	req.Header.Set("Content-Type", contentType)
-	resp, err := c.do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	switch resp.StatusCode {
+	return c.do(req)
+}
+
+// putAccepted reports whether a PUT's status means the object is stored.
+func putAccepted(code int) bool {
+	switch code {
 	case http.StatusOK, http.StatusCreated, http.StatusNoContent, http.StatusAccepted:
-		return nil
-	default:
-		return c.statusError("PUT", clean, resp)
+		return true
 	}
+	return false
 }
 
 // DeleteFile removes relPath. A missing file is not an error.

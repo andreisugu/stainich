@@ -87,11 +87,16 @@ func (s *Store) ApplyOCRResult(assetID, result string) error {
 	if err != nil {
 		return err
 	}
+	// Same transaction, one commit: the text this call just wrote is what the
+	// index has to carry, and committing first meant a second fsync and a window
+	// where search answered without the new lines.
+	if needReindex {
+		if err := reindexAssetTx(tx, assetID); err != nil {
+			return err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store: apply ocr: %w", err)
-	}
-	if needReindex {
-		return s.reindexAsset(assetID)
 	}
 	return nil
 }
@@ -423,6 +428,21 @@ func (s *Store) SmartSearch(ownerID string, textEmbedding []float32, limit int) 
 		return ids, nil
 	}
 	query := normalizeVector(textEmbedding)
+	// The scan is the last resort: it exists for a small library, a missing
+	// index or a model change the index has not caught up with. On the live
+	// library it would read 221k rows and 453 MB of float32 blobs, which a 96 MiB
+	// host cannot hold next to the server, so an owner above this many raw
+	// embeddings is answered by the text index instead of by thrashing memory.
+	// (nil, nil) means "no vector answer": SmartSearch's caller falls back to
+	// FTS.
+	var embedded int
+	if err := s.reader().QueryRow(`SELECT COUNT(*) FROM asset_embeddings WHERE owner_id = ?`,
+		ownerID).Scan(&embedded); err != nil {
+		return nil, fmt.Errorf("store: smart search: %w", err)
+	}
+	if embedded > smartSearchScanLimit {
+		return nil, nil
+	}
 	rows, err := s.reader().Query(`SELECT asset_id, embedding FROM asset_embeddings WHERE owner_id = ?`, ownerID)
 	if err != nil {
 		return nil, fmt.Errorf("store: smart search: %w", err)
@@ -435,15 +455,9 @@ func (s *Store) SmartSearch(ownerID string, textEmbedding []float32, limit int) 
 		if err := rows.Scan(&id, &blob); err != nil {
 			return nil, fmt.Errorf("store: smart search scan: %w", err)
 		}
-		vec, err := decodeVector(blob)
-		if err != nil || len(vec) != len(query) {
-			continue
+		if dot, ok := dotEmbeddingBlob(blob, query); ok {
+			best = append(best, scoredAsset{id, dot})
 		}
-		var dot float64
-		for i := range vec {
-			dot += float64(vec[i]) * float64(query[i])
-		}
-		best = append(best, scoredAsset{id, dot})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("store: smart search: %w", err)
@@ -457,6 +471,29 @@ func (s *Store) SmartSearch(ownerID string, textEmbedding []float32, limit int) 
 		out = append(out, b.id)
 	}
 	return out, nil
+}
+
+// smartSearchScanLimit bounds the exhaustive embedding scan. Above it the raw
+// blobs no longer fit beside the server on a small host, and a model change that
+// invalidates the index must degrade to text search rather than to swap.
+const smartSearchScanLimit = 25000
+
+// dotEmbeddingBlob is the dot product of one stored little-endian float32
+// embedding against a normalised query, read straight out of the row's bytes.
+//
+// Decoding every row into a fresh []float32 allocated one slice per embedding —
+// 221k allocations for one search — when all the scan needs is a dot product.
+// A blob whose dimension does not match the query is skipped, exactly as the
+// decode-and-compare form skipped it.
+func dotEmbeddingBlob(blob []byte, query []float32) (float64, bool) {
+	if len(query) == 0 || len(blob) != len(query)*4 {
+		return 0, false
+	}
+	var dot float64
+	for i, q := range query {
+		dot += float64(math.Float32frombits(binary.LittleEndian.Uint32(blob[i*4:]))) * float64(q)
+	}
+	return dot, true
 }
 
 type scoredAsset struct {
@@ -600,9 +637,17 @@ func (s *Store) EnqueueTextQuery(query string) (string, error) {
 	payload, _ := json.Marshal(map[string]string{"query": query})
 	jobID := NewUUIDv4()
 	now := ts(time.Now().UTC())
-	_, err = s.db.Exec(`INSERT INTO jobs (id, type, asset_id, status, payload, created_at, updated_at)
-		VALUES (?, 'clip-text', ?, 'queued', ?, ?, ?)`,
-		jobID, assetKey, string(payload), now, now)
+	// The job is keyed by the query text, so a row for this query may already
+	// exist with a status this call has to move: a completed-but-uncached query
+	// (its embedding was never written, or a worker finished after the cache was
+	// cleared) and a failed one both have to be queueable again. A plain INSERT
+	// tripped the unique index and the search returned no embedding forever.
+	err = s.db.QueryRow(`INSERT INTO jobs (id, type, asset_id, status, payload, created_at, updated_at)
+		VALUES (?, 'clip-text', ?, 'queued', ?, ?, ?)
+		ON CONFLICT(type, asset_id) DO UPDATE SET
+			status = 'queued', applied = 0, attempts = 0,
+			payload = excluded.payload, updated_at = excluded.updated_at
+		RETURNING id`, jobID, assetKey, string(payload), now, now).Scan(&jobID)
 	if err != nil {
 		return "", fmt.Errorf("store: enqueue text query: %w", err)
 	}

@@ -147,6 +147,13 @@ type Store struct {
 	// blocks on instead of re-reading the row every 50ms.
 	jobMu      sync.Mutex
 	jobWaiters map[string]map[chan struct{}]struct{}
+	// pausedMu guards pausedNames, the in-memory copy of which queues are
+	// paused. ClaimJobs and the queue stats ask on every call and the answer
+	// only moves when an admin toggles a queue, so it is loaded once and
+	// invalidated by SetQueuePaused instead of read from meta each time.
+	pausedMu     sync.RWMutex
+	pausedNames  []string
+	pausedLoaded bool
 }
 
 // Path returns the database path this store was opened with. Tests use it to
@@ -243,6 +250,11 @@ func (s *Store) FinalizeImport() error {
 	if err := s.refreshFolderCounts(); err != nil {
 		return err
 	}
+	// The import wrote a library's worth of rows with foreign keys off and
+	// synchronous off, so the planner's statistics describe whatever the database
+	// looked like before it. optimize re-analyses the tables that moved, which is
+	// what keeps the first post-import page off a bad plan.
+	_, _ = s.db.Exec("PRAGMA optimize")
 	return s.SetForeignKeys(true)
 }
 
@@ -329,6 +341,11 @@ func Open(dbPath string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	// The paused queue set is a handful of meta rows that every claim call and
+	// every queue report asks about, and it does not change unless an admin
+	// toggles a queue. Load it once here so the first request does not pay for
+	// it; SetQueuePaused drops the cached answer and the next read reloads it.
+	s.loadPausedNames()
 	return s, nil
 }
 
@@ -763,6 +780,13 @@ var schemaStatements = []string{
 	// every queued job of the type.
 	`CREATE INDEX IF NOT EXISTS idx_jobs_type_status_asset ON jobs(type, status, asset_id)`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_asset ON jobs(type, asset_id)`,
+	// JobDepths groups the queue by type and reads status, lease_until and
+	// created_at for every row of it; JobStatus groups the same table by status.
+	// This index carries all four columns, so both become covering scans with no
+	// temp b-tree, and its leading type keeps the per-type filter a seek. The
+	// table is tiny (60k rows on the live library), so it builds in well under a
+	// second — unlike anything over assets at 221k rows.
+	`CREATE INDEX IF NOT EXISTS idx_jobs_depth ON jobs(type, status, lease_until, created_at)`,
 	// Face recognition data. Kept in side tables so the face DTO/upsert paths
 	// (and the 109k imported faces) do not change shape.
 	`CREATE TABLE IF NOT EXISTS face_embeddings (
@@ -1321,7 +1345,15 @@ func (s *Store) migrate() error {
 	if err := s.backfillFolderCounts(); err != nil {
 		return err
 	}
-	return s.backfillFTSRowids()
+	if err := s.backfillFTSRowids(); err != nil {
+		return err
+	}
+	// Migrations create indexes and rewrite aggregates, so the planner's
+	// statistics are stale by the time the server answers its first request.
+	// optimize re-checks the tables the schema statements just touched and is a
+	// no-op on a database that is already analysed.
+	_, _ = s.db.Exec("PRAGMA optimize")
+	return nil
 }
 
 // ensureColumn adds column to table when it is missing (SQLite has no

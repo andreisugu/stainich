@@ -20,9 +20,14 @@ var albumColumns = []string{
 // form costs tens of milliseconds per album once it holds thousands of links.
 var albumBaseSelectColumns = withPrefix("al.", albumColumns)
 
+// albumSelectColumns appends the album's live asset count. Locked assets are
+// excluded with the same clause GetAlbumAssets carries, so assetCount and the
+// asset list an album page renders can never disagree: a locked photo keeps its
+// album_assets row (unlocking restores it) but is not part of the count.
 var albumSelectColumns = albumBaseSelectColumns +
 	`, (SELECT COUNT(*) FROM album_assets aa JOIN assets a2 ON a2.id = aa.asset_id
-		WHERE aa.album_id = al.id AND a2.deleted_at IS NULL)`
+		WHERE aa.album_id = al.id AND a2.deleted_at IS NULL
+		  AND a2.visibility <> 'locked')`
 
 var albumUpsertSQL = buildUpsertSQL("albums", albumColumns, "id", "created_at")
 
@@ -320,6 +325,12 @@ func (s *Store) GetAlbum(id string, includeAssets bool) (*Album, []Asset, []Albu
 // counts. The count comes from a single grouped join over album_assets: the
 // per-album correlated subquery this replaces spent 7.9 s counting 9700 links
 // across 123 albums, because every count re-probed the assets table per link.
+//
+// The grouped pass is scoped to the albums this user can see and counts only
+// live, unlocked assets. Aggregating every album_assets row in the database left
+// the count subquery walking links of other users' and deleted albums for a
+// number it then threw away, and it counted locked photos the album's own asset
+// list hides.
 func (s *Store) ListAlbums(userID string) ([]Album, error) {
 	rows, err := s.reader().Query(`SELECT `+albumBaseSelectColumns+`, COALESCE(live.n, 0)
 		FROM albums al
@@ -327,12 +338,17 @@ func (s *Store) ListAlbums(userID string) ([]Album, error) {
 			SELECT aa.album_id AS album_id, COUNT(*) AS n
 			FROM album_assets aa
 			JOIN assets a2 ON a2.id = aa.asset_id AND a2.deleted_at IS NULL
+				AND a2.visibility <> 'locked'
+			JOIN albums al2 ON al2.id = aa.album_id
+			WHERE al2.deleted_at IS NULL
+			  AND (al2.owner_id = ? OR EXISTS (
+				SELECT 1 FROM album_users au2 WHERE au2.album_id = al2.id AND au2.user_id = ?))
 			GROUP BY aa.album_id
 		) live ON live.album_id = al.id
 		WHERE al.deleted_at IS NULL
 		  AND (al.owner_id = ? OR EXISTS (
 			SELECT 1 FROM album_users au WHERE au.album_id = al.id AND au.user_id = ?))
-		ORDER BY al.created_at DESC, al.id DESC`, userID, userID)
+		ORDER BY al.created_at DESC, al.id DESC`, userID, userID, userID, userID)
 	if err != nil {
 		return nil, fmt.Errorf("store: list albums: %w", err)
 	}
@@ -422,6 +438,77 @@ func (s *Store) AlbumsContainingAsset(albumIDs []string, assetID string) (map[st
 		}
 		if err := rows.Close(); err != nil {
 			return nil, fmt.Errorf("store: albums containing asset: %w", err)
+		}
+	}
+	return out, nil
+}
+
+// AlbumContainsAsset reports whether an album links one asset.
+//
+// It is the point question behind "may this caller see this asset through this
+// album", and it is answered by the (album_id, asset_id) primary key of
+// album_assets. Callers that used to load the album's whole asset list and scan
+// it paid for every link in the album, and GetAlbumAssets also attaches EXIF for
+// all of them.
+func (s *Store) AlbumContainsAsset(albumID, assetID string) (bool, error) {
+	if albumID == "" || assetID == "" {
+		return false, nil
+	}
+	var one int
+	err := s.reader().QueryRow(`SELECT 1 FROM album_assets
+		WHERE album_id = ? AND asset_id = ? LIMIT 1`, albumID, assetID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("store: album contains asset: %w", err)
+	}
+	return true, nil
+}
+
+// AlbumsWithActiveSharedLinks reports which of albumIDs are behind a live share
+// link, so an album listing can report hasSharedLink without loading each
+// album's links and assets.
+//
+// A link is active when it has not expired; shared_links is a small table, so
+// the lookup is a chunked range scan over the requested ids.
+func (s *Store) AlbumsWithActiveSharedLinks(albumIDs []string) (map[string]bool, error) {
+	out := make(map[string]bool, len(albumIDs))
+	ids := uniqueStrings(albumIDs)
+	if len(ids) == 0 {
+		return out, nil
+	}
+	now := ts(time.Now().UTC())
+	for start := 0; start < len(ids); start += batchChunk {
+		end := start + batchChunk
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		args := append(stringArgs(chunk), now)
+		rows, err := s.reader().Query(`SELECT DISTINCT sl.album_id FROM shared_links sl
+			WHERE sl.album_id IN (`+placeholders(len(chunk))+`)
+			  AND sl.type = 'ALBUM'
+			  AND (sl.expires_at IS NULL OR sl.expires_at > ?)`, args...)
+		if err != nil {
+			return nil, fmt.Errorf("store: albums with shared links: %w", err)
+		}
+		for rows.Next() {
+			var albumID sql.NullString
+			if err := rows.Scan(&albumID); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("store: albums with shared links: %w", err)
+			}
+			if albumID.Valid {
+				out[albumID.String] = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: albums with shared links: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return nil, fmt.Errorf("store: albums with shared links: %w", err)
 		}
 	}
 	return out, nil

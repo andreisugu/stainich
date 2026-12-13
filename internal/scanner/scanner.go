@@ -40,17 +40,20 @@ type WebDAV interface {
 	ReadRange(ctx context.Context, relPath string, offset, length int64) ([]byte, int64, error)
 }
 
-// Status is a JSON-friendly snapshot of the most recent scan.
+// Status is a JSON-friendly snapshot of the most recent scan. LastStart and
+// LastFinish are pointers so a server that has never scanned omits them: a
+// zero time.Time serializes as "0001-01-01T00:00:00Z" however it is tagged,
+// and the admin page rendered that as "Jan 1, 1".
 type Status struct {
-	Running          bool      `json:"running"`
-	LastStart        time.Time `json:"lastStart,omitempty"`
-	LastFinish       time.Time `json:"lastFinish,omitempty"`
-	ScannedFiles     int       `json:"scannedFiles"`
-	AddedAssets      int       `json:"addedAssets"`
-	SkippedUnchanged int       `json:"skippedUnchanged"`
-	EncodedMapped    int       `json:"encodedMapped"`
-	Errors           int       `json:"errors"`
-	LastError        string    `json:"lastError,omitempty"`
+	Running          bool       `json:"running"`
+	LastStart        *time.Time `json:"lastStart,omitempty"`
+	LastFinish       *time.Time `json:"lastFinish,omitempty"`
+	ScannedFiles     int        `json:"scannedFiles"`
+	AddedAssets      int        `json:"addedAssets"`
+	SkippedUnchanged int        `json:"skippedUnchanged"`
+	EncodedMapped    int        `json:"encodedMapped"`
+	Errors           int        `json:"errors"`
+	LastError        string     `json:"lastError,omitempty"`
 }
 
 // ErrAlreadyRunning is returned when a synchronous scan is requested while
@@ -128,10 +131,8 @@ func (s *Scanner) geocoder() Geocoder {
 func (s *Scanner) Status() Status {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return Status{
+	st := Status{
 		Running:          s.running.Load(),
-		LastStart:        s.lastStart,
-		LastFinish:       s.lastFinish,
 		ScannedFiles:     int(s.scanned.Load()),
 		AddedAssets:      int(s.added.Load()),
 		SkippedUnchanged: int(s.skipped.Load()),
@@ -139,6 +140,17 @@ func (s *Scanner) Status() Status {
 		Errors:           int(s.errCount.Load()),
 		LastError:        s.lastError,
 	}
+	// Only a scan that happened gets a timestamp; the zero value means "never",
+	// and the JSON field is omitted for it.
+	if !s.lastStart.IsZero() {
+		start := s.lastStart
+		st.LastStart = &start
+	}
+	if !s.lastFinish.IsZero() {
+		finish := s.lastFinish
+		st.LastFinish = &finish
+	}
+	return st
 }
 
 // TriggerAsync starts a background scan when idle. It returns false when a scan

@@ -137,15 +137,20 @@ func (c *ThumbCache) sweep() (removed int, freed int64, err error) {
 		return 0, 0, nil
 	}
 
+	// An entry holds the file's path relative to the cache root, not the joined
+	// path WalkDir hands out. The joined form repeats the root prefix in every
+	// entry — a hundred-odd bytes times every thumbnail in the cache — and the
+	// walk allocates that string per file regardless. mtime is kept as UnixNano
+	// instead of a time.Time, which is 24 bytes per entry on its own.
 	type entry struct {
-		path string
+		rel  string
 		size int64
-		mod  time.Time
+		mod  int64
 	}
 	files := make([]entry, 0, 128)
 	var total int64
 	var walkErr error
-	walk := func(path string, d fs.DirEntry, err error) error {
+	walk := func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			// A path that vanished mid-walk is not a failure; anything else is
 			// reported once, after the pass, while the rest of the tree is still
@@ -168,7 +173,9 @@ func (c *ThumbCache) sweep() (removed int, freed int64, err error) {
 		if infoErr != nil {
 			return nil
 		}
-		files = append(files, entry{path: path, size: info.Size(), mod: info.ModTime()})
+		rel := strings.TrimPrefix(p, c.dir)
+		rel = strings.TrimPrefix(rel, string(filepath.Separator))
+		files = append(files, entry{rel: rel, size: info.Size(), mod: info.ModTime().UnixNano()})
 		total += info.Size()
 		return nil
 	}
@@ -183,16 +190,16 @@ func (c *ThumbCache) sweep() (removed int, freed int64, err error) {
 	// Oldest first, path as the tie-break so a prune of equally old entries is
 	// deterministic instead of dependent on walk order.
 	sort.Slice(files, func(i, j int) bool {
-		if files[i].mod.Equal(files[j].mod) {
-			return files[i].path < files[j].path
+		if files[i].mod == files[j].mod {
+			return files[i].rel < files[j].rel
 		}
-		return files[i].mod.Before(files[j].mod)
+		return files[i].mod < files[j].mod
 	})
 	for _, f := range files {
 		if total <= target {
 			break
 		}
-		rmErr := os.Remove(f.path)
+		rmErr := os.Remove(filepath.Join(c.dir, f.rel))
 		if rmErr != nil {
 			if errors.Is(rmErr, fs.ErrNotExist) {
 				// Already gone, by a concurrent delete; the bytes are reclaimed

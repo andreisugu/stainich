@@ -81,6 +81,109 @@ type execer interface {
 	QueryRow(query string, args ...any) *sql.Row
 }
 
+// EnqueueJobs queues several job types for one asset in a single transaction.
+//
+// The types an upload needs are known together (a rendition, its OCR and its
+// embedding), and one commit per type paid one fsync per type inside the writer
+// lock. An empty list is a no-op.
+func (s *Store) EnqueueJobs(assetID string, jobTypes []string) error {
+	if assetID == "" || len(jobTypes) == 0 {
+		return nil
+	}
+	if len(jobTypes) == 1 {
+		return s.EnqueueJob(jobTypes[0], assetID)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("store: enqueue jobs: %w", err)
+	}
+	defer tx.Rollback()
+	for _, jobType := range jobTypes {
+		if jobType == "" {
+			continue
+		}
+		if err := s.enqueueJobTx(tx, jobType, assetID, ""); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: enqueue jobs: %w", err)
+	}
+	return nil
+}
+
+// EnqueueJobsForExistingAssets queues jobType for each of assetIDs that still
+// exists, and reports how many jobs it queued. Stale ids are skipped rather than
+// aborting the batch, so a caller replaying a client's list does not fail on one
+// asset somebody deleted in the meantime.
+//
+// The live ids are resolved in chunked reads on the read pool and every job goes
+// in with one commit: a five-hundred-asset batch used to be five hundred
+// separate writer transactions.
+func (s *Store) EnqueueJobsForExistingAssets(ownerID, jobType string, assetIDs []string) (int, error) {
+	ids := uniqueStrings(assetIDs)
+	if jobType == "" || len(ids) == 0 {
+		return 0, nil
+	}
+	live := make(map[string]struct{}, len(ids))
+	for start := 0; start < len(ids); start += batchChunk {
+		end := start + batchChunk
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		args := make([]any, 0, len(chunk)+1)
+		filter := ""
+		if ownerID != "" {
+			filter = " AND owner_id = ?"
+			args = append(args, ownerID)
+		}
+		args = append(args, stringArgs(chunk)...)
+		rows, err := s.reader().Query(`SELECT id FROM assets
+			WHERE deleted_at IS NULL`+filter+` AND id IN (`+placeholders(len(chunk))+`)`, args...)
+		if err != nil {
+			return 0, fmt.Errorf("store: enqueue jobs live assets: %w", err)
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return 0, fmt.Errorf("store: enqueue jobs live assets: %w", err)
+			}
+			live[id] = struct{}{}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("store: enqueue jobs live assets: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return 0, fmt.Errorf("store: enqueue jobs live assets: %w", err)
+		}
+	}
+	if len(live) == 0 {
+		return 0, nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, fmt.Errorf("store: enqueue jobs: %w", err)
+	}
+	defer tx.Rollback()
+	queued := 0
+	for _, id := range ids {
+		if _, ok := live[id]; !ok {
+			continue
+		}
+		if err := s.enqueueJobTx(tx, jobType, id, ""); err != nil {
+			return 0, err
+		}
+		queued++
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("store: enqueue jobs: %w", err)
+	}
+	return queued, nil
+}
+
 // ClaimJobs atomically leases up to limit queued jobs, or jobs whose lease has
 // expired. Workers are independent: any worker may reclaim an expired lease,
 // including the same worker after a crash/restart. A single UPDATE ... RETURNING
@@ -106,10 +209,11 @@ func (s *Store) ClaimJobs(workerID string, types []string, limit, leaseSeconds i
 	claimToken := NewUpdateID()
 
 	typeFilter := ""
-	setArgs := []any{workerID, claimToken, lease, ts(now)}
 	typeArgs := []any{}
+	setArgs := []any{workerID, claimToken, lease, ts(now)}
 	// A paused queue hands out nothing. Pausing during a big import is the whole
-	// point of the queue controls, so claims have to honour it.
+	// point of the queue controls, so claims have to honour it. The paused set
+	// is served from memory, so this costs no read.
 	pausedTypes := s.QueuePausedNames()
 	if len(pausedTypes) > 0 && len(types) > 0 {
 		keep := make([]string, 0, len(types))
@@ -130,10 +234,9 @@ func (s *Store) ClaimJobs(workerID string, types []string, limit, leaseSeconds i
 			return []Job{}, nil
 		}
 	}
-	if len(types) > 0 {
-		typeFilter = " AND type IN (" + placeholders(len(types)) + ")"
-		typeArgs = stringArgs(types)
-	} else if len(pausedTypes) > 0 {
+	if len(types) == 0 && len(pausedTypes) > 0 {
+		// No type list means "anything queued", so the paused types are excluded
+		// by name instead of by narrowing to the caller's own list.
 		typeFilter = " AND type NOT IN (" + placeholders(len(pausedTypes)) + ")"
 		typeArgs = stringArgs(pausedTypes)
 	}
@@ -143,7 +246,7 @@ func (s *Store) ClaimJobs(workerID string, types []string, limit, leaseSeconds i
 	// inside a writer transaction that starved the whole server. Each half uses
 	// an index of its own instead.
 	out := make([]Job, 0, limit)
-	claim := func(from string, queryArgs []any) error {
+	claim := func(from string, queryArgs []any, typeFilter string, typeArgs []any) error {
 		rows, err := s.db.Query(claimJobsSQL(from, typeFilter),
 			append(append(append([]any{}, setArgs...), queryArgs...),
 				append(typeArgs, limit-len(out))...)...)
@@ -161,15 +264,33 @@ func (s *Store) ClaimJobs(workerID string, types []string, limit, leaseSeconds i
 		}
 		return rows.Err()
 	}
+	// One statement per type, not one `type IN (?, ?, ...)`: with an equality on
+	// status and type the queued or expired rows arrive in created_at order
+	// straight from idx_jobs_claim, while a multi-value IN makes SQLite collect
+	// the matches and sort them, which is the temp b-tree this loop removes.
+	claimHalf := func(from string, queryArgs []any) error {
+		if len(types) == 0 {
+			return claim(from, queryArgs, typeFilter, typeArgs)
+		}
+		for _, t := range types {
+			if len(out) >= limit {
+				return nil
+			}
+			if err := claim(from, queryArgs, " AND type IN (?)", []any{t}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	queuedFrom := claimJobsQueuedFrom
 	if len(types) == 0 {
 		queuedFrom = claimJobsQueuedAnyTypeFrom
 	}
-	if err := claim(queuedFrom, nil); err != nil {
+	if err := claimHalf(queuedFrom, nil); err != nil {
 		return nil, fmt.Errorf("store: claim jobs: %w", err)
 	}
 	if len(out) < limit {
-		if err := claim(claimJobsExpiredFrom, []any{ts(now)}); err != nil {
+		if err := claimHalf(claimJobsExpiredFrom, []any{ts(now)}); err != nil {
 			return nil, fmt.Errorf("store: claim jobs: %w", err)
 		}
 	}
@@ -188,7 +309,11 @@ const (
 	// (created_at) WHERE status='queued': the page arrives in claim order and the
 	// LIMIT stops the walk.
 	claimJobsQueuedAnyTypeFrom = "jobs INDEXED BY idx_jobs_queued WHERE status = 'queued'"
-	claimJobsExpiredFrom       = "jobs WHERE status = 'claimed' AND lease_until < ?"
+	// The expired half reads status and type together and orders by created_at,
+	// which is idx_jobs_claim's own key. idx_jobs_depth carries the lease too,
+	// so the planner reaches for it and then has to sort the matches; naming the
+	// claim index keeps the page arriving in claim order.
+	claimJobsExpiredFrom = "jobs INDEXED BY idx_jobs_claim WHERE status = 'claimed' AND lease_until < ?"
 )
 
 // claimJobsSQL is the one UPDATE ... RETURNING that leases jobs, as a function of
@@ -327,6 +452,15 @@ func (s *Store) CompleteJob(id, workerID, claimToken, result string) error {
 		storedResult, ts(time.Now().UTC()), id); err != nil {
 		return fmt.Errorf("store: complete job: %w", err)
 	}
+	// The search index is folded into this same transaction. The OCR text it has
+	// to pick up was written here, so rebuilding afterwards meant committing
+	// twice and paying a second fsync for every completion — 118k of them for
+	// the 59k OCR jobs on the live library.
+	if reindexOCR {
+		if err := reindexAssetTx(tx, assetID); err != nil {
+			return err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store: complete job: %w", err)
 	}
@@ -334,11 +468,6 @@ func (s *Store) CompleteJob(id, workerID, claimToken, result string) error {
 	// it was told about.
 	s.signalJob(id)
 	s.publishCentroids(faceBatch)
-	// The search index is rebuilt after the commit: reindexAsset takes its own
-	// transaction and must not run on the connection this one just released.
-	if reindexOCR {
-		return s.reindexAsset(assetID)
-	}
 	return nil
 }
 
@@ -543,10 +672,13 @@ func (s *Store) RenewJobLeases(workerID string, leaseSeconds int) ([]string, err
 	return owned, rows.Err()
 }
 
+// jobStatusQuery counts the whole queue by status for the admin view.
+const jobStatusQuery = `SELECT status, count(*) FROM jobs GROUP BY status`
+
 // JobStatus counts jobs by status for the admin view.
 func (s *Store) JobStatus() map[string]int {
 	out := map[string]int{}
-	rows, err := s.reader().Query(`SELECT status, count(*) FROM jobs GROUP BY status`)
+	rows, err := s.reader().Query(jobStatusQuery)
 	if err != nil {
 		return out
 	}
@@ -581,27 +713,36 @@ type JobDepth struct {
 	OldestQueuedS int64  `json:"oldestQueuedSeconds"`
 }
 
-// JobDepths reports the queue depth for every job type, optionally limited to
-// one type. It is a single grouped scan, cheap enough to poll every few seconds
-// from an on-demand trigger.
-func (s *Store) JobDepths(only string) ([]JobDepth, error) {
+// jobDepthsQuery builds the per-type depth query and its arguments, so the plan
+// test can explain exactly what the admin queue view runs.
+//
+// A job whose lease expired is claimable again, and ClaimJobs will hand it to the
+// next worker. Counting it as "claimed" made an on-demand trigger see an empty
+// queue while work was in fact waiting, so a worker that died mid-batch could
+// stall the queue until someone noticed.
+func jobDepthsQuery(only string) (string, []any) {
 	args := []any{}
 	filter := ""
 	if only != "" {
 		filter = " WHERE type = ?"
 		args = append(args, only)
 	}
-	// A job whose lease expired is claimable again, and ClaimJobs will hand it to
-	// the next worker. Counting it as "claimed" made an on-demand trigger see an
-	// empty queue while work was in fact waiting, so a worker that died mid-batch
-	// could stall the queue until someone noticed.
 	nowArg := ts(time.Now().UTC())
 	queryArgs := append([]any{nowArg, nowArg}, args...)
-	rows, err := s.reader().Query(`SELECT type,
+	return `SELECT type,
 			SUM(CASE WHEN status = 'queued' OR (status = 'claimed' AND lease_until <= ?) THEN 1 ELSE 0 END),
 			SUM(CASE WHEN status = 'claimed' AND lease_until > ? THEN 1 ELSE 0 END),
 			MIN(CASE WHEN status = 'queued' THEN created_at END)
-		FROM jobs`+filter+` GROUP BY type ORDER BY type`, queryArgs...)
+		FROM jobs` + filter + ` GROUP BY type ORDER BY type`, queryArgs
+}
+
+// JobDepths reports the queue depth for every job type, optionally limited to
+// one type. It is a single grouped scan, cheap enough to poll every few seconds
+// from an on-demand trigger: idx_jobs_depth carries type, status, lease_until and
+// created_at, so the counts arrive from the index with no temp b-tree.
+func (s *Store) JobDepths(only string) ([]JobDepth, error) {
+	query, queryArgs := jobDepthsQuery(only)
+	rows, err := s.reader().Query(query, queryArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("store: job depths: %w", err)
 	}

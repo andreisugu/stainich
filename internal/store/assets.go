@@ -256,6 +256,10 @@ func exifArgs(ex *AssetExif) []any {
 
 // UpsertAsset inserts or updates an asset, its optional EXIF record, and its
 // full-text search row. Re-upserting an unchanged asset is idempotent.
+//
+// All three writes share one transaction. They used to be three separate ones
+// (asset, EXIF, FTS), so every save committed — and fsynced — three times inside
+// the single writer lock, on the path an upload takes.
 func (s *Store) UpsertAsset(a *Asset) error {
 	if a == nil {
 		return errors.New("store: nil asset")
@@ -298,9 +302,6 @@ func (s *Store) UpsertAsset(a *Asset) error {
 			a.OriginalFileName = a.OriginalPath
 		}
 	}
-	if _, err := s.db.Exec(assetUpsertSQL, assetArgs(a)...); err != nil {
-		return fmt.Errorf("store: upsert asset %q: %w", a.ID, err)
-	}
 	if a.Exif != nil {
 		ex := *a.Exif
 		ex.AssetID = a.ID
@@ -310,15 +311,32 @@ func (s *Store) UpsertAsset(a *Asset) error {
 		if ex.UpdatedAt.IsZero() {
 			ex.UpdatedAt = now
 		}
-		if _, err := s.db.Exec(exifUpsertSQL, exifArgs(&ex)...); err != nil {
-			return fmt.Errorf("store: upsert asset exif %q: %w", a.ID, err)
-		}
 		a.Exif = &ex
 	}
-	if s.bulkImport {
-		return nil
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("store: upsert asset %q: %w", a.ID, err)
 	}
-	return s.reindexAsset(a.ID)
+	defer tx.Rollback()
+	if _, err := tx.Exec(assetUpsertSQL, assetArgs(a)...); err != nil {
+		return fmt.Errorf("store: upsert asset %q: %w", a.ID, err)
+	}
+	if a.Exif != nil {
+		if _, err := tx.Exec(exifUpsertSQL, exifArgs(a.Exif)...); err != nil {
+			return fmt.Errorf("store: upsert asset exif %q: %w", a.ID, err)
+		}
+	}
+	// The importer rebuilds the whole index once at the end, so it skips the
+	// per-asset reindex inside the same transaction rather than after it.
+	if !s.bulkImport {
+		if err := reindexAssetTx(tx, a.ID); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: upsert asset %q: %w", a.ID, err)
+	}
+	return nil
 }
 
 // UpsertAssetExif inserts or updates only the EXIF row and refreshes FTS.
@@ -470,24 +488,29 @@ func ftsText(a *Asset, ex *AssetExif) string {
 	return b.String()
 }
 
-func (s *Store) reindexAsset(assetID string) error {
-	a, err := s.GetAsset(assetID)
-	if errors.Is(err, ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return fmt.Errorf("store: reindex asset: %w", err)
-	}
-	defer tx.Rollback()
-	// The index is keyed by the asset's own rowid (see backfillFTSRowids). Looking
-	// the row up by asset_id instead would scan every FTS row — the column is
-	// UNINDEXED — so this lookup is what keeps a reindex a point operation.
+// reindexAsset folds one asset's searchable text into assets_fts inside the
+// caller's transaction.
+//
+// Reading the asset, its EXIF and its OCR text through tx rather than through
+// the read pool is what makes a single-commit write possible: an upsert or a
+// completed OCR job has already changed those rows in this transaction, and the
+// read pool would answer with the pre-commit state (or block on the writer).
+// The index is keyed by the asset's own rowid (see backfillFTSRowids); looking
+// the row up by asset_id instead would scan every FTS row, because that column
+// is UNINDEXED.
+func reindexAssetTx(tx *sql.Tx, assetID string) error {
 	var rowid int64
-	err = tx.QueryRow(`SELECT rowid FROM assets WHERE id = ?`, assetID).Scan(&rowid)
+	var a Asset
+	var ex AssetExif
+	err := tx.QueryRow(`SELECT a.rowid, a.original_file_name, a.original_mime_type, a.type,
+			COALESCE(e.description, ''), COALESCE(e.city, ''), COALESCE(e.state, ''),
+			COALESCE(e.country, ''), COALESCE(e.make, ''), COALESCE(e.model, ''),
+			COALESCE(e.lens_model, ''), COALESCE(e.profile_description, '')
+		FROM assets a LEFT JOIN asset_exif e ON e.asset_id = a.id
+		WHERE a.id = ?`, assetID).
+		Scan(&rowid, &a.OriginalFileName, &a.OriginalMimeType, &a.Type,
+			&ex.Description, &ex.City, &ex.State, &ex.Country, &ex.Make, &ex.Model,
+			&ex.LensModel, &ex.ProfileDescription)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -497,7 +520,7 @@ func (s *Store) reindexAsset(assetID string) error {
 	if _, err := tx.Exec(`DELETE FROM assets_fts WHERE rowid = ?`, rowid); err != nil {
 		return fmt.Errorf("store: reindex asset: %w", err)
 	}
-	text := ftsText(a, a.Exif)
+	text := ftsText(&a, &ex)
 	var ocrText sql.NullString
 	if err := tx.QueryRow(`SELECT text FROM asset_ocr WHERE asset_id = ?`, assetID).Scan(&ocrText); err == nil {
 		if ocr := strings.TrimSpace(ocrText.String); ocr != "" {
@@ -507,6 +530,18 @@ func (s *Store) reindexAsset(assetID string) error {
 	if _, err := tx.Exec(`INSERT INTO assets_fts(rowid, asset_id, text) VALUES(?, ?, ?)`,
 		rowid, assetID, text); err != nil {
 		return fmt.Errorf("store: reindex asset: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) reindexAsset(assetID string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("store: reindex asset: %w", err)
+	}
+	defer tx.Rollback()
+	if err := reindexAssetTx(tx, assetID); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store: reindex asset: %w", err)
@@ -844,8 +879,14 @@ func assetWhereParts(f AssetFilter) ([]string, []any) {
 				WHERE assets_fts MATCH ?)`)
 			args = append(args, match)
 		} else {
-			where = append(where, "a.original_file_name LIKE ?")
-			args = append(args, "%"+q+"%")
+			// Nothing in the query survived the tokenizer — it is punctuation or
+			// emoji only — so there is no prefix to match and the honest answer
+			// is "no rows". Falling back to `original_file_name LIKE '%…%'`
+			// turned that into an unindexed scan of every asset the owner has
+			// (221k rows on the live library) for a match only a punctuation
+			// sequence in a filename could produce, and it never agrees with
+			// what the FTS index says a name contains.
+			where = append(where, "1 = 0")
 		}
 	}
 	// Locked assets stay hidden from every "normal" browse query unless the
@@ -1281,6 +1322,45 @@ func (s *Store) updateExifFields(assetID string, desc *string, lat, lon *float64
 		return fmt.Errorf("store: update exif %q: %w", assetID, err)
 	}
 	return nil
+}
+
+// AssetRef is one asset's identity without its row: the id and the path the
+// original was stored at. Bulk operations that only need to name assets and
+// their files use it instead of a full Asset, whose EXIF is a second row and a
+// second query per asset.
+type AssetRef struct {
+	ID           string
+	OriginalPath string
+}
+
+// ListTrashedAssetRefs returns up to limit of the owner's trashed assets as
+// refs, oldest deletion first.
+//
+// Emptying or restoring a trash that holds tens of thousands of assets read the
+// whole set through QueryAssets, which loads a full Asset per row and then
+// attaches EXIF for all of them: hundreds of megabytes of structs to learn a
+// handful of paths. Bounded batches keep the caller's working set flat, and the
+// limit is the batch size rather than a truncation point.
+func (s *Store) ListTrashedAssetRefs(ownerID string, limit int) ([]AssetRef, error) {
+	if limit <= 0 || limit > 5000 {
+		limit = 500
+	}
+	rows, err := s.reader().Query(`SELECT id, original_path FROM assets
+		WHERE owner_id = ? AND deleted_at IS NOT NULL
+		ORDER BY deleted_at ASC, id ASC LIMIT ?`, ownerID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("store: list trashed asset refs: %w", err)
+	}
+	defer rows.Close()
+	out := make([]AssetRef, 0, limit)
+	for rows.Next() {
+		var ref AssetRef
+		if err := rows.Scan(&ref.ID, &ref.OriginalPath); err != nil {
+			return nil, fmt.Errorf("store: scan trashed asset ref: %w", err)
+		}
+		out = append(out, ref)
+	}
+	return out, rows.Err()
 }
 
 // TrashAssets soft-deletes assets so clients can restore them.

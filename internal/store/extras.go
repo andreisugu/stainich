@@ -49,6 +49,11 @@ func (s *Store) ListLargeAssets(ownerID string, minBytes int64, limit int) ([]As
 }
 
 // ListAlbumMapMarkers returns the geotagged assets of one album.
+//
+// Locked assets are excluded: the map answers "where was this album shot" for
+// the album view, and a locked photo's coordinates stay out of it even though
+// its album_assets row is intact (the locked folder keeps its memberships so
+// unlocking restores them). GetMapMarkers carries the same clause.
 func (s *Store) ListAlbumMapMarkers(ownerID, albumID string) ([]MapMarker, error) {
 	album, _, _, err := s.GetAlbum(albumID, false)
 	if err != nil {
@@ -62,6 +67,7 @@ func (s *Store) ListAlbumMapMarkers(ownerID, albumID string) ([]MapMarker, error
 		JOIN assets a ON a.id = aa.asset_id
 		JOIN asset_exif x ON x.asset_id = a.id
 		WHERE aa.album_id = ? AND a.deleted_at IS NULL
+		  AND a.visibility <> 'locked'
 		  AND x.latitude IS NOT NULL AND x.longitude IS NOT NULL
 		ORDER BY a.file_created_at DESC, a.id`, albumID)
 	if err != nil {
@@ -80,9 +86,14 @@ func (s *Store) ListAlbumMapMarkers(ownerID, albumID string) ([]MapMarker, error
 }
 
 // CalendarHeatmap counts the owner's assets per UTC day inside a window.
+//
+// Locked assets are excluded so the heatmap's counts agree with every other
+// browse surface: the grid shows how busy the library is, and a locked photo
+// must not add a day to it.
 func (s *Store) CalendarHeatmap(ownerID string, from, to time.Time) (map[string]int, error) {
 	rows, err := s.reader().Query(`SELECT substr(file_created_at, 1, 10) AS day, count(*)
 		FROM assets WHERE owner_id = ? AND deleted_at IS NULL
+		  AND visibility <> 'locked'
 		  AND file_created_at >= ? AND file_created_at < ?
 		GROUP BY day`, ownerID, ts(from), ts(to))
 	if err != nil {
@@ -141,31 +152,80 @@ func (s *Store) SetQueuePaused(jobType string, paused bool) error {
 	if paused {
 		value = "1"
 	}
-	return s.SetMeta(queuePausePrefix+jobType, value)
+	if err := s.SetMeta(queuePausePrefix+jobType, value); err != nil {
+		return err
+	}
+	// The cached answer is what ClaimJobs reads, so the write has to drop it
+	// here rather than leave a stale pause in force for the process lifetime.
+	s.invalidatePausedNames()
+	return nil
 }
 
 // QueuePausedNames returns the job types that are paused right now.
+//
+// The answer changes only when an admin toggles a queue, so it is loaded once
+// and kept in memory (see pausedNames); a plain LIKE over meta re-read the
+// table on every claim call, and ClaimJobs runs on every worker wakeup. GLOB
+// is used for the load itself: the pattern is a prefix, so it is answered by a
+// range scan of the primary key instead of a scan of the whole table.
 func (s *Store) QueuePausedNames() []string {
-	rows, err := s.reader().Query(`SELECT "key" FROM meta WHERE "key" LIKE ? AND value = '1'`,
-		queuePausePrefix+"%")
+	s.pausedMu.RLock()
+	loaded, names := s.pausedLoaded, s.pausedNames
+	s.pausedMu.RUnlock()
+	if loaded {
+		return names
+	}
+	return s.loadPausedNames()
+}
+
+// loadPausedNames fills the paused set once. The lock is taken for the whole
+// load so concurrent claimers wait for one read rather than all issuing their
+// own.
+func (s *Store) loadPausedNames() []string {
+	s.pausedMu.Lock()
+	defer s.pausedMu.Unlock()
+	if s.pausedLoaded {
+		return s.pausedNames
+	}
+	names := make([]string, 0, 4)
+	rows, err := s.reader().Query(`SELECT "key" FROM meta WHERE "key" GLOB ? AND value = '1'`,
+		queuePausePrefix+"*")
 	if err != nil {
-		return nil
+		// An unreadable meta table must not look like "nothing is paused": the
+		// next call retries instead of caching a wrong answer.
+		return names
 	}
 	defer rows.Close()
-	out := make([]string, 0, 4)
 	for rows.Next() {
 		var key string
 		if rows.Scan(&key) == nil {
-			out = append(out, strings.TrimPrefix(key, queuePausePrefix))
+			names = append(names, strings.TrimPrefix(key, queuePausePrefix))
 		}
 	}
-	return out
+	if err := rows.Err(); err != nil {
+		return names
+	}
+	s.pausedNames = names
+	s.pausedLoaded = true
+	return s.pausedNames
+}
+
+// invalidatePausedNames drops the cached set so the next read reloads it.
+func (s *Store) invalidatePausedNames() {
+	s.pausedMu.Lock()
+	s.pausedLoaded = false
+	s.pausedNames = nil
+	s.pausedMu.Unlock()
 }
 
 // IsQueuePaused reports one queue's pause state.
 func (s *Store) IsQueuePaused(jobType string) bool {
-	value, err := s.GetMeta(queuePausePrefix + jobType)
-	return err == nil && value == "1"
+	for _, name := range s.QueuePausedNames() {
+		if name == jobType {
+			return true
+		}
+	}
+	return false
 }
 
 // add records one status count. The single-type and the grouped counts share
