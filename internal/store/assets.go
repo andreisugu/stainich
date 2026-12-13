@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"strings"
 	"time"
 	"unicode"
@@ -887,15 +888,30 @@ func ftsMatchQuery(q string) string {
 // RandomAsset draws one asset at random from the filtered set. It backs Immich's
 // POST /search/random, the app's shuffle action, so it must honour the same
 // filters as a normal search while returning exactly one row.
+//
+// ORDER BY RANDOM() sorted the whole library — 221k rows and their file dates —
+// to keep one: a measured half second of wasted CPU per shuffle. A count plus a
+// random offset into the same ordering in the index answers it in two short
+// index walks instead.
 func (s *Store) RandomAsset(f AssetFilter) (*Asset, error) {
-	whereSQL, args := assetWhere(f)
-	if whereSQL == "" {
-		whereSQL = " WHERE a.deleted_at IS NULL"
-	} else {
-		whereSQL += " AND a.deleted_at IS NULL"
+	if f.IsTrashed == nil {
+		notTrashed := false
+		f.IsTrashed = &notTrashed
 	}
-	q := `SELECT ` + assetSelectColumns + ` FROM assets a` + whereSQL + ` ORDER BY RANDOM() LIMIT 1`
-	asset, err := scanAsset(s.reader().QueryRow(q, args...))
+	total, err := s.CountAssets(f)
+	if err != nil {
+		return nil, err
+	}
+	if total <= 0 {
+		return nil, ErrNotFound
+	}
+	asset, err := s.randomAssetAt(f, rand.IntN(total))
+	if errors.Is(err, sql.ErrNoRows) {
+		// The count and the fetch are two statements, so a concurrent delete can
+		// shrink the set under the offset. One retry from the top of the range
+		// is enough for a shuffle; a second miss means the set is empty.
+		asset, err = s.randomAssetAt(f, 0)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -909,26 +925,64 @@ func (s *Store) RandomAsset(f AssetFilter) (*Asset, error) {
 	return &batch[0], nil
 }
 
+// randomAssetAt fetches the single asset at offset in the filter's own order, so
+// the row is the same one ORDER BY ... LIMIT 1 OFFSET would return and SQLite can
+// stop at the last key it needs instead of sorting.
+func (s *Store) randomAssetAt(f AssetFilter, offset int) (*Asset, error) {
+	q, args := randomAssetQuery(f, offset)
+	return scanAsset(s.reader().QueryRow(q, args...))
+}
+
+// randomAssetQuery builds the offset fetch; the plan test explains it directly.
+func randomAssetQuery(f AssetFilter, offset int) (string, []any) {
+	if f.PersonID != "" {
+		personWhere, personArgs := personAssetWhere(f)
+		q := `SELECT DISTINCT ` + assetSelectColumns + personAssetFrom + personWhere +
+			` ORDER BY a.file_created_at DESC, a.id DESC LIMIT 1 OFFSET ?`
+		return q, append(append([]any{}, personArgs...), offset)
+	}
+	whereSQL, args := assetWhere(f)
+	q := `SELECT ` + assetSelectColumns + ` FROM assets a` + whereSQL +
+		` ORDER BY a.file_created_at DESC, a.id DESC LIMIT 1 OFFSET ?`
+	return q, append(append([]any{}, args...), offset)
+}
+
+// CountAssets returns how many assets match f, without materialising a page.
+//
+// One statement, no EXIF round trip: a caller that only needs the total (search
+// statistics, a pagination footer) must not pay for the rows. A person search is
+// counted from their faces with every other filter applied — it used to count a
+// hardcoded pair of clauses and ignore the rest, and one of those clauses had an
+// unterminated string literal, so every person count failed with a syntax error.
+func (s *Store) CountAssets(f AssetFilter) (int, error) {
+	var total int
+	if f.PersonID != "" {
+		personWhere, personArgs := personAssetWhere(f)
+		if err := s.reader().QueryRow(`SELECT COUNT(DISTINCT af.asset_id)`+personAssetFrom+personWhere,
+			personArgs...).Scan(&total); err != nil {
+			return 0, fmt.Errorf("store: count person assets: %w", err)
+		}
+		return total, nil
+	}
+	whereSQL, args := assetWhere(f)
+	if err := s.reader().QueryRow(`SELECT COUNT(*) FROM assets a`+whereSQL, args...).Scan(&total); err != nil {
+		return 0, fmt.Errorf("store: count assets: %w", err)
+	}
+	return total, nil
+}
+
 // QueryAssets runs a filtered, paginated asset search. It returns the page and
 // the unpaginated total.
 func (s *Store) QueryAssets(f AssetFilter) ([]Asset, int, error) {
 	whereSQL, args := assetWhere(f)
 	var total int
-	if f.SkipCount {
+	if !f.SkipCount {
 		// The caller only wants the page; counting first costs more than the
 		// page itself when the filter has to materialise an id set.
-	} else if f.PersonID != "" {
-		// Driven from the person's faces, with every other filter applied: this
-		// used to count a hardcoded pair of clauses and ignore the rest, and the
-		// clause it hardcoded had an unterminated string literal, so the whole
-		// count failed with a syntax error on every person search.
-		personWhere, personArgs := personAssetWhere(f)
-		if err := s.reader().QueryRow(`SELECT COUNT(DISTINCT af.asset_id)`+personAssetFrom+personWhere,
-			personArgs...).Scan(&total); err != nil {
-			return nil, 0, fmt.Errorf("store: count person assets: %w", err)
+		var err error
+		if total, err = s.CountAssets(f); err != nil {
+			return nil, 0, err
 		}
-	} else if err := s.reader().QueryRow(`SELECT COUNT(*) FROM assets a`+whereSQL, args...).Scan(&total); err != nil {
-		return nil, 0, fmt.Errorf("store: count assets: %w", err)
 	}
 	dir := orderDirection(f.Order)
 	limit := -1
@@ -1367,6 +1421,116 @@ func (s *Store) GetTimeBucketAssets(ownerID, timeBucket, albumID string, isFav, 
 	return assets, nil
 }
 
+// TimeBucketRow is the slim projection the timeline bucket page renders: fifteen
+// columns, no EXIF struct.
+type TimeBucketRow struct {
+	ID               string
+	OwnerID          string
+	Type             string
+	Thumbhash        string
+	FileCreatedAt    time.Time
+	DurationMs       *int64
+	Width            *int
+	Height           *int
+	IsFavorite       bool
+	Visibility       string
+	LivePhotoVideoID *string
+	IsTrashed        bool
+	City             string
+	Country          string
+	ProjectionType   string
+}
+
+// GetTimeBucketRows returns one monthly bucket's assets in the shape the
+// timeline page needs, in a single statement.
+//
+// GetTimeBucketAssets decodes thirty asset columns and then runs a second,
+// chunked EXIF query to build 27-column *AssetExif structs, so a 500-asset month
+// cost sixteen round trips and thousands of fields nobody read. The LEFT JOIN
+// here carries only the three EXIF columns the page returns.
+func (s *Store) GetTimeBucketRows(ownerID, timeBucket, albumID string, isFav, isTrashed *bool, visibility, order string) ([]TimeBucketRow, error) {
+	start, err := parseBucket(timeBucket)
+	if err != nil {
+		return nil, err
+	}
+	filter, args := assetWhere(AssetFilter{
+		OwnerID:    ownerID,
+		AlbumID:    albumID,
+		IsFavorite: isFav,
+		IsTrashed:  isTrashed,
+		Visibility: visibility,
+	})
+	and := " WHERE "
+	if filter != "" {
+		and = " AND "
+	}
+	filter += and + "a.file_created_at >= ? AND a.file_created_at < ?"
+	args = append(args, ts(start), ts(start.AddDate(0, 1, 0)))
+	dir := orderDirection(order)
+	q := `SELECT a.id, a.owner_id, a.type, a.thumbhash, a.file_created_at,
+			a.duration_ms, a.width, a.height, a.is_favorite, a.visibility,
+			a.live_photo_video_id, a.deleted_at, e.city, e.country, e.projection_type
+		FROM assets a LEFT JOIN asset_exif e ON e.asset_id = a.id` + filter +
+		` ORDER BY a.file_created_at ` + dir + `, a.id ` + dir
+	rows, err := s.reader().Query(q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: time bucket rows: %w", err)
+	}
+	out := make([]TimeBucketRow, 0, 64)
+	for rows.Next() {
+		var (
+			r          TimeBucketRow
+			created    string
+			durationMs sql.NullInt64
+			width      sql.NullInt64
+			height     sql.NullInt64
+			isFavorite int
+			livePhoto  sql.NullString
+			deletedAt  sql.NullString
+			city       sql.NullString
+			country    sql.NullString
+			projection sql.NullString
+		)
+		if err := rows.Scan(&r.ID, &r.OwnerID, &r.Type, &r.Thumbhash, &created,
+			&durationMs, &width, &height, &isFavorite, &r.Visibility,
+			&livePhoto, &deletedAt, &city, &country, &projection); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: time bucket rows: %w", err)
+		}
+		if r.FileCreatedAt, err = parseTime(created); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if durationMs.Valid {
+			v := durationMs.Int64
+			r.DurationMs = &v
+		}
+		if width.Valid {
+			v := int(width.Int64)
+			r.Width = &v
+		}
+		if height.Valid {
+			v := int(height.Int64)
+			r.Height = &v
+		}
+		r.IsFavorite = i2b(isFavorite)
+		r.LivePhotoVideoID = strPtr(livePhoto)
+		r.IsTrashed = deletedAt.Valid
+		r.City = city.String
+		r.Country = country.String
+		r.ProjectionType = projection.String
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("store: time bucket rows: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("store: time bucket rows: %w", err)
+	}
+	return out, nil
+}
+
 func parseBucket(bucket string) (time.Time, error) {
 	bucket = strings.TrimSpace(bucket)
 	if bucket == "" {
@@ -1383,21 +1547,19 @@ func parseBucket(bucket string) (time.Time, error) {
 }
 
 // GetMapMarkers returns assets with GPS coordinates.
+//
+// The pin set is the geotagged slice of the library, so the scan starts there:
+// idx_asset_exif_geo covers the coordinate columns, and the CROSS JOIN pins that
+// loop order the way GetDistinctCities pins it. Probing assets from
+// idx_assets_id_owner_vis then needs no table page at all when no favourite
+// filter is set. A favourites map is the other way round — a tiny set of ids — so
+// it drives from assets.
+//
+// Locked assets are excluded here as they are in every other browse query; the
+// map used to omit that clause and pin the locked folder's GPS positions.
 func (s *Store) GetMapMarkers(ownerID string, isFav *bool) ([]MapMarker, error) {
-	where := []string{"a.deleted_at IS NULL", "e.latitude IS NOT NULL", "e.longitude IS NOT NULL"}
-	args := make([]any, 0, 3)
-	if ownerID != "" {
-		where = append(where, "a.owner_id = ?")
-		args = append(args, ownerID)
-	}
-	if isFav != nil {
-		where = append(where, "a.is_favorite = ?")
-		args = append(args, b2i(*isFav))
-	}
-	rows, err := s.reader().Query(`SELECT a.id, e.latitude, e.longitude, e.city, e.state, e.country
-		FROM assets a JOIN asset_exif e ON e.asset_id = a.id
-		WHERE `+strings.Join(where, " AND ")+`
-		ORDER BY a.file_created_at DESC`, args...)
+	q, args := mapMarkersQuery(ownerID, isFav)
+	rows, err := s.reader().Query(q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: map markers: %w", err)
 	}
@@ -1418,6 +1580,33 @@ func (s *Store) GetMapMarkers(ownerID string, isFav *bool) ([]MapMarker, error) 
 		return nil, fmt.Errorf("store: map markers: %w", err)
 	}
 	return markers, nil
+}
+
+// mapMarkersQuery builds the marker query so the plan test can explain the exact
+// statement the map runs.
+func mapMarkersQuery(ownerID string, isFav *bool) (string, []any) {
+	from := ` FROM asset_exif e CROSS JOIN assets a ON a.id = e.asset_id`
+	if isFav != nil && *isFav && ownerID != "" {
+		from = ` FROM assets a JOIN asset_exif e ON e.asset_id = a.id`
+	}
+	where := []string{
+		"a.deleted_at IS NULL",
+		"a.visibility <> 'locked'",
+		"e.latitude IS NOT NULL",
+		"e.longitude IS NOT NULL",
+	}
+	args := make([]any, 0, 3)
+	if ownerID != "" {
+		where = append(where, "a.owner_id = ?")
+		args = append(args, ownerID)
+	}
+	if isFav != nil {
+		where = append(where, "a.is_favorite = ?")
+		args = append(args, b2i(*isFav))
+	}
+	q := `SELECT a.id, e.latitude, e.longitude, e.city, e.state, e.country` + from +
+		` WHERE ` + strings.Join(where, " AND ") + ` ORDER BY a.file_created_at DESC`
+	return q, args
 }
 
 // GetDistinctCities returns one synthetic asset per city grouping. Its ID is
@@ -1463,6 +1652,94 @@ func (s *Store) GetDistinctCities(ownerID string) ([]Asset, error) {
 		return nil, fmt.Errorf("store: distinct cities: %w", err)
 	}
 	return cities, nil
+}
+
+// SearchSuggestions returns the distinct place and camera names a search box can
+// offer for a partially typed needle.
+//
+// The cheap form of this question was QueryAssets with Size 0, which built a page
+// of 500 Asset structs and loaded 500 AssetExif structs to read three string
+// fields from each. Two small queries answer it instead: the city counts come
+// from asset_exif's city column, the camera names from the 500 most recent live
+// assets. Locked and trashed assets contribute nothing, as in every browse query.
+func (s *Store) SearchSuggestions(ownerID, needle string, limit int) ([]string, error) {
+	needle = strings.ToLower(strings.TrimSpace(needle))
+	seen := make(map[string]bool, 32)
+	out := make([]string, 0, 32)
+	add := func(values ...string) bool {
+		for _, v := range values {
+			v = strings.TrimSpace(v)
+			if v == "" || seen[v] {
+				continue
+			}
+			if needle != "" && !strings.Contains(strings.ToLower(v), needle) {
+				continue
+			}
+			seen[v] = true
+			out = append(out, v)
+			if limit > 0 && len(out) >= limit {
+				return true
+			}
+		}
+		return false
+	}
+
+	rows, err := s.reader().Query(`SELECT e.city
+		FROM asset_exif e CROSS JOIN assets a ON a.id = e.asset_id
+		WHERE e.city <> '' AND a.owner_id = ? AND a.deleted_at IS NULL
+		  AND a.visibility <> 'locked'
+		GROUP BY e.city
+		ORDER BY COUNT(*) DESC, e.city ASC`, ownerID)
+	if err != nil {
+		return nil, fmt.Errorf("store: search suggestions city: %w", err)
+	}
+	full := false
+	for rows.Next() {
+		var city string
+		if err := rows.Scan(&city); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: search suggestions city: %w", err)
+		}
+		if add(city) {
+			full = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("store: search suggestions city: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("store: search suggestions city: %w", err)
+	}
+	if full {
+		return out, nil
+	}
+
+	rows, err = s.reader().Query(`SELECT e.make, e.model, e.city
+		FROM assets a JOIN asset_exif e ON e.asset_id = a.id
+		WHERE a.owner_id = ? AND a.deleted_at IS NULL AND a.visibility <> 'locked'
+		ORDER BY a.file_created_at DESC, a.id DESC LIMIT 500`, ownerID)
+	if err != nil {
+		return nil, fmt.Errorf("store: search suggestions camera: %w", err)
+	}
+	for rows.Next() {
+		var make, model, city string
+		if err := rows.Scan(&make, &model, &city); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: search suggestions camera: %w", err)
+		}
+		if add(make, model, city) {
+			break
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("store: search suggestions camera: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("store: search suggestions camera: %w", err)
+	}
+	return out, nil
 }
 
 // PathSizesInDir returns the stored size of every asset whose original_path is

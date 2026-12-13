@@ -320,11 +320,22 @@ func (s *Store) ListAlbumAssetsAfter(userID, afterUpdateID string, limit int) ([
 	return out, nil
 }
 
+// listPeopleAfterSQL pages an owner's changed people. idx_people_owner_update
+// serves the owner and the cursor order in one range; idx_people_update alone
+// would walk every other owner's rows first.
+var listPeopleAfterSQL = `SELECT ` + personSelectColumns + ` FROM people p
+	WHERE p.owner_id = ? AND p.update_id > ?
+	ORDER BY p.update_id ASC LIMIT ?`
+
 // ListPeopleAfter streams an owner's changed people.
 func (s *Store) ListPeopleAfter(ownerID, afterUpdateID string) ([]Person, error) {
-	rows, err := s.reader().Query(`SELECT `+personSelectColumns+` FROM people p
-		WHERE p.owner_id = ? AND p.update_id > ?
-		ORDER BY p.update_id ASC`, ownerID, afterUpdateID)
+	return s.ListPeopleAfterLimit(ownerID, afterUpdateID, 0)
+}
+
+// ListPeopleAfterLimit pages an owner's changed people. A limit of zero or less
+// means no limit.
+func (s *Store) ListPeopleAfterLimit(ownerID, afterUpdateID string, limit int) ([]Person, error) {
+	rows, err := s.reader().Query(listPeopleAfterSQL, ownerID, afterUpdateID, limitOrAll(limit))
 	if err != nil {
 		return nil, fmt.Errorf("store: list people after: %w", err)
 	}
@@ -416,14 +427,20 @@ func (s *Store) ListSyncDeletesAfter(ownerID, entityType, afterUpdateID string) 
 	return out, nil
 }
 
+// memoriesOnThisDaySQL is the MemoriesV1 lookup. The month and day are cut out
+// of the stored UTC string rather than derived per row with strftime():
+// substr(file_created_at, 6, 5) is the same "MM-DD", and
+// idx_assets_owner_vis_del_mmdd is an expression index on exactly that text, so
+// the home screen reads one small range instead of scanning the library.
+var memoriesOnThisDaySQL = `SELECT ` + assetSelectColumns + ` FROM assets a
+	WHERE a.owner_id = ? AND a.visibility = 'timeline' AND a.deleted_at IS NULL
+	  AND substr(a.file_created_at, 6, 5) = ?
+	ORDER BY a.file_created_at DESC, a.id DESC LIMIT 100`
+
 // ListMemoriesOnThisDay returns "N years ago today" candidates for MemoriesV1.
 func (s *Store) ListMemoriesOnThisDay(ownerID string, month, day int) ([]Asset, error) {
-	rows, err := s.reader().Query(`SELECT `+assetSelectColumns+` FROM assets a
-		WHERE a.owner_id = ? AND a.deleted_at IS NULL AND a.visibility = 'timeline'
-		  AND CAST(strftime('%m', a.file_created_at) AS INTEGER) = ?
-		  AND CAST(strftime('%d', a.file_created_at) AS INTEGER) = ?
-		ORDER BY a.file_created_at DESC, a.id DESC LIMIT 100`,
-		ownerID, month, day)
+	mmdd := fmt.Sprintf("%02d-%02d", month, day)
+	rows, err := s.reader().Query(memoriesOnThisDaySQL, ownerID, mmdd)
 	if err != nil {
 		return nil, fmt.Errorf("store: memories on this day: %w", err)
 	}

@@ -479,6 +479,11 @@ var schemaStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_assets_device ON assets(owner_id, device_id)`,
 	`DROP INDEX IF EXISTS idx_assets_timeline_bucket`,
 	`CREATE INDEX IF NOT EXISTS idx_assets_timeline_month ON assets(owner_id, visibility, deleted_at, substr(file_created_at, 1, 7))`,
+	// MemoriesV1 asks for one calendar day across every year. strftime() on all
+	// 221k rows had no index to help it; the month-day substring is fixed width
+	// ("MM-DD" at offset 6 of the UTC layout), so an expression index answers the
+	// same question and carries the sort columns behind it.
+	`CREATE INDEX IF NOT EXISTS idx_assets_owner_vis_del_mmdd ON assets(owner_id, visibility, deleted_at, substr(file_created_at, 6, 5), file_created_at DESC, id DESC)`,
 	`CREATE INDEX IF NOT EXISTS idx_assets_path_size ON assets(original_path, size_bytes)`,
 	// Place browsing starts from the handful of rows that carry a city and asks
 	// only for ownership, so the probe from asset_exif never has to open a
@@ -528,6 +533,12 @@ var schemaStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_asset_exif_update ON asset_exif(update_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_asset_exif_city ON asset_exif(city)`,
 	`CREATE INDEX IF NOT EXISTS idx_asset_exif_country ON asset_exif(country)`,
+	// The map pins the geotagged slice of the library, about 6% of the rows. A
+	// partial index on just those rows serves the whole marker query from the
+	// index: coordinates, the three place columns and the asset id are all here,
+	// so the map never opens a table page for either table. See GetMapMarkers.
+	`CREATE INDEX IF NOT EXISTS idx_asset_exif_geo ON asset_exif(asset_id, latitude, longitude, city, state, country)
+		WHERE latitude IS NOT NULL AND longitude IS NOT NULL`,
 	`CREATE TABLE IF NOT EXISTS albums (
 		id                  TEXT PRIMARY KEY,
 		owner_id            TEXT NOT NULL,
@@ -582,6 +593,10 @@ var schemaStatements = []string{
 	// (owner, hidden, name, id), so one index serves the count and the page.
 	`CREATE INDEX IF NOT EXISTS idx_people_owner_hidden_name ON people(owner_id, is_hidden, name, id)`,
 	`CREATE INDEX IF NOT EXISTS idx_people_update ON people(update_id)`,
+	// The sync stream reads an owner's people in update_id order, one page at a
+	// time. idx_people_update cannot serve it: that index has no owner, so the
+	// stream would re-read every other owner's rows before reaching this one.
+	`CREATE INDEX IF NOT EXISTS idx_people_owner_update ON people(owner_id, update_id)`,
 	`CREATE TABLE IF NOT EXISTS asset_faces (
 		id              TEXT PRIMARY KEY,
 		asset_id        TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,

@@ -100,16 +100,39 @@ func decodeInt8(b []byte) []int8 {
 }
 
 // dotInt8 accumulates in int32: 512 terms of at most 127² stays far inside it.
+//
+// This is the inner loop of a search that scores thousands of vectors per query,
+// so it is unrolled eight wide into four independent accumulators: four chains of
+// dependent adds let the CPU overlap them instead of waiting on one, and the
+// fixed-length slice inside the loop removes the per-element bounds checks the
+// compiler would otherwise emit for eight different indexes.
 func dotInt8(a, b []int8) int32 {
 	n := len(a)
 	if len(b) < n {
 		n = len(b)
 	}
-	var sum int32
-	for i := 0; i < n; i++ {
-		sum += int32(a[i]) * int32(b[i])
+	if n == 0 {
+		return 0
 	}
-	return sum
+	a = a[:n]
+	b = b[:n]
+	var s0, s1, s2, s3 int32
+	i := 0
+	for ; i+8 <= n; i += 8 {
+		// Slicing to a fixed length inside the loop is what removes the bounds
+		// checks: the compiler can prove i+8 <= n here, so the eight constant
+		// indexes below are in range without a compare each.
+		aa := a[i : i+8 : i+8]
+		bb := b[i : i+8 : i+8]
+		s0 += int32(aa[0])*int32(bb[0]) + int32(aa[4])*int32(bb[4])
+		s1 += int32(aa[1])*int32(bb[1]) + int32(aa[5])*int32(bb[5])
+		s2 += int32(aa[2])*int32(bb[2]) + int32(aa[6])*int32(bb[6])
+		s3 += int32(aa[3])*int32(bb[3]) + int32(aa[7])*int32(bb[7])
+	}
+	for ; i < n; i++ {
+		s0 += int32(a[i]) * int32(b[i])
+	}
+	return s0 + s1 + s2 + s3
 }
 
 type clipCandidate struct {
