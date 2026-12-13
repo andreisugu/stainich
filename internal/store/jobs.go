@@ -143,16 +143,8 @@ func (s *Store) ClaimJobs(workerID string, types []string, limit, leaseSeconds i
 	// inside a writer transaction that starved the whole server. Each half uses
 	// an index of its own instead.
 	out := make([]Job, 0, limit)
-	claim := func(where string, queryArgs []any) error {
-		rows, err := s.db.Query(`UPDATE jobs SET
-			status = 'claimed', claimed_by = ?, lease_id = ?, lease_until = ?,
-			attempts = attempts + 1, updated_at = ?
-			WHERE id IN (
-				SELECT id FROM jobs WHERE `+where+typeFilter+`
-				ORDER BY created_at ASC
-				LIMIT ?
-			)
-			RETURNING id, type, asset_id, status, claimed_by, lease_id, lease_until, attempts, payload`,
+	claim := func(from string, queryArgs []any) error {
+		rows, err := s.db.Query(claimJobsSQL(from, typeFilter),
 			append(append(append([]any{}, setArgs...), queryArgs...),
 				append(typeArgs, limit-len(out))...)...)
 		if err != nil {
@@ -169,15 +161,51 @@ func (s *Store) ClaimJobs(workerID string, types []string, limit, leaseSeconds i
 		}
 		return rows.Err()
 	}
-	if err := claim("status = 'queued'", nil); err != nil {
+	queuedFrom := claimJobsQueuedFrom
+	if len(types) == 0 {
+		queuedFrom = claimJobsQueuedAnyTypeFrom
+	}
+	if err := claim(queuedFrom, nil); err != nil {
 		return nil, fmt.Errorf("store: claim jobs: %w", err)
 	}
 	if len(out) < limit {
-		if err := claim("status = 'claimed' AND lease_until < ?", []any{ts(now)}); err != nil {
+		if err := claim(claimJobsExpiredFrom, []any{ts(now)}); err != nil {
 			return nil, fmt.Errorf("store: claim jobs: %w", err)
 		}
 	}
 	return out, nil
+}
+
+// The two halves of a claim, each written as the FROM clause of its subquery.
+// Naming them here is what lets the plan test explain the exact statement the
+// workers run.
+const (
+	claimJobsQueuedFrom = "jobs WHERE status = 'queued'"
+	// Without a type list, nothing narrows the queue but its status, and
+	// idx_jobs_claim then walks every queued row and sorts it into created_at
+	// order — 54,894 of them on the first live library, inside the writer
+	// transaction that starves the whole server. idx_jobs_queued is
+	// (created_at) WHERE status='queued': the page arrives in claim order and the
+	// LIMIT stops the walk.
+	claimJobsQueuedAnyTypeFrom = "jobs INDEXED BY idx_jobs_queued WHERE status = 'queued'"
+	claimJobsExpiredFrom       = "jobs WHERE status = 'claimed' AND lease_until < ?"
+)
+
+// claimJobsSQL is the one UPDATE ... RETURNING that leases jobs, as a function of
+// the half being claimed and the queue filter. It has to stay a single statement
+// so two workers can never claim the same row, and every half resolves its rows
+// through an index: the primary key probes the id, and status plus the type or
+// the lease answers the subquery.
+func claimJobsSQL(from, typeFilter string) string {
+	return `UPDATE jobs SET
+			status = 'claimed', claimed_by = ?, lease_id = ?, lease_until = ?,
+			attempts = attempts + 1, updated_at = ?
+			WHERE id IN (
+				SELECT id FROM ` + from + typeFilter + `
+				ORDER BY created_at ASC
+				LIMIT ?
+			)
+			RETURNING id, type, asset_id, status, claimed_by, lease_id, lease_until, attempts, payload`
 }
 
 // GetJob returns a single job by id.

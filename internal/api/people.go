@@ -410,6 +410,18 @@ func (h *Handler) handlePersonThumbnail(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
+	// The crop is cut from the cached tile, and an upload no longer decodes the
+	// original, so a photo nobody has opened in the grid has no tile yet.
+	// Rendering it here costs exactly the decode the uncropped fallback would
+	// have paid a few lines below, and it keeps the avatar cropped instead of
+	// answering the person URL with a full tile the client then keeps for a day.
+	if h.thumbs != nil && asset.Type == "IMAGE" {
+		if _, ok := h.thumbs.Exists(asset.ID, "thumbnail"); !ok {
+			unlock := w5LockThumb(asset.ID + ":thumbnail")
+			_, _ = h.w5RenderImageThumb(r.Context(), asset, "thumbnail")
+			unlock()
+		}
+	}
 	if crop := h.w5FaceCrop(asset.ID, face); len(crop) > 0 {
 		if h.thumbs != nil {
 			if file, cacheErr := h.w5CacheFaceCrop(face.ID, crop); cacheErr == nil {

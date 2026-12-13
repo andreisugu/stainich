@@ -2,9 +2,9 @@ package api
 
 // Perceptual dedupe, end to end through the HTTP API: two uploads of the same
 // picture at different JPEG qualities have different checksums, so nothing but a
-// perceptual screen can call them duplicates. The upload path hashes each cached
-// thumbnail, the grouping run stores the group, GET /duplicates lists it, and
-// resolving it clears it.
+// perceptual screen can call them duplicates. Rendering a tile hashes it, the
+// grouping run stores the group, GET /duplicates lists it, and resolving it
+// clears it.
 
 import (
 	"bytes"
@@ -112,6 +112,21 @@ func dedupUpload(t *testing.T, srvURL, token, name string, at time.Time, data []
 	return w5StringField(t, w5DecodeMap(t, body), "id")
 }
 
+// dedupRenderTiles asks for each asset's tile, which is where the perceptual
+// hash is recorded now that an upload no longer decodes the original: the
+// upload answers immediately and the grid then asks for the tile it displays.
+// A test that wants hashes has to take the same two steps the app takes.
+func dedupRenderTiles(t *testing.T, srvURL, token string, ids ...string) {
+	t.Helper()
+	for _, id := range ids {
+		resp, body := w5Do(t, http.MethodGet, srvURL+"/api/assets/"+id+"/thumbnail", token, nil, nil)
+		w5RequireStatus(t, "tile "+id, resp, http.StatusOK)
+		if len(body) < 2 || body[0] != 0xFF || body[1] != 0xD8 {
+			t.Fatalf("tile of %s is not a JPEG: %d bytes", id, len(body))
+		}
+	}
+}
+
 // TestPerceptualDuplicatesThroughTheAPI is the whole feature in one pass: upload
 // two qualities of one picture, group them, list them, and resolve them away.
 func TestPerceptualDuplicatesThroughTheAPI(t *testing.T) {
@@ -129,12 +144,14 @@ func TestPerceptualDuplicatesThroughTheAPI(t *testing.T) {
 	otherID := dedupUpload(t, srv.URL, token, "dedupe-other.jpg", now,
 		dedupAPIJPEG(t, dedupAPIPicture(t, 320, 240, 77), 92))
 
-	// Both copies were hashed on upload, from the cached thumbnail, so nothing is
-	// left for a backfill to do and the grouping run has something to compare.
+	// Every tile was rendered, and rendering it is what hashes the asset: the
+	// pixels are on disk and no original is read. Nothing is left for a backfill
+	// to do and the grouping run has something to compare.
+	dedupRenderTiles(t, srv.URL, token, originalID, copyID, otherID)
 	if unhashed, err := st.ListUnhashedAssetIDs(userID, "", 100); err != nil {
 		t.Fatalf("ListUnhashedAssetIDs: %v", err)
 	} else if len(unhashed) != 0 {
-		t.Fatalf("uploads left %d assets unhashed, want every one hashed on upload: %v",
+		t.Fatalf("rendered tiles left %d assets unhashed, want every one hashed: %v",
 			len(unhashed), unhashed)
 	}
 
@@ -215,6 +232,7 @@ func TestKeepingBothDismissesTheGroup(t *testing.T) {
 		dedupAPIJPEG(t, picture, 90))
 	secondID := dedupUpload(t, srv.URL, token, "keepboth-b.jpg", now.Add(time.Minute),
 		dedupAPIJPEG(t, dedupAPIResize(t, picture, 140, 105), 60))
+	dedupRenderTiles(t, srv.URL, token, firstID, secondID)
 
 	if _, _, err := st.ComputeDuplicateGroups(userID, 0, 0); err != nil {
 		t.Fatalf("ComputeDuplicateGroups: %v", err)
@@ -270,6 +288,7 @@ func TestDeleteDuplicateGroupKeepsTheSuggestedCopy(t *testing.T) {
 		dedupAPIJPEG(t, dedupAPIResize(t, picture, 150, 113), 58))
 	bigID := dedupUpload(t, srv.URL, token, "group-big.jpg", now.Add(time.Minute),
 		dedupAPIJPEG(t, picture, 92))
+	dedupRenderTiles(t, srv.URL, token, smallID, bigID)
 
 	if _, _, err := st.ComputeDuplicateGroups(userID, 0, 0); err != nil {
 		t.Fatalf("ComputeDuplicateGroups: %v", err)

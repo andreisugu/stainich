@@ -290,31 +290,16 @@ func (h *Handler) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 		visibility = "timeline"
 	}
 
+	// The upload does not decode the image. ProbeHeader already answered width,
+	// height, orientation and the EXIF fields from the 64 KiB header in under a
+	// millisecond, and a full decode here would have to queue behind the single
+	// process-wide decode slot that the grid and the OCR workers share: a phone
+	// backing up four photos at once while a worker churned thumbnails under a
+	// CPU quota never reached its turn and the request timed out at 60 s. The
+	// first GET /api/assets/{id}/thumbnail renders, caches, and records the
+	// thumbhash, dimensions and perceptual hash instead.
 	assetID := store.NewUUIDv4()
 	width, height := meta.Width, meta.Height
-	thumbhash := ""
-	if meta.AssetType == "IMAGE" {
-		if _, err := tmp.Seek(0, io.SeekStart); err == nil {
-			// A phone backing up a first batch uploads four files at once, and
-			// four concurrent decodes are what pushed the service past its
-			// cgroup limit. Uploading shares the decode budget with the grid,
-			// and the slot is released even if the decoder panics: a leaked slot
-			// would stop every thumbnail in the process.
-			if release, ok := w5AcquireDecode(r.Context()); ok {
-				func() {
-					defer release()
-					_, th, origW, origH, genErr := h.thumbs.GenerateFromReader(tmp, assetID, "thumbnail", meta.Orientation)
-					if genErr != nil {
-						return
-					}
-					thumbhash = th
-					if origW > 0 && origH > 0 {
-						width, height = origW, origH
-					}
-				}()
-			}
-		}
-	}
 
 	dest := h.w5UploadPath(auth.User, filename, fileCreatedAt)
 	if h.refuseReadOnlyWrite(w, dest) {
@@ -340,7 +325,6 @@ func (h *Handler) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 		OriginalFileName: filename,
 		OriginalMimeType: meta.MimeType,
 		Checksum:         checksumB64,
-		Thumbhash:        thumbhash,
 		FileCreatedAt:    fileCreatedAt,
 		FileModifiedAt:   fileModifiedAt,
 		LocalDateTime:    fileCreatedAt,
@@ -410,9 +394,6 @@ func (h *Handler) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 	if err := h.st.UpsertAsset(asset); err != nil {
 		if existing, findErr := h.st.GetAssetByChecksum(auth.User.ID, checksumB64); findErr == nil && existing != nil {
 			_ = h.dav.DeleteFile(r.Context(), dest)
-			if thumbhash != "" {
-				_ = os.Remove(h.thumbs.PathFor(assetID, "thumbnail"))
-			}
 			writeJSON(w, http.StatusOK, map[string]any{
 				"id":     existing.ID,
 				"status": "duplicate",
@@ -420,9 +401,6 @@ func (h *Handler) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = h.dav.DeleteFile(r.Context(), dest)
-		if thumbhash != "" {
-			_ = os.Remove(h.thumbs.PathFor(assetID, "thumbnail"))
-		}
 		writeError(w, http.StatusInternalServerError, "could not save asset")
 		return
 	}
@@ -434,10 +412,6 @@ func (h *Handler) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 		_ = h.st.EnqueueJob("face", asset.ID)
 		_ = h.st.EnqueueJob("ocr", asset.ID)
 		_ = h.st.EnqueueJob("clip", asset.ID)
-		// The perceptual hash comes from the thumbnail rendered a few lines
-		// above, so near-duplicate detection covers a photo from the moment it
-		// arrives instead of waiting for a backfill to notice it.
-		h.recordAssetDHash(asset.OwnerID, asset.ID)
 	}
 
 	// Every other session of this owner learns the asset exists here. With no
@@ -1366,13 +1340,53 @@ func (h *Handler) w5ServeThumbnail(w http.ResponseWriter, r *http.Request, asset
 		return
 	}
 
-	if h.dav == nil || asset.OriginalPath == "" {
+	file, err := h.w5RenderImageThumb(r.Context(), asset, size)
+	switch {
+	case errors.Is(err, errThumbWholeFile):
+		// The phone can decode the original itself; spending 100MP of pixel
+		// memory here would only swap the box to death.
+		h.w5ServeStream(w, r, asset.OriginalPath, asset.OriginalMimeType)
+		return
+	case errors.Is(err, errThumbNoOriginal):
 		writeError(w, http.StatusNotFound, "original not available")
 		return
-	}
-	release, ok := w5AcquireDecode(r.Context())
-	if !ok {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		// The client left while waiting for the decode slot, so there is nobody
+		// to answer.
 		return
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, "could not render thumbnail")
+		return
+	}
+	http.ServeFile(w, r, file)
+}
+
+var (
+	// errThumbNoOriginal means the original cannot be reached at all: no WebDAV
+	// host is configured, or the asset does not name a path.
+	errThumbNoOriginal = errors.New("api: original not available")
+	// errThumbWholeFile means the image is too large to tile within the
+	// service's memory budget, so the caller should hand the client the original
+	// and let the phone decode it.
+	errThumbWholeFile = errors.New("api: image too large for a thumbnail")
+)
+
+// w5RenderImageThumb is the cache-miss path for one image tile: a single decode
+// under the shared decode slot, and the cache file, the dimensions, the
+// thumbhash and the perceptual hash all come out of that one pass.
+//
+// It is shared by the thumbnail endpoint and by the People tab, whose avatar is
+// cut from this tile: an upload no longer decodes the original, so a photo
+// nobody has opened has no tile yet and the crop needs one. The caller holds the
+// stripe lock for the size and owns the response, because the two callers answer
+// the "too large to tile" case differently.
+func (h *Handler) w5RenderImageThumb(ctx context.Context, asset *store.Asset, size string) (string, error) {
+	if h.dav == nil || asset.OriginalPath == "" {
+		return "", errThumbNoOriginal
+	}
+	release, ok := w5AcquireDecode(ctx)
+	if !ok {
+		return "", ctx.Err()
 	}
 	defer release()
 	orientation := ""
@@ -1397,29 +1411,24 @@ func (h *Handler) w5ServeThumbnail(w http.ResponseWriter, r *http.Request, asset
 		// header window and the chosen preview are the only bytes that have to
 		// be read. Going through OpenRange is what keeps a 50 MB .nef from
 		// crossing the wire for a 320px tile.
-		rr, rangeErr := h.dav.OpenRange(r.Context(), asset.OriginalPath)
+		rr, rangeErr := h.dav.OpenRange(ctx, asset.OriginalPath)
 		if rangeErr != nil {
-			writeError(w, http.StatusNotFound, "original not available")
-			return
+			return "", errThumbNoOriginal
 		}
 		file, thumbhash, width, height, err = h.thumbs.GenerateFromReaderAt(
 			rr, rr.Size(), asset.ID, size, orientation)
 		_ = rr.Close()
 	} else {
-		stream, _, _, openErr := h.dav.OpenStream(r.Context(), asset.OriginalPath)
+		stream, _, _, openErr := h.dav.OpenStream(ctx, asset.OriginalPath)
 		if openErr != nil {
-			writeError(w, http.StatusNotFound, "original not available")
-			return
+			return "", errThumbNoOriginal
 		}
 		file, thumbhash, width, height, err = h.thumbs.GenerateFromReader(
 			stream, asset.ID, size, orientation)
 		_ = stream.Close()
 	}
 	if errors.Is(err, media.ErrImageTooLarge) {
-		// The phone can decode the original itself; spending 100MP of pixel
-		// memory here would only swap the box to death.
-		h.w5ServeStream(w, r, asset.OriginalPath, asset.OriginalMimeType)
-		return
+		return "", errThumbWholeFile
 	}
 	if err != nil {
 		// A container no registered decoder reads (HEIC, HEIF, AVIF, JXL) is
@@ -1430,8 +1439,7 @@ func (h *Handler) w5ServeThumbnail(w http.ResponseWriter, r *http.Request, asset
 		if errors.Is(err, image.ErrFormat) {
 			h.enqueueMediaThumb(asset)
 		}
-		writeError(w, http.StatusInternalServerError, "could not render thumbnail")
-		return
+		return "", err
 	}
 	if thumbhash != "" && width > 0 && height > 0 &&
 		(asset.Thumbhash == "" || asset.Width == nil || asset.Height == nil) {
@@ -1442,7 +1450,7 @@ func (h *Handler) w5ServeThumbnail(w http.ResponseWriter, r *http.Request, asset
 	if size == "thumbnail" && asset.Type == "IMAGE" {
 		h.recordAssetDHash(asset.OwnerID, asset.ID)
 	}
-	http.ServeFile(w, r, file)
+	return file, nil
 }
 
 // ---------------------------------------------------------------------------

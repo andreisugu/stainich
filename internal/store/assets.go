@@ -569,14 +569,21 @@ func (s *Store) GetAssetByPath(origPath string) (*Asset, error) {
 	return a, nil
 }
 
+// getAssetByChecksumSQL answers GetAssetByChecksum. INDEXED BY is not decoration:
+// with the library's statistics the planner prefers idx_assets_owner_del_date_vis
+// here and reads every asset the owner has to find one checksum, which is the
+// same 221k-row walk that made FindScannerCandidates take 1,426 ms. The checksum
+// columns are equalities, so the index that carries them answers in one seek.
+var getAssetByChecksumSQL = `SELECT ` + assetSelectColumns + ` FROM assets a INDEXED BY idx_assets_checksum
+		WHERE a.owner_id = ? AND a.checksum = ? AND a.deleted_at IS NULL
+		ORDER BY a.created_at ASC LIMIT 1`
+
 // GetAssetByChecksum finds an owner's non-trashed asset by base64 SHA-1.
 func (s *Store) GetAssetByChecksum(ownerID, checksum string) (*Asset, error) {
 	if checksum == "" {
 		return nil, ErrNotFound
 	}
-	row := s.reader().QueryRow(`SELECT `+assetSelectColumns+` FROM assets a
-		WHERE a.owner_id = ? AND a.checksum = ? AND a.deleted_at IS NULL
-		ORDER BY a.created_at ASC LIMIT 1`, ownerID, checksum)
+	row := s.reader().QueryRow(getAssetByChecksumSQL, ownerID, checksum)
 	a, err := scanAsset(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -592,6 +599,19 @@ func (s *Store) GetAssetByChecksum(ownerID, checksum string) (*Asset, error) {
 	return a, nil
 }
 
+// findScannerCandidatesSQL answers FindScannerCandidates. It names its index
+// because the planner gets this one wrong on a real library: ANALYZE records
+// 220,976 rows sharing the empty device id in sqlite_stat1, so idx_assets_device
+// looks like it selects most of the table and is rejected. The plan then drives the
+// owner's dated timeline index, checks name and size per row and sorts the
+// matches in a temp b-tree, which measured 1,426 ms inside the upload request.
+// The scanner device ids cover about 177 rows, so forcing the index turns the
+// same question into a point lookup.
+var findScannerCandidatesSQL = `SELECT ` + assetSelectColumns + ` FROM assets a INDEXED BY idx_assets_device
+	WHERE a.owner_id = ? AND a.device_id IN ('stainich-scanner', 'piclite-scanner')
+	  AND a.original_file_name = ? AND a.size_bytes = ? AND a.deleted_at IS NULL
+	ORDER BY a.created_at ASC`
+
 // FindScannerCandidates returns scanner-imported assets with the same original
 // file name and size. The scanner stored non-content checksums, so the upload
 // path hashes these files to decide whether an incoming upload is a duplicate.
@@ -602,10 +622,7 @@ func (s *Store) FindScannerCandidates(ownerID, originalFileName string, size int
 	if originalFileName == "" || size <= 0 {
 		return nil, nil
 	}
-	rows, err := s.reader().Query(`SELECT `+assetSelectColumns+` FROM assets a
-		WHERE a.owner_id = ? AND a.device_id IN ('stainich-scanner', 'piclite-scanner')
-		  AND a.original_file_name = ? AND a.size_bytes = ? AND a.deleted_at IS NULL
-		ORDER BY a.created_at ASC`, ownerID, originalFileName, size)
+	rows, err := s.reader().Query(findScannerCandidatesSQL, ownerID, originalFileName, size)
 	if err != nil {
 		return nil, fmt.Errorf("store: find scanner candidates: %w", err)
 	}

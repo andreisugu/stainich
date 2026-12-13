@@ -371,9 +371,10 @@ func TestVideoPlaybackKeepsTheStillFallback(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // TestUploadRAWIsAnImageWithAPreviewTile covers the upload half: the phone's RAW
-// is stored as an IMAGE with its own MIME type, and its tile and dimensions are
-// rendered on the way in from the embedded preview rather than from a decode the
-// binary cannot do.
+// is stored as an IMAGE with its own MIME type, and its first tile is rendered
+// from the embedded preview rather than from a decode the binary cannot do. The
+// upload itself does not decode, so the tile is rendered on its first request —
+// and that request must still be a preview read, not a download of the file.
 func TestUploadRAWIsAnImageWithAPreviewTile(t *testing.T) {
 	server, token, _, mock, _ := w5RawMotionServer(t)
 	raw := w5DNG(t, w5SolidJPEG(t, 800, 600), 2<<10, 64<<10)
@@ -400,8 +401,9 @@ func TestUploadRAWIsAnImageWithAPreviewTile(t *testing.T) {
 		t.Fatalf("stored %d objects for one RAW, want exactly the original", mock.countSuffix(".dng"))
 	}
 
-	// The tile was rendered during the upload, so serving it reads nothing back
-	// from storage: a miss would show up as fetched bytes.
+	// The first tile is a miss: it renders from the embedded preview, so it reads
+	// the original. (This fixture is one range block, so "how much" is pinned by
+	// TestRAWThumbnailReadsOnlyThePreviewBlock, not here.)
 	before := mock.bytesServed()
 	resp, body = w5Do(t, http.MethodGet,
 		server.URL+"/api/assets/"+id+"/thumbnail?size=thumbnail", token, nil, nil)
@@ -411,8 +413,22 @@ func TestUploadRAWIsAnImageWithAPreviewTile(t *testing.T) {
 	if len(body) < 2 || body[0] != 0xFF || body[1] != 0xD8 {
 		t.Fatalf("thumbnail body is not a JPEG: %d bytes", len(body))
 	}
+	if served := mock.bytesServed() - before; served == 0 {
+		t.Fatal("the first tile read nothing, so it cannot have come from the original")
+	}
+
+	// The second tile is a hit and reads nothing back from storage.
+	before = mock.bytesServed()
+	resp, body = w5Do(t, http.MethodGet,
+		server.URL+"/api/assets/"+id+"/thumbnail?size=thumbnail", token, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("cached thumbnail status = %d, want 200", resp.StatusCode)
+	}
+	if len(body) < 2 || body[0] != 0xFF || body[1] != 0xD8 {
+		t.Fatalf("cached thumbnail body is not a JPEG: %d bytes", len(body))
+	}
 	if served := mock.bytesServed() - before; served != 0 {
-		t.Fatalf("thumbnail re-read %d bytes, want it cached from the upload", served)
+		t.Fatalf("the cached tile re-read %d bytes, want a cache hit", served)
 	}
 }
 

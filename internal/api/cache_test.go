@@ -368,7 +368,14 @@ func TestUploadHeaderChecksumDeduplicatesBeforeSpooling(t *testing.T) {
 	w5RequireStatus(t, "unknown checksum without a body", resp, http.StatusBadRequest)
 }
 
-func TestUploadThumbnailWaitsForTheDecodeSlot(t *testing.T) {
+// TestUploadDoesNotWaitForTheDecodeSlot is the 60 s upload timeout, pinned. A
+// phone backing up a first batch posts four photos at once while the grid and the
+// OCR workers hold the one process-wide decode slot; the upload used to queue for
+// that slot to render a tile inline, so the request died at the client's 60 s
+// timeout with the CPU quota shared by everything else. The upload now answers
+// without decoding, and the tile is rendered on its first request — still one
+// decode at a time, which is the half of the contract that has to survive.
+func TestUploadDoesNotWaitForTheDecodeSlot(t *testing.T) {
 	ts := newCacheTestServer(t)
 	token, _ := signUpAdmin(t, ts.srv.URL)
 
@@ -403,15 +410,43 @@ func TestUploadThumbnailWaitsForTheDecodeSlot(t *testing.T) {
 		t.Fatalf("close multipart writer: %v", err)
 	}
 
+	// The upload does not decode, so it answers 201 with the slot still held. The
+	// client timeout is what makes a regression fail fast instead of hanging.
+	client := &http.Client{Timeout: 15 * time.Second}
 	req, err := http.NewRequest(http.MethodPost, ts.srv.URL+"/api/assets", bytes.NewReader(payload.Bytes()))
 	if err != nil {
 		t.Fatalf("build request: %v", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("upload with the decode slot held: %v", err)
+	}
+	uploaded, readErr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if readErr != nil {
+		t.Fatalf("read the upload response: %v", readErr)
+	}
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("upload with the decode slot held = %d, want 201 (%s)", resp.StatusCode, uploaded)
+	}
+	assetID := w5StringField(t, w5DecodeMap(t, uploaded), "id")
+	if _, ok := ts.thumbs.Exists(assetID, "thumbnail"); ok {
+		t.Fatalf("the upload rendered a thumbnail, want the tile deferred to its first request")
+	}
+
+	// The tile still waits for the slot, then renders.
 	status := make(chan int, 1)
 	go func() {
-		resp, err := http.DefaultClient.Do(req)
+		target := ts.srv.URL + "/api/assets/" + assetID + "/thumbnail"
+		req, err := http.NewRequest(http.MethodGet, target, nil)
+		if err != nil {
+			status <- 0
+			return
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := client.Do(req)
 		if err != nil {
 			status <- 0
 			return
@@ -420,20 +455,19 @@ func TestUploadThumbnailWaitsForTheDecodeSlot(t *testing.T) {
 		_ = resp.Body.Close()
 		status <- resp.StatusCode
 	}()
-
 	select {
 	case code := <-status:
-		t.Fatalf("the upload answered %d while the decode slot was held", code)
+		t.Fatalf("the thumbnail answered %d while the decode slot was held", code)
 	case <-time.After(500 * time.Millisecond):
 	}
 	release()
 	select {
 	case code := <-status:
-		if code != http.StatusCreated {
-			t.Fatalf("upload after the slot was released = %d, want 201", code)
+		if code != http.StatusOK {
+			t.Fatalf("thumbnail after the slot was released = %d, want 200", code)
 		}
 	case <-time.After(30 * time.Second):
-		t.Fatal("the upload never finished after the decode slot was released")
+		t.Fatal("the thumbnail never finished after the decode slot was released")
 	}
 }
 
