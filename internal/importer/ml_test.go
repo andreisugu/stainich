@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 // fakeCLIPWriter answers like a store that knows one checksum ("known") and

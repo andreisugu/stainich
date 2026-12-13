@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/andreisugu/piclite/internal/config"
-	"github.com/andreisugu/piclite/internal/restore"
+	"github.com/andreisugu/stainich/internal/config"
+	"github.com/andreisugu/stainich/internal/restore"
 )
 
 // The restore commands exist because a database swap cannot happen inside the
@@ -20,7 +20,7 @@ import (
 
 func runMigrate(args []string) error {
 	fs := flag.NewFlagSet("migrate", flag.ExitOnError)
-	configPath := fs.String("config", "/etc/piclite/config.yml", "path to config.yml")
+	configPath := fs.String("config", "/etc/stainich/config.yml", "path to config.yml")
 	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
 	fs.Parse(args)
 
@@ -43,7 +43,7 @@ func runMigrate(args []string) error {
 
 func runRestore(args []string) error {
 	fs := flag.NewFlagSet("restore", flag.ExitOnError)
-	configPath := fs.String("config", "/etc/piclite/config.yml", "path to config.yml")
+	configPath := fs.String("config", "/etc/stainich/config.yml", "path to config.yml")
 	dataDir := fs.String("data-dir", "", "override the data directory from config")
 	file := fs.String("file", "", "backup to restore (default: the newest in <data_dir>/backups)")
 	verify := fs.Bool("verify", false, "also run PRAGMA integrity_check (slow: minutes on a large database)")
@@ -65,14 +65,14 @@ func runRestore(args []string) error {
 	if _, err := os.Stat(src); err != nil {
 		return fmt.Errorf("restore: %w", err)
 	}
-	fmt.Printf("piclite restore: replacing the database in %s with %s\n", dir, src)
-	fmt.Println("piclite restore: the service must be stopped; the current database is kept as restore-backup-<time>.db")
+	fmt.Printf("stainich restore: replacing the database in %s with %s\n", dir, src)
+	fmt.Println("stainich restore: the service must be stopped; the current database is kept as restore-backup-<time>.db")
 	return restore.ApplyFile(dir, src, time.Now().UTC(), printfLog, restore.Options{FullCheck: *verify})
 }
 
 func runApplyStagedRestore(args []string) error {
 	fs := flag.NewFlagSet("apply-staged-restore", flag.ExitOnError)
-	configPath := fs.String("config", "/etc/piclite/config.yml", "path to config.yml")
+	configPath := fs.String("config", "/etc/stainich/config.yml", "path to config.yml")
 	dataDir := fs.String("data-dir", "", "override the data directory from config")
 	verify := fs.Bool("verify", false, "also run PRAGMA integrity_check (slow: minutes on a large database)")
 	fs.Parse(args)
@@ -88,7 +88,7 @@ func runApplyStagedRestore(args []string) error {
 		return err
 	}
 	if applied {
-		fmt.Println("piclite: applied the staged restore")
+		fmt.Println("stainich: applied the staged restore")
 	}
 	return nil
 }

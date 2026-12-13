@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/andreisugu/piclite/internal/config"
-	"github.com/andreisugu/piclite/internal/media"
-	"github.com/andreisugu/piclite/internal/storage"
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/config"
+	"github.com/andreisugu/stainich/internal/media"
+	"github.com/andreisugu/stainich/internal/storage"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 // TestWorkerFacesEndpoint covers the worker-facing job API: only a scoped
@@ -18,7 +18,7 @@ import (
 // faces (boxes + landmarks) for its job.
 func TestWorkerFacesEndpoint(t *testing.T) {
 	dir := t.TempDir()
-	st, err := store.Open(filepath.Join(dir, "piclite.db"))
+	st, err := store.Open(filepath.Join(dir, "stainich.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -28,7 +28,7 @@ func TestWorkerFacesEndpoint(t *testing.T) {
 		DataDir: dir, UploadPrefix: "immich/library",
 		StreamBaseURL: "https://media.example.com/stream", StreamTTLSeconds: 21600,
 	}
-	secrets := config.Secrets{WebDAVUser: "piclite", WebDAVPass: "secret"}
+	secrets := config.Secrets{WebDAVUser: "stainich", WebDAVPass: "secret"}
 	if err := cfg.SaveSecrets(secrets); err != nil {
 		t.Fatalf("save secrets: %v", err)
 	}
@@ -131,14 +131,14 @@ func TestWorkerFacesEndpoint(t *testing.T) {
 // worker key required, per-type counts, oldest-wait age present.
 func TestJobDepthEndpoint(t *testing.T) {
 	dir := t.TempDir()
-	st, err := store.Open(filepath.Join(dir, "piclite.db"))
+	st, err := store.Open(filepath.Join(dir, "stainich.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
 	defer st.Close()
 	cfg := &config.Config{DataDir: dir, UploadPrefix: "immich/library",
 		StreamBaseURL: "https://media.example.com/stream", StreamTTLSeconds: 21600}
-	secrets := config.Secrets{WebDAVUser: "piclite", WebDAVPass: "secret"}
+	secrets := config.Secrets{WebDAVUser: "stainich", WebDAVPass: "secret"}
 	if err := cfg.SaveSecrets(secrets); err != nil {
 		t.Fatalf("save secrets: %v", err)
 	}

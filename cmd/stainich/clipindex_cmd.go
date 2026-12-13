@@ -16,7 +16,7 @@ import (
 // vectors when there is none.
 func runClipIndex(args []string) error {
 	fs := flag.NewFlagSet("clip-index", flag.ExitOnError)
-	configPath := fs.String("config", "/etc/piclite/config.yml", "path to config.yml")
+	configPath := fs.String("config", "/etc/stainich/config.yml", "path to config.yml")
 	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
 	buckets := fs.Int("buckets", 0, "centroids to train (default: sized for the library)")
 	quiet := fs.Bool("quiet", false, "only print the summary")

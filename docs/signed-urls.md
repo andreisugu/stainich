@@ -1,10 +1,10 @@
 # Signed URL redirects
 
-PicLite can hand the bytes of an original or a transcoded video to another HTTP
+Stainich can hand the bytes of an original or a transcoded video to another HTTP
 host instead of streaming them through itself. The host receives a short-lived
-signed URL and serves the file; PicLite only issues a `302`.
+signed URL and serves the file; Stainich only issues a `302`.
 
-This is optional. With no signing host configured, PicLite serves the bytes
+This is optional. With no signing host configured, Stainich serves the bytes
 itself (`proxy` mode), which is the default for a fresh install. Both modes are
 supported, tested and usable on their own.
 
@@ -17,22 +17,22 @@ stream_base_url: "https://media.example.com"
 # Optional; used when the request comes from a private (RFC1918) address.
 lan_stream_base_url: "https://media.lan.example.com"
 # One line, no trailing newline required. Keep it 0600; it is never logged.
-stream_secret_file: "/etc/piclite/stream.secret"
+stream_secret_file: "/etc/stainich/stream.secret"
 # Path prefix that is both signed and served. Default "/stream/".
 stream_sign_path: "/media/"
 # How long a signed URL stays valid. Default 21600 (6 hours).
 stream_ttl_seconds: 21600
 # auto: redirect when a signing host applies, otherwise proxy.
 # redirect: require signing; answer 503 when it is not configured.
-# proxy: never redirect, always stream through PicLite.
+# proxy: never redirect, always stream through Stainich.
 default_stream_mode: auto
 ```
 
 A per-request override is available on the media endpoints: `?proxy=1` forces
-PicLite to serve the bytes, `?proxy=0` forces a redirect.
+Stainich to serve the bytes, `?proxy=0` forces a redirect.
 
-The sign path may also be given without slashes (`media`); PicLite adds them.
-If `stream_base_url` does not already end with the sign path, PicLite appends
+The sign path may also be given without slashes (`media`); Stainich adds them.
+If `stream_base_url` does not already end with the sign path, Stainich appends
 it, so `https://media.example.com` + `/media/` produce
 `https://media.example.com/media/...`. A base that already ends with the sign
 path (the historical `.../stream`) is used as written.
@@ -93,19 +93,19 @@ compatible.
 7. Be read-only. A verifier needs no write path at all.
 
 A verifier only needs the shared secret and the prefix; it does not need to know
-PicLite, and it does not have to be a separate daemon. It can be a handler in an
+Stainich, and it does not have to be a separate daemon. It can be a handler in an
 existing web server, a serverless function, or a small sidecar.
 
 ## Turning it off
 
-Leave `stream_base_url` empty and PicLite proxies every byte itself. Set
+Leave `stream_base_url` empty and Stainich proxies every byte itself. Set
 `default_stream_mode: proxy` to make that explicit and to answer `503` instead
 of redirecting when signing is requested but unavailable. No other part of
-PicLite depends on a signing host.
+Stainich depends on a signing host.
 
 ## Reference adapter
 
 `contrib/router-lighttpd/` contains one optional example verifier: a Lua script
 for lighttpd's `mod_magnet`, with a config snippet and deployment notes. It is a
-reference for the contract above, not a requirement, and PicLite has no build or
+reference for the contract above, not a requirement, and Stainich has no build or
 runtime dependency on it.

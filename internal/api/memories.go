@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 // Memories the app creates and manages. The read list also synthesises

@@ -39,7 +39,7 @@ func TestBackupUpload(t *testing.T) {
 	}
 
 	payload := []byte("uploaded dump bytes")
-	body, contentType := w5MultipartBody(t, "file", "piclite-db-backup-uploaded.sql.gz", payload)
+	body, contentType := w5MultipartBody(t, "file", "stainich-db-backup-uploaded.sql.gz", payload)
 	req, err := http.NewRequest(http.MethodPost, srv.URL+"/api/admin/database-backups/upload", body)
 	if err != nil {
 		t.Fatalf("build request: %v", err)
@@ -55,7 +55,7 @@ func TestBackupUpload(t *testing.T) {
 		t.Fatalf("upload status = %d, want 201", resp.StatusCode)
 	}
 
-	stored, err := os.ReadFile(filepath.Join(dir, "piclite-db-backup-uploaded.sql.gz"))
+	stored, err := os.ReadFile(filepath.Join(dir, "stainich-db-backup-uploaded.sql.gz"))
 	if err != nil {
 		t.Fatalf("read stored upload: %v", err)
 	}
@@ -68,7 +68,7 @@ func TestBackupUpload(t *testing.T) {
 	w5RequireStatus(t, "list after upload", respList, http.StatusOK)
 	found := false
 	for _, row := range w5DecodeArray(t, listBody) {
-		if entry, _ := row.(map[string]any); entry["filename"] == "piclite-db-backup-uploaded.sql.gz" {
+		if entry, _ := row.(map[string]any); entry["filename"] == "stainich-db-backup-uploaded.sql.gz" {
 			found = true
 		}
 	}
@@ -78,7 +78,7 @@ func TestBackupUpload(t *testing.T) {
 
 	// ---- refusals --------------------------------------------------------
 	// A second upload of the same name is a conflict, not a silent overwrite.
-	body2, contentType2 := w5MultipartBody(t, "file", "piclite-db-backup-uploaded.sql.gz", []byte("second"))
+	body2, contentType2 := w5MultipartBody(t, "file", "stainich-db-backup-uploaded.sql.gz", []byte("second"))
 	req2, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/admin/database-backups/upload", body2)
 	req2.Header.Set("Content-Type", contentType2)
 	req2.Header.Set("Authorization", "Bearer "+token)

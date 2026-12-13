@@ -1,23 +1,23 @@
 # systemd --user unit. Install on a worker machine with:
 #   loginctl enable-linger "$USER"
 #   systemctl --user daemon-reload
-#   systemctl --user enable --now piclite-face-worker.service
+#   systemctl --user enable --now stainich-face-worker.service
 [Unit]
-Description=PicLite offloaded face-detection worker
+Description=Stainich offloaded face-detection worker
 Wants=network-online.target
 After=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/Projects/piclite/workers/face
-Environment=PICLITE_URL=http://piclite.example:2283
-Environment=PICLITE_KEY_FILE=%h/.config/piclite/face-worker.key
+WorkingDirectory=%h/Projects/stainich/workers/face
+Environment=STAINICH_URL=http://stainich.example:2283
+Environment=STAINICH_KEY_FILE=%h/.config/stainich/face-worker.key
 Environment=WORKER_ID=pc-face-worker
 Environment=BATCH=4
 Environment=POLL=10
 Environment=THUMB_SIZE=preview
 Environment=INPUT_SIZE=640
-ExecStart=%h/Projects/piclite/workers/face/.venv/bin/python worker.py
+ExecStart=%h/Projects/stainich/workers/face/.venv/bin/python worker.py
 Restart=on-failure
 RestartSec=15
 MemoryMax=512M

@@ -112,7 +112,7 @@ WORKER_MODULES = {"clip": CLIP, "face": FACE, "ocr": OCR}
 
 
 # --------------------------------------------------------------------------
-# A local PicLite stand-in that speaks HTTP/1.1 keep-alive
+# A local Stainich stand-in that speaks HTTP/1.1 keep-alive
 # --------------------------------------------------------------------------
 
 
@@ -312,9 +312,9 @@ class KeepAliveClientTestMixin:
         self.assertEqual(self.server.connections, 3)
 
     def test_base_url_parts_are_preserved(self):
-        client = self.new_client("https://piclite.example.net:8443/behind/proxy/")
+        client = self.new_client("https://stainich.example.net:8443/behind/proxy/")
         self.assertEqual(client.scheme, "https")
-        self.assertEqual(client.host, "piclite.example.net")
+        self.assertEqual(client.host, "stainich.example.net")
         self.assertEqual(client.port, 8443)
         self.assertEqual(client.prefix, "/behind/proxy")
 
@@ -325,7 +325,7 @@ class KeepAliveClientTestMixin:
 
     def test_rejects_a_url_without_a_supported_scheme(self):
         with self.assertRaises(ValueError):
-            self.new_client("piclite.example:2283")
+            self.new_client("stainich.example:2283")
 
 
 class ClipKeepAliveTest(KeepAliveClientTestMixin, unittest.TestCase):
@@ -370,7 +370,7 @@ class KeepAliveCopiesTest(unittest.TestCase):
             source = Path(module.__file__).read_text(encoding="utf-8")
             self.assertIn("class KeepAliveClient", source, name)
             self.assertNotIn("from workers", source, name)
-            self.assertNotIn("import piclite", source, name)
+            self.assertNotIn("import stainich", source, name)
 
 
 # --------------------------------------------------------------------------
@@ -426,7 +426,9 @@ class ClipCliTest(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         for key in list(os.environ):
-            if key.startswith(("PICLITE_", "CLIP_", "WORKER_")) or key in _ENV_KEYS:
+            # PICLITE_* too: the workers fall back to the pre-rename names, so a
+            # leftover variable in this shell would change the defaults.
+            if key.startswith(("STAINICH_", "PICLITE_", "CLIP_", "WORKER_")) or key in _ENV_KEYS:
                 del os.environ[key]
 
     def parse(self, *argv):
@@ -704,7 +706,7 @@ class ClipJobLoopTest(unittest.TestCase):
         model = directory / "visual.onnx"
         model.write_bytes(b"not a real onnx model")
 
-        env = {"PICLITE_KEY": "test-key", "PICLITE_KEY_FILE": ""}
+        env = {"STAINICH_KEY": "test-key", "STAINICH_KEY_FILE": ""}
         with mock.patch.dict(os.environ, env), mock.patch.object(CLIP, "Encoders", _StubEncoders):
             code = CLIP.main(["--url", server.base, "--types", "clip", "--once",
                               "--image-model", str(model), "--worker-id", "loop-test"])

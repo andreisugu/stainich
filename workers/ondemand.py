@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """On-demand worker trigger with hysteresis.
 
-Polls the PicLite queue and only lets a worker run while there is enough work to
+Polls the Stainich queue and only lets a worker run while there is enough work to
 justify it:
 
     queued >= --high   -> start the worker (or fire the wake notification)
@@ -18,13 +18,13 @@ Two modes:
 
 Examples
   # PC/laptop: keep nothing running until 25 worth of work piles up
-  python ondemand.py --url http://piclite.example:2283 --key-file ~/.config/piclite/worker.key \
+  python ondemand.py --url http://stainich.example:2283 --key-file ~/.config/stainich/worker.key \
       --type ocr --high 25 --low 3 --cooldown 120 \
       --local ".venv/bin/python ocr/worker.py --drain --poll 2"
 
   # Colab: ping my phone with the notebook link instead of waking anything
   python ondemand.py --type clip --high 100 --low 10 \
-      --notify-url https://ntfy.sh/my-piclite-topic \
+      --notify-url https://ntfy.sh/my-stainich-topic \
       --message "CLIP queue has {queued} items: https://colab.research.google.com/drive/..."
 
 Exit codes: 0 normal, 2 usage/config error.
@@ -61,7 +61,7 @@ def queue_depth(base, key, job_type):
 def notify(url, message):
     data = message.encode("utf-8")
     req = urllib.request.Request(url, data=data, method="POST",
-                                 headers={"Title": "PicLite worker", "Content-Type": "text/plain"})
+                                 headers={"Title": "Stainich worker", "Content-Type": "text/plain"})
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
             log(f"notified ({resp.status})")
@@ -88,7 +88,7 @@ def colab_vpn_command(prefix, args, session):
         [*prefix, "upload", "-s", session, os.path.abspath(args.key_file), "/content/.workerkey"],
         [*prefix, "upload", "-s", session, os.path.abspath(args.colab_script), "/content/worker.py"],
         [*prefix, "exec", "-s", session, "-f", os.path.abspath(args.colab_vpn_script), "--timeout", "0",
-         "--env", f"PICLITE_URL={args.url}",
+         "--env", f"STAINICH_URL={args.url}",
          "--env", "WORKER=/content/worker.py",
          "--env", "WORKER_KEY_FILE=/content/.workerkey",
          "--env", "VPN_KEY_FILE=/content/.vpnkey",
@@ -107,9 +107,10 @@ def colab_vpn_command(prefix, args, session):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--url", default=os.getenv("PICLITE_URL", "http://piclite.example:2283"))
-    ap.add_argument("--key", default=os.getenv("PICLITE_KEY", ""))
-    ap.add_argument("--key-file", default=os.getenv("PICLITE_KEY_FILE", ""))
+    ap.add_argument("--url", default=os.getenv("STAINICH_URL")
+                                     or os.getenv("PICLITE_URL") or "http://stainich.example:2283")
+    ap.add_argument("--key", default=os.getenv("STAINICH_KEY") or os.getenv("PICLITE_KEY") or "")
+    ap.add_argument("--key-file", default=os.getenv("STAINICH_KEY_FILE") or os.getenv("PICLITE_KEY_FILE") or "")
     ap.add_argument("--type", required=True, help="job type to watch: face, face-embed, ocr, clip")
     ap.add_argument("--high", type=int, default=25, help="queued jobs needed before waking")
     ap.add_argument("--low", type=int, default=3, help="queued jobs at which to stop (must be < high)")
@@ -117,7 +118,7 @@ def main():
     ap.add_argument("--local", default="", help="command to run as the worker (empty = notify mode)")
     ap.add_argument("--notify-url", default=os.getenv("NOTIFY_URL", ""),
                     help="webhook to POST when waking (ntfy/Slack/Telegram/any)")
-    ap.add_argument("--message", default="PicLite {type} queue has {queued} items — time to wake the worker",
+    ap.add_argument("--message", default="Stainich {type} queue has {queued} items — time to wake the worker",
                     help="notification text; {type} and {queued} are substituted")
     ap.add_argument("--max-run", type=int, default=0,
                     help="hard stop for a local worker after N seconds (0 = no limit)")
@@ -134,7 +135,7 @@ def main():
                     help="skip waking when the Colab compute-unit balance is below this")
     ap.add_argument("--colab-auth", default=os.getenv("COLAB_AUTH", ""),
                     help="colab global auth strategy: \"adc\" for headless VMs (default: the CLI's oauth2 + keyring)")
-    ap.add_argument("--colab-public-url", default=os.getenv("PICLITE_PUBLIC_URL", ""),
+    ap.add_argument("--colab-public-url", default=os.getenv("STAINICH_PUBLIC_URL", ""),
                     help="URL the Colab VM must use to reach this server; a fresh Colab "
                          "VM is on the public internet and cannot route to a private mesh-VPN "
                          "or LAN address, so waking is refused until this is set")
@@ -145,7 +146,7 @@ def main():
     ap.add_argument("--colab-vpn-key-file", default=os.getenv("COLAB_VPN_KEY_FILE", ""),
                     help="network join secret, uploaded to the VM as a file (never argv)")
     ap.add_argument("--colab-session", default=os.getenv("COLAB_SESSION", ""),
-                    help="Colab session name to create and reuse (default: piclite-<type>)")
+                    help="Colab session name to create and reuse (default: stainich-<type>)")
     ap.add_argument("--once", action="store_true",
                     help="single evaluation then exit; a woken worker is still run to "
                          "completion first (for systemd timers/cron)")
@@ -160,7 +161,7 @@ def main():
         with open(args.key_file, encoding="utf-8") as f:
             key = f.read().strip()
     if not key:
-        log("no API key: set PICLITE_KEY or PICLITE_KEY_FILE")
+        log("no API key: set STAINICH_KEY or STAINICH_KEY_FILE")
         return 2
     colab_prefix = ["colab"] + (["--auth", args.colab_auth] if args.colab_auth else [])
     colab_blocked = ""
@@ -182,7 +183,7 @@ def main():
             # network on the VM, then runs the worker as a child (a child matters:
             # the worker re-execs itself after pip-installing, which would kill a
             # Colab kernel if it ran in-process).
-            session = args.colab_session or f"piclite-{args.type}"
+            session = args.colab_session or f"stainich-{args.type}"
             args.local = colab_vpn_command(colab_prefix, args, session)
             log(f"colab backend armed over mesh VPN (session {session}): {args.local}")
         elif args.colab_public_url and args.colab_gpu:
@@ -204,7 +205,7 @@ def main():
                 missing.append(f"join key {args.colab_vpn_key_file}")
             colab_blocked = (
                 f"refusing to wake Colab: a fresh Colab VM is on the public internet and "
-                f"cannot reach {args.url}. Pass --colab-public-url (or PICLITE_PUBLIC_URL) "
+                f"cannot reach {args.url}. Pass --colab-public-url (or STAINICH_PUBLIC_URL) "
                 f"for a reachable URL, or --colab-vpn-script + --colab-vpn-key-file to join "
                 f"the private network from the VM."
             )

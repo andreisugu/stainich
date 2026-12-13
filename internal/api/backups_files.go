@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 // The two read-mostly surfaces that only need files this server already has:

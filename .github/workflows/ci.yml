@@ -39,10 +39,10 @@ jobs:
         run: CGO_ENABLED=0 go test -tags vthumb ./...
 
       - name: go build
-        run: CGO_ENABLED=0 go build -trimpath ./cmd/piclite
+        run: CGO_ENABLED=0 go build -trimpath ./cmd/stainich
 
       - name: go build (vthumb)
-        run: CGO_ENABLED=0 go build -tags vthumb -trimpath ./cmd/piclite
+        run: CGO_ENABLED=0 go build -tags vthumb -trimpath ./cmd/stainich
 
       - name: workers-test
         run: python3 -m unittest discover -s workers -p 'test_*.py' -v
@@ -67,4 +67,4 @@ jobs:
           GOOS: linux
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
-        run: go build -trimpath -ldflags="-s -w" -o "piclite-linux-${GOARCH}" ./cmd/piclite
+        run: go build -trimpath -ldflags="-s -w" -o "stainich-linux-${GOARCH}" ./cmd/stainich

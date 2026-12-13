@@ -20,7 +20,7 @@ import (
 	_ "golang.org/x/image/webp"
 )
 
-// Meta is the subset of asset metadata PicLite stores.
+// Meta is the subset of asset metadata Stainich stores.
 type Meta struct {
 	Width            int
 	Height           int

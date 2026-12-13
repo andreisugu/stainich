@@ -43,7 +43,7 @@ func TestWriterPragmasAreDurableAndBounded(t *testing.T) {
 // writer connection picks up. A missing entry here silently reverts a
 // connection to synchronous=NORMAL with an unbounded WAL.
 func TestFileDSNCarriesWALBounds(t *testing.T) {
-	dsn, err := dsnFor(filepath.Join(t.TempDir(), "piclite.db"))
+	dsn, err := dsnFor(filepath.Join(t.TempDir(), "stainich.db"))
 	if err != nil {
 		t.Fatalf("dsnFor: %v", err)
 	}
@@ -56,7 +56,7 @@ func TestFileDSNCarriesWALBounds(t *testing.T) {
 			t.Fatalf("writer DSN missing %q: %s", want, dsn)
 		}
 	}
-	read, err := readDSN(filepath.Join(t.TempDir(), "piclite.db"))
+	read, err := readDSN(filepath.Join(t.TempDir(), "stainich.db"))
 	if err != nil {
 		t.Fatalf("readDSN: %v", err)
 	}
@@ -92,7 +92,7 @@ func TestSetForeignKeysRestoresFullSync(t *testing.T) {
 // the frames readable from a fresh handle. Without the explicit truncating
 // checkpoint a lingering reader read mark keeps those bytes around.
 func TestCloseTruncatesWAL(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "piclite.db")
+	path := filepath.Join(t.TempDir(), "stainich.db")
 	s, err := Open(path)
 	if err != nil {
 		t.Fatalf("Open: %v", err)

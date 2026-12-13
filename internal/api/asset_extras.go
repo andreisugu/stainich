@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 // Two small asset routes: the OCR text the search index already holds, and the

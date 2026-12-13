@@ -10,7 +10,7 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 // newPeoplePageServer seeds four people and returns the fixture, so every case

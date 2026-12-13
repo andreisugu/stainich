@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 func TestLargeAssetsEndpoint(t *testing.T) {

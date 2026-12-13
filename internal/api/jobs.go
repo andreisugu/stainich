@@ -8,7 +8,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 // requireWorker accepts only API-key callers explicitly scoped to worker jobs

@@ -1,6 +1,6 @@
 // Package releasecheck holds the checks that keep the public tree free of the
-// identifiers of the machine PicLite was first deployed on. Nothing here is
-// linked into the piclite binary; the checks run from `go test ./...`.
+// identifiers of the machine Stainich was first deployed on. Nothing here is
+// linked into the stainich binary; the checks run from `go test ./...`.
 package releasecheck
 
 import (

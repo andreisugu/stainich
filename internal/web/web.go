@@ -1,4 +1,4 @@
-// Package web serves PicLite's embedded, zero-build single-page UI.
+// Package web serves Stainich's embedded, zero-build single-page UI.
 package web
 
 import (

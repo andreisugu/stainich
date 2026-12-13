@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/andreisugu/piclite/internal/config"
-	"github.com/andreisugu/piclite/internal/media"
-	"github.com/andreisugu/piclite/internal/storage"
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/config"
+	"github.com/andreisugu/stainich/internal/media"
+	"github.com/andreisugu/stainich/internal/storage"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 // TestLockedFolderFlow covers the Immich v3.4.2 locked-folder contract:
@@ -19,7 +19,7 @@ import (
 // until the session is elevated.
 func TestLockedFolderFlow(t *testing.T) {
 	dir := t.TempDir()
-	st, err := store.Open(filepath.Join(dir, "piclite.db"))
+	st, err := store.Open(filepath.Join(dir, "stainich.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -31,7 +31,7 @@ func TestLockedFolderFlow(t *testing.T) {
 		StreamBaseURL:    "https://media.example.com/stream",
 		StreamTTLSeconds: 21600,
 	}
-	secrets := config.Secrets{WebDAVUser: "piclite", WebDAVPass: "secret"}
+	secrets := config.Secrets{WebDAVUser: "stainich", WebDAVPass: "secret"}
 	if err := cfg.SaveSecrets(secrets); err != nil {
 		t.Fatalf("save secrets: %v", err)
 	}

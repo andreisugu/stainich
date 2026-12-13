@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// Client address resolution. PicLite usually listens on a private address and
+// Client address resolution. Stainich usually listens on a private address and
 // has no proxy in front of it, so the peer address is the visitor. When it does
 // sit behind one, that proxy's address is the only one worth believing: it is
 // the only party that can append to X-Forwarded-For honestly. Anyone can send
@@ -86,7 +86,7 @@ func (h *Handler) clientIP(r *http.Request) net.IP {
 	return peer
 }
 
-// isHTTPS reports whether the visitor reached PicLite over TLS, either on the
+// isHTTPS reports whether the visitor reached Stainich over TLS, either on the
 // socket itself or through a trusted proxy that terminated it — which is what a
 // cloudflared tunnel in front of a plain-HTTP listener looks like.
 //

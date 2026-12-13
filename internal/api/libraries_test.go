@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/andreisugu/piclite/internal/config"
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/config"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 type librariesResponse struct {
@@ -26,7 +26,7 @@ func libraryTestAsset(t *testing.T, st *store.Store, ownerID, originalPath strin
 	a := &store.Asset{
 		OwnerID:          ownerID,
 		DeviceAssetID:    originalPath,
-		DeviceID:         "piclite-scanner",
+		DeviceID:         "stainich-scanner",
 		Type:             "IMAGE",
 		OriginalPath:     originalPath,
 		OriginalFileName: "photo.jpg",
@@ -45,7 +45,7 @@ func libraryTestAsset(t *testing.T, st *store.Store, ownerID, originalPath strin
 // real SQLite database: counts must reflect live asset rows under each
 // configured prefix, exclude trashed rows, and never count one asset twice.
 func TestLibrariesReportsPersistedAssetCounts(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "piclite.db"))
+	st, err := store.Open(filepath.Join(t.TempDir(), "stainich.db"))
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}

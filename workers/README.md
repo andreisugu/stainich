@@ -1,7 +1,7 @@
-# PicLite workers
+# Stainich workers
 
 Immich's ML service has three task groups — facial recognition, OCR and CLIP.
-PicLite runs the same three as **offloaded workers**: the VM only stores a job
+Stainich runs the same three as **offloaded workers**: the VM only stores a job
 queue and applies results, while the inference runs on your PC, laptop or a
 Colab GPU session. Nothing model-sized lands on the 1 vCPU / 128 MiB server.
 
@@ -56,7 +56,7 @@ uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python rapidocr
   --text-model ~/models/textual.onnx --vocab ~/models/vocab.json --merges ~/models/merges.txt
 ```
 
-Every worker takes `PICLITE_URL`, `PICLITE_KEY`/`PICLITE_KEY_FILE`, `--lease`,
+Every worker takes `STAINICH_URL`, `STAINICH_KEY`/`STAINICH_KEY_FILE`, `--lease`,
 `--batch`, `--poll` and `--once`.
 
 ### Cost knobs (RSS, CPU and idle writes)
@@ -69,7 +69,7 @@ reconnected once and retried, so an idle keep-alive timeout is invisible.
 |---|---|---|---|
 | `--types` (`JOB_TYPES`) | clip | `clip,clip-text` | Fetches and loads only the half this worker serves; a text-only worker never holds the visual encoder (~half the RSS) and never downloads its 75 MiB |
 | `--threads` (`ORT_THREADS`) | clip | `min(4, cpus)` | onnxruntime intra-op threads, with one inter-op thread: a batch of 2 must not claim every core |
-| `--size` (`THUMB_SIZE`) | clip | `thumbnail` | CLIP resizes to 224×224 anyway; `thumbnail` is PicLite's EXIF-embedded preview (no full-res decode) |
+| `--size` (`THUMB_SIZE`) | clip | `thumbnail` | CLIP resizes to 224×224 anyway; `thumbnail` is Stainich's EXIF-embedded preview (no full-res decode) |
 | `--poll` / `--max-poll` | clip | `0.5 s` → `2 s` (`clip-text`), `10 s` (images only) | An idle claim is a SQLite write on the server; the poll backs off ×1.5 while empty and snaps back to `--poll` on the first claim |
 
 The CLIP worker keeps a short 2 s ceiling whenever it answers `clip-text`, so a
@@ -89,12 +89,12 @@ empty, so a rented GPU is released without a second decision.
 
 ```sh
 # PC/laptop: run nothing until 25 OCR jobs are waiting, stop at 3
-python workers/ondemand.py --key-file ~/.config/piclite/worker.key \
+python workers/ondemand.py --key-file ~/.config/stainich/worker.key \
   --type ocr --high 25 --low 3 --cooldown 120 \
   --local ".venv/bin/python workers/ocr/worker.py --drain --poll 2"
 
 # Colab: provision a T4 on demand, run the CLIP worker until drained, release
-python workers/ondemand.py --key-file ~/.config/piclite/worker.key \
+python workers/ondemand.py --key-file ~/.config/stainich/worker.key \
   --type clip --high 100 --low 10 --cooldown 300 \
   --colab-gpu T4 --colab-script workers/clip/worker.py \
   --colab-public-url https://<colab-reachable host> \
@@ -116,7 +116,7 @@ What the trigger guarantees:
 
 A freshly provisioned Colab VM sits on the public internet. It cannot route to
 `100.x.y.z` (a mesh-VPN CGNAT range) or to a LAN address, so pointing the worker at
-`PICLITE_URL=http://piclite.example:2283` only produces connect timeouts after the
+`STAINICH_URL=http://stainich.example:2283` only produces connect timeouts after the
 GPU has already been rented. That is why `--colab-public-url` exists and why the
 trigger refuses to wake without it: measured on a real Colab runtime, both
 `/api/server/ping` and `/api/server/version` on the private address time out.
@@ -124,7 +124,7 @@ trigger refuses to wake without it: measured on a real Colab runtime, both
 Two supported bridges:
 
 1. **`--colab-public-url`** — a directly reachable URL (a tunnel or reverse proxy
-   in front of PicLite). Simple, but that URL is public, so keep the scoped
+   in front of Stainich). Simple, but that URL is public, so keep the scoped
    `worker.jobs` key and consider an ACL/firewall.
 2. **`--colab-vpn-script` + `--colab-vpn-key-file`** — the VM joins the private
    network itself (the chosen setup here). Nothing is exposed publicly.
@@ -137,7 +137,7 @@ colab new --gpu T4 --session <session>
 colab upload -s <session> <join key>     /content/.vpnkey
 colab upload -s <session> <worker key>   /content/.workerkey
 colab upload -s <session> <worker.py>    /content/worker.py
-colab exec   -s <session> -f <join script> --timeout 0   --env PICLITE_URL=... --env WORKER=/content/worker.py   --env WORKER_KEY_FILE=/content/.workerkey --env VPN_KEY_FILE=/content/.vpnkey
+colab exec   -s <session> -f <join script> --timeout 0   --env STAINICH_URL=... --env WORKER=/content/worker.py   --env WORKER_KEY_FILE=/content/.workerkey --env VPN_KEY_FILE=/content/.vpnkey
 colab stop -s <session>
 ```
 
@@ -156,7 +156,7 @@ disappear when the VM dies) and **reusable** (later wakes reuse it), then drop i
 in place without pasting it into a chat or shell history:
 
 ```sh
-nano ~/.config/piclite/vpn-authkey && chmod 600 ~/.config/piclite/vpn-authkey
+nano ~/.config/stainich/vpn-authkey && chmod 600 ~/.config/stainich/vpn-authkey
 ```
 
 `ondemand.py` refuses to wake while that file is missing, naming it in the log.
@@ -218,25 +218,25 @@ into it fails with "after editing, new contents are empty, not writing file".
 Write the unit files directly instead:
 
 ```sh
-cat > ~/.config/systemd/user/piclite-ondemand.service <<'EOF'
+cat > ~/.config/systemd/user/stainich-ondemand.service <<'EOF'
 [Unit]
-Description=PicLite on-demand Colab CLIP wake check
+Description=Stainich on-demand Colab CLIP wake check
 After=network-online.target
 
 [Service]
 Type=oneshot
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-Environment=PICLITE_URL=http://piclite.example:2283
-ExecStart=%h/Projects/piclite/workers/ondemand.py \
-  --key-file %h/.config/piclite/worker.key --type clip --high 100 --low 10 \
+Environment=STAINICH_URL=http://stainich.example:2283
+ExecStart=%h/Projects/stainich/workers/ondemand.py \
+  --key-file %h/.config/stainich/worker.key --type clip --high 100 --low 10 \
   --colab-gpu T4 --colab-public-url https://<colab-reachable host> \
-  --colab-script %h/Projects/piclite/workers/clip/worker.py --min-ccu 40 --once
+  --colab-script %h/Projects/stainich/workers/clip/worker.py --min-ccu 40 --once
 MemoryMax=256M
 EOF
 
-cat > ~/.config/systemd/user/piclite-ondemand.timer <<'EOF'
+cat > ~/.config/systemd/user/stainich-ondemand.timer <<'EOF'
 [Unit]
-Description=Check the PicLite CLIP queue every 5 minutes
+Description=Check the Stainich CLIP queue every 5 minutes
 [Timer]
 OnBootSec=5min
 OnUnitActiveSec=5min
@@ -245,7 +245,7 @@ Persistent=true
 WantedBy=timers.target
 EOF
 
-systemctl --user daemon-reload && systemctl --user enable --now piclite-ondemand.timer
+systemctl --user daemon-reload && systemctl --user enable --now stainich-ondemand.timer
 ```
 
 `ExecStart` must stay on one logical line (systemd reads a trailing `\` as a
@@ -304,15 +304,15 @@ reason. Running them needs
 the mesh-VPN session form, because the trigger uploads more than one file:
 
 ```sh
-colab new --session piclite-ocr                       # no --gpu: OCR is CPU work
-colab upload -s piclite-ocr <join key>   /content/.vpnkey
-colab upload -s piclite-ocr <worker key> /content/.workerkey
-colab upload -s piclite-ocr workers/ocr/worker.py /content/ocr_worker.py
-colab exec -s piclite-ocr -f <join script> --timeout 0 \
-  --env PICLITE_URL=<private url> --env WORKER=/content/ocr_worker.py \
+colab new --session stainich-ocr                       # no --gpu: OCR is CPU work
+colab upload -s stainich-ocr <join key>   /content/.vpnkey
+colab upload -s stainich-ocr <worker key> /content/.workerkey
+colab upload -s stainich-ocr workers/ocr/worker.py /content/ocr_worker.py
+colab exec -s stainich-ocr -f <join script> --timeout 0 \
+  --env STAINICH_URL=<private url> --env WORKER=/content/ocr_worker.py \
   --env WORKER_KEY_FILE=/content/.workerkey --env VPN_KEY_FILE=/content/.vpnkey \
   --env 'WORKER_ARGS=--drain --poll 1'
-colab stop -s piclite-ocr
+colab stop -s stainich-ocr
 ```
 
 `ondemand.py` arms this same shape for a fixed `--colab-script`; point it at the

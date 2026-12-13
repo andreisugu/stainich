@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/andreisugu/piclite/internal/restore"
+	"github.com/andreisugu/stainich/internal/restore"
 )
 
 // Restore is the one operation that cannot finish inside the process: SQLite
@@ -21,7 +21,7 @@ import (
 // on the next start. The endpoint says exactly that instead of pretending.
 
 // The marker name, its shape and the validation that proves a staged file is a
-// piclite database live in internal/restore, because the CLI applies them and a
+// stainich database live in internal/restore, because the CLI applies them and a
 // second copy on this side would drift from what the unit runs.
 const restoreMarkerName = restore.MarkerName
 const restoreStagedName = restore.StagedName
@@ -172,6 +172,6 @@ func (h *Handler) handleStartRestore(w http.ResponseWriter, r *http.Request) {
 		"staged":          staged,
 		"restartRequired": true,
 		"expiresAt":       marker.ExpiresAt,
-		"message":         "restart piclite to swap in the staged database; the previous one is kept as restore-backup-<timestamp>.db",
+		"message":         "restart stainich to swap in the staged database; the previous one is kept as restore-backup-<timestamp>.db",
 	})
 }

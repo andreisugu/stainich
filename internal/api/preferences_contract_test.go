@@ -54,7 +54,7 @@ func TestDefaultPreferencesMatchImmichV342(t *testing.T) {
 		}
 	}
 
-	// Fields that must not be advertised: these were the old PicLite-only keys.
+	// Fields that must not be advertised: these were the old Stainich-only keys.
 	for _, stale := range []string{"sharing", "avatar"} {
 		if _, ok := prefs[stale]; ok {
 			t.Errorf("stale non-Immich preference section %q is present", stale)

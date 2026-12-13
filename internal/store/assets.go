@@ -593,12 +593,15 @@ func (s *Store) GetAssetByChecksum(ownerID, checksum string) (*Asset, error) {
 // FindScannerCandidates returns scanner-imported assets with the same original
 // file name and size. The scanner stored non-content checksums, so the upload
 // path hashes these files to decide whether an incoming upload is a duplicate.
+// Rows the scanner wrote before the rename carry the old piclite-scanner device
+// id, so both ids are matched: deduplication must not forget assets it already
+// recorded.
 func (s *Store) FindScannerCandidates(ownerID, originalFileName string, size int64) ([]*Asset, error) {
 	if originalFileName == "" || size <= 0 {
 		return nil, nil
 	}
 	rows, err := s.reader().Query(`SELECT `+assetSelectColumns+` FROM assets a
-		WHERE a.owner_id = ? AND a.device_id = 'piclite-scanner'
+		WHERE a.owner_id = ? AND a.device_id IN ('stainich-scanner', 'piclite-scanner')
 		  AND a.original_file_name = ? AND a.size_bytes = ? AND a.deleted_at IS NULL
 		ORDER BY a.created_at ASC`, ownerID, originalFileName, size)
 	if err != nil {

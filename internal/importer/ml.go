@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 // Importing machine-learning output that only the old Immich database still

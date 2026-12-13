@@ -10,7 +10,7 @@ import (
 )
 
 // clip-graph builds the navigable graph smart search walks, out of the int8
-// vectors `piclite clip-index` already wrote. It is a separate command for the
+// vectors `stainich clip-index` already wrote. It is a separate command for the
 // same reason that one is: the build holds every vector in memory (about 113 MB
 // for a 220k library) and runs for minutes, which the service cannot do under
 // its cgroup cap.
@@ -20,7 +20,7 @@ import (
 // is missing, stale or broken costs recall, never availability.
 func runClipGraph(args []string) error {
 	fs := flag.NewFlagSet("clip-graph", flag.ExitOnError)
-	configPath := fs.String("config", "/etc/piclite/config.yml", "path to config.yml")
+	configPath := fs.String("config", "/etc/stainich/config.yml", "path to config.yml")
 	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
 	m := fs.Int("m", 0, "out-degree per node (default: 8)")
 	efConstruction := fs.Int("ef-construction", 0, "candidates considered per insert (default: 48)")

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/andreisugu/piclite/internal/config"
+	"github.com/andreisugu/stainich/internal/config"
 )
 
 // TestBackupDirIgnoresNASPath guards the bug this endpoint shipped with: the
@@ -19,7 +19,7 @@ import (
 func TestBackupDirIgnoresNASPath(t *testing.T) {
 	h := &Handler{cfg: &config.Config{
 		DataDir:       "/data",
-		BackupNASPath: "offsite/backups/piclite.db.gz",
+		BackupNASPath: "offsite/backups/stainich.db.gz",
 	}}
 	if got, want := h.backupDir(), filepath.Join("/data", "backups"); got != want {
 		t.Fatalf("backupDir() = %q, want %q", got, want)
@@ -37,8 +37,8 @@ func TestBackupNameSafety(t *testing.T) {
 			t.Fatalf("w5BackupName(%q) accepted a name it must reject", name)
 		}
 	}
-	if got, ok := w5BackupName("piclite-db-backup-20261210T133932.sql.gz"); !ok ||
-		got != "piclite-db-backup-20261210T133932.sql.gz" {
+	if got, ok := w5BackupName("stainich-db-backup-20261210T133932.sql.gz"); !ok ||
+		got != "stainich-db-backup-20261210T133932.sql.gz" {
 		t.Fatalf("w5BackupName rejected a normal name: %q %v", got, ok)
 	}
 }
@@ -52,7 +52,7 @@ func TestDatabaseBackupEndpoints(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatalf("create backup dir: %v", err)
 	}
-	name := "piclite-db-backup-20261210T133932-test.sql.gz"
+	name := "stainich-db-backup-20261210T133932-test.sql.gz"
 	payload := []byte("not really a database")
 	if err := os.WriteFile(filepath.Join(dir, name), payload, 0o600); err != nil {
 		t.Fatalf("write fixture: %v", err)
@@ -94,7 +94,7 @@ func TestDatabaseBackupEndpoints(t *testing.T) {
 
 	// Traversal is refused before touching the filesystem.
 	resp, _ = w5DoJSON(t, http.MethodDelete, srv.URL+"/api/admin/database-backups", token,
-		map[string]any{"backups": []string{"../piclite.db"}}, nil)
+		map[string]any{"backups": []string{"../stainich.db"}}, nil)
 	w5RequireStatus(t, "delete with traversal", resp, http.StatusBadRequest)
 	resp, _ = w5DoJSON(t, http.MethodDelete, srv.URL+"/api/admin/database-backups", token,
 		map[string]any{"backups": []string{}}, nil)

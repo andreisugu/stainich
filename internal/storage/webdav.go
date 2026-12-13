@@ -1,4 +1,4 @@
-// Package storage implements the minimal WebDAV client PicLite needs plus the
+// Package storage implements the minimal WebDAV client Stainich needs plus the
 // signed-URL redirect contract (see docs/signed-urls.md) and a zero-buffer
 // range proxy for hosts that have no signing endpoint.
 package storage
@@ -82,7 +82,7 @@ const (
 	// reported for that directory and the walk continues with its siblings.
 	defaultPropfindTimeout = 2 * time.Minute
 
-	userAgent = "PicLite/1.0 (WebDAV)"
+	userAgent = "Stainich/1.0 (WebDAV)"
 )
 
 // Entry is one directory item returned by ListDir.

@@ -11,7 +11,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/andreisugu/piclite/internal/config"
+	"github.com/andreisugu/stainich/internal/config"
 )
 
 // corsProbe sends one request through the handler and returns the recorder, so

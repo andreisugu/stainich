@@ -5,7 +5,7 @@ import (
 	"errors"
 	"net/http"
 
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 func notificationToDTO(n *store.Notification) map[string]any {

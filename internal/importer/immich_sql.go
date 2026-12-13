@@ -1,5 +1,5 @@
 // Package importer streams Immich PostgreSQL dumps (pg_dump plain SQL) into
-// PicLite. It never loads a table into memory: every COPY block is parsed row
+// Stainich. It never loads a table into memory: every COPY block is parsed row
 // by row and skipped tables are drained in fixed-size chunks.
 package importer
 
@@ -22,8 +22,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/andreisugu/piclite/internal/config"
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/config"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 // ImportStore is the subset of *store.Store required by the importer.

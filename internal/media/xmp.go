@@ -18,7 +18,7 @@ const MaxSidecarBytes = 1 << 20
 // sidecar nothing can read is worse than a missing one.
 var ErrNotXMP = errors.New("media: not an XMP packet")
 
-// Sidecar is the subset of an XMP packet PicLite puts on an asset. These are the
+// Sidecar is the subset of an XMP packet Stainich puts on an asset. These are the
 // fields a curator edits in darktable or Lightroom and the Immich app expects to
 // travel with the file.
 type Sidecar struct {
@@ -46,7 +46,7 @@ var ErrNoSidecar = errors.New("media: no sidecar to encode")
 // xmpPacketOpen and xmpPacketClose are the minimal wrapper every reader recognises: the packet
 // pseudo-instruction, the x:xmpmeta element and the rdf:RDF document. It is
 // byte-for-byte the shape darktable and Lightroom write, minus their tool
-// attributes, so a packet PicLite writes looks like one the curator could have.
+// attributes, so a packet Stainich writes looks like one the curator could have.
 const (
 	xmpPacketOpen = `<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>` + "\n" +
 		`<x:xmpmeta xmlns:x="adobe:ns:meta/">` + "\n" +
@@ -119,7 +119,7 @@ func encodeSidecarXMP(s Sidecar) []byte {
 	return buf.Bytes()
 }
 
-// ParseSidecarXMP reads the fields PicLite stores from an XMP packet. Parsing is
+// ParseSidecarXMP reads the fields Stainich stores from an XMP packet. Parsing is
 // lenient: a truncated packet keeps whatever was read before the break, because
 // half a caption is still better than none. What is not lenient is the packet
 // check, so a non-XMP part is refused instead of silently ignored.

@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 // ---- Timeline ----
@@ -236,8 +236,8 @@ func (h *Handler) handleLibraries(w http.ResponseWriter, r *http.Request) {
 			"id":             id,
 			"ownerId":        auth.User.ID,
 			"name":           lib.Name,
-			"createdAt":      isoTime(picliteStartedAt),
-			"updatedAt":      isoTime(picliteStartedAt),
+			"createdAt":      isoTime(stainichStartedAt),
+			"updatedAt":      isoTime(stainichStartedAt),
 			"assetCount":     counts[id],
 			"importPaths":    []string{lib.Prefix},
 			"excludedAssets": []any{},
@@ -252,7 +252,7 @@ func (h *Handler) handleSocketIOGet(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=UTF-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(`0{"sid":"piclite","upgrades":[],"pingInterval":25000,"pingTimeout":20000,"maxPayload":1000000}`))
+	_, _ = w.Write([]byte(`0{"sid":"stainich","upgrades":[],"pingInterval":25000,"pingTimeout":20000,"maxPayload":1000000}`))
 }
 
 func (h *Handler) handleSocketIOPost(w http.ResponseWriter, r *http.Request) {

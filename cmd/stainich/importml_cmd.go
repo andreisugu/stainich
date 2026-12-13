@@ -15,7 +15,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/andreisugu/piclite/internal/importer"
+	"github.com/andreisugu/stainich/internal/importer"
 )
 
 // import-ml loads machine-learning output that the old Immich database still
@@ -27,7 +27,7 @@ import (
 // while it runs, and a batch at a time is all it takes.
 func runImportML(args []string) error {
 	fs := flag.NewFlagSet("import-ml", flag.ExitOnError)
-	configPath := fs.String("config", "/etc/piclite/config.yml", "path to config.yml")
+	configPath := fs.String("config", "/etc/stainich/config.yml", "path to config.yml")
 	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
 	kind := fs.String("kind", "clip", "what the CSV holds: clip = (checksum, vector text) pairs")
 	file := fs.String("file", "", "path to a CSV export (.csv/.csv.gz), or - to read stdin")

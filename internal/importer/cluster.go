@@ -13,7 +13,7 @@ import (
 // "\connect <database>" directive, then a closing epilogue. A plain pg_dump
 // file is a single such stream with no "\connect" boundaries.
 //
-// PicLite only imports Immich, so clusterSections tracks the section
+// Stainich only imports Immich, so clusterSections tracks the section
 // boundaries and decides which COPY blocks are in scope. Selection is
 // explicit, never a guess: the database names declared in the preamble
 // ("CREATE DATABASE ...") are recorded, and the first name in

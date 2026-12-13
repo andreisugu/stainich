@@ -44,8 +44,8 @@ func (m *routeMux) patternContains(substr string) []string {
 	return out
 }
 
-// New constructs the PicLite HTTP handler and registers every Immich v3.4.2
-// compatible route plus the PicLite admin endpoints.
+// New constructs the Stainich HTTP handler and registers every Immich v3.4.2
+// compatible route plus the Stainich admin endpoints.
 // maintenanceActive reports the cached maintenance flag, loading it from meta on
 // first use. The flag lives in the database, but reading it per request would put
 // a query in front of every thumbnail; the toggle refreshes this copy instead.
@@ -311,11 +311,11 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("GET /api/socket.io/", h.handleSocketIOGet)
 	mux.HandleFunc("POST /api/socket.io/", h.handleSocketIOPost)
 
-	// ---- PicLite admin ----
-	mux.HandleFunc("GET /api/piclite/stats", h.handlePicLiteStats)
-	mux.HandleFunc("GET /api/piclite/scan", h.handlePicLiteScanStatus)
-	mux.HandleFunc("POST /api/piclite/scan", h.handlePicLiteScanTrigger)
-	mux.HandleFunc("POST /api/piclite/backup", h.handlePicLiteBackup)
+	// ---- Stainich admin ----
+	mux.HandleFunc("GET /api/stainich/stats", h.handleStainichStats)
+	mux.HandleFunc("GET /api/stainich/scan", h.handleStainichScanStatus)
+	mux.HandleFunc("POST /api/stainich/scan", h.handleStainichScanTrigger)
+	mux.HandleFunc("POST /api/stainich/backup", h.handleStainichBackup)
 
 	// ---- Assets ----
 	mux.HandleFunc("POST /api/assets", h.handleUploadAsset)

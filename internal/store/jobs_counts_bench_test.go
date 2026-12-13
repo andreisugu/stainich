@@ -70,7 +70,7 @@ func seedBenchJobs(tb testing.TB, s *Store) {
 
 func newBenchStore(tb testing.TB) *Store {
 	tb.Helper()
-	s, err := Open(filepath.Join(tb.TempDir(), "piclite.db"))
+	s, err := Open(filepath.Join(tb.TempDir(), "stainich.db"))
 	if err != nil {
 		tb.Fatalf("Open: %v", err)
 	}

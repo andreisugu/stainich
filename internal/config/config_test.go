@@ -216,7 +216,7 @@ func TestLoadStreamSignPath(t *testing.T) {
 		want string
 	}{
 		{name: "unset uses the historical default", yaml: "listen_addr: 127.0.0.1:1\n", want: "/stream/"},
-		{name: "custom prefix survives load", yaml: "stream_sign_path: /piclite-stream/\n", want: "/piclite-stream/"},
+		{name: "custom prefix survives load", yaml: "stream_sign_path: /stainich-stream/\n", want: "/stainich-stream/"},
 		{name: "missing slashes are completed", yaml: "stream_sign_path: signed\n", want: "/signed/"},
 		{name: "surrounding space is trimmed", yaml: "stream_sign_path: \"  /media/  \"\n", want: "/media/"},
 	}
@@ -309,5 +309,35 @@ func TestLoadAllowedOrigins(t *testing.T) {
 	}
 	if len(empty.AllowedOrigins) != 0 {
 		t.Fatalf("AllowedOrigins = %#v, want none", empty.AllowedOrigins)
+	}
+}
+
+// TestDBPathPrefersTheLegacyDatabase pins the upgrade path. A fresh data
+// directory gets DBName, while a deployment that still holds the pre-rename
+// LegacyDBName keeps opening that file rather than silently starting on an
+// empty database. Once the new file exists it wins, so the legacy file is only
+// ever a fallback.
+func TestDBPathPrefersTheLegacyDatabase(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &Config{DataDir: dir}
+
+	if got, want := cfg.DBPath(), filepath.Join(dir, DBName); got != want {
+		t.Fatalf("fresh DBPath = %q, want %q", got, want)
+	}
+
+	legacy := filepath.Join(dir, LegacyDBName)
+	if err := os.WriteFile(legacy, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write legacy database: %v", err)
+	}
+	if got := cfg.DBPath(); got != legacy {
+		t.Fatalf("DBPath = %q, want the legacy file %q", got, legacy)
+	}
+
+	current := filepath.Join(dir, DBName)
+	if err := os.WriteFile(current, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write current database: %v", err)
+	}
+	if got := cfg.DBPath(); got != current {
+		t.Fatalf("DBPath = %q, want %q", got, current)
 	}
 }

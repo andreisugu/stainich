@@ -1,6 +1,6 @@
 # Search
 
-Three different things answer to "search" in PicLite, and they have very
+Three different things answer to "search" in Stainich, and they have very
 different costs.
 
 ## 1. Metadata search — `POST /api/search/metadata`
@@ -27,7 +27,7 @@ The server does not read text off images. A worker does, and posts lines back;
 they are stored in `asset_ocr` and folded into the FTS row for that asset, so
 recognised text is searchable through metadata search with no second index.
 
-`tools/worker/piclite_worker.py` implements it with RapidOCR, no GPU and no
+`tools/worker/stainich_worker.py` implements it with RapidOCR, no GPU and no
 torch. Cost is mostly the number of text boxes: a sparse screenshot is 0.2 s, a
 dense one with two hundred lines is 3–8 s, because every box is a recognition
 pass.
@@ -42,7 +42,7 @@ Two halves:
 - **query embeddings** (`clip-text` jobs) cached in `clip_text_embeddings`.
 
 Streaming 453 MB per query is not answerable under a 192 MB cap, so
-`piclite clip-index` also writes `clip_index`: the same vectors quantised to
+`stainich clip-index` also writes `clip_index`: the same vectors quantised to
 512 B and tagged with their nearest centroid, plus the centroids themselves.
 A query scores 1k–4k centroids and then reads eight buckets — around 1.7k
 candidates instead of the whole library. Until the index exists, smart search

@@ -35,7 +35,7 @@ func NewUpdateID() string {
 		b[10:16])
 }
 
-// User represents a PicLite / Immich account.
+// User represents a Stainich / Immich account.
 type User struct {
 	ID                   string     `json:"id"`
 	Email                string     `json:"email"`

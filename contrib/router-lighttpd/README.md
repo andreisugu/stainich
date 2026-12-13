@@ -5,7 +5,7 @@ already run [lighttpd](https://www.lighttpd.net/) with `mod_magnet`. It
 implements the contract in [`docs/signed-urls.md`](../../docs/signed-urls.md)
 in about 150 lines of Lua, with no daemon, no package and no write access.
 
-PicLite does not depend on it: the default build, the default config and the
+Stainich does not depend on it: the default build, the default config and the
 main documentation assume nothing about the host that serves the bytes. The
 built-in proxy mode works with no signer at all. Anything that can validate the
 HMAC - nginx `secure_link`, a `http.server` handler, a Cloudflare Worker - is
@@ -24,16 +24,16 @@ equally valid.
 1. Copy the handler and make the secret available (never commit it):
 
    ```sh
-   install -m 0755 piclite-stream.lua /etc/lighttpd/piclite-stream.lua
-   umask 077 && head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > /etc/lighttpd/piclite-stream.secret
-   echo >> /etc/lighttpd/piclite-stream.secret
+   install -m 0755 stainich-stream.lua /etc/lighttpd/stainich-stream.lua
+   umask 077 && head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > /etc/lighttpd/stainich-stream.secret
+   echo >> /etc/lighttpd/stainich-stream.secret
    ```
 
-   The script reads that file by default; `PICLITE_STREAM_SECRET_FILE`
-   overrides the path. Keep it at least 16 bytes and identical to PicLite's
+   The script reads that file by default; `STAINICH_STREAM_SECRET_FILE`
+   overrides the path. Keep it at least 16 bytes and identical to Stainich's
    `stream_secret_file`.
 
-2. Add the block from `lighttpd-piclite-stream.conf` to `lighttpd.conf`. If the
+2. Add the block from `lighttpd-stainich-stream.conf` to `lighttpd.conf`. If the
    rest of the site uses Basic auth, exclude the prefix from it - the signature
    is the authorization.
 
@@ -50,12 +50,12 @@ equally valid.
    `systemctl restart` is the fallback. Keep a timestamped copy of
    `lighttpd.conf` so a bad change is one restore away.
 
-4. Point PicLite at it and restart PicLite:
+4. Point Stainich at it and restart Stainich:
 
    ```yaml
    stream_base_url: "https://media.example.com"   # the prefix is appended
-   stream_sign_path: "/piclite-stream/"
-   stream_secret_file: "/etc/piclite/stream.secret"
+   stream_sign_path: "/stainich-stream/"
+   stream_secret_file: "/etc/stainich/stream.secret"
    ```
 
 `PREFIX` at the top of the script must equal `stream_sign_path` and the
@@ -65,9 +65,9 @@ itself (`physical.doc-root`), so there is no second copy of that path.
 ## Verify
 
 ```sh
-# A 302 from PicLite, followed to this host:
+# A 302 from Stainich, followed to this host:
 curl -sS -o /tmp/x -w '%{http_code} %{size_download}\n' -L \
-  -H "Authorization: Bearer $PICLITE_TOKEN" \
+  -H "Authorization: Bearer $STAINICH_TOKEN" \
   "https://photos.example.com/api/assets/$ASSET_ID/original"
 
 # Same bytes as the file itself:

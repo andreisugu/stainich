@@ -12,11 +12,11 @@ import (
 )
 
 // TestFrameDecodesFixture runs only when a real video is pointed at by
-// PICLITE_VTHUMB_FIXTURE, because no H.264 sample belongs in the repository.
+// STAINICH_VTHUMB_FIXTURE, because no H.264 sample belongs in the repository.
 func TestFrameDecodesFixture(t *testing.T) {
-	path := os.Getenv("PICLITE_VTHUMB_FIXTURE")
+	path := os.Getenv("STAINICH_VTHUMB_FIXTURE")
 	if path == "" {
-		t.Skip("set PICLITE_VTHUMB_FIXTURE to a video file to run this")
+		t.Skip("set STAINICH_VTHUMB_FIXTURE to a video file to run this")
 	}
 	file, err := os.Open(path)
 	if err != nil {

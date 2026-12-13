@@ -1,6 +1,6 @@
 # Machine-learning parity with Immich
 
-Smart search is the one feature where PicLite does not just store what Immich
+Smart search is the one feature where Stainich does not just store what Immich
 stored — it depends on a *model* producing the same numbers, on the other side
 of a network boundary, in a worker nobody versioned. This is the measured story
 of that going wrong, what was done about it without touching the model, and the
@@ -46,7 +46,7 @@ This document does not fix the worker. It stops depending on it:
 2. rebuild the smart-search index over them;
 3. prove the ranking now comes from CLIP.
 
-## The importer: `piclite import-ml`
+## The importer: `stainich import-ml`
 
 Immich's `smart_search` table holds one 512-dim vector per asset, keyed by asset
 id. Our database shares no ids with it — only checksums. So the export is a join
@@ -62,7 +62,7 @@ That produces 220,296 rows and 1.4 GB of text (pgvector's `[0.0054,0.0209,...]`
 form, ~6.4 KB per row). Gzipped it is 625 MB, which is what crosses the network.
 
 ```sh
-piclite import-ml --config /etc/piclite/config.yml --kind clip \
+stainich import-ml --config /etc/stainich/config.yml --kind clip \
     --file /var/tmp/smart_search.csv.gz --replace
 ```
 
@@ -168,14 +168,14 @@ worth recording because each one cost a run.
    upgrading it to a write after the API wrote anything in between fails at once
    — the busy handler is not consulted for a snapshot upgrade. Resolution moved
    to the read pool; the transaction only writes.
-2. **A concurrent `piclite clip-index` holds the writer for its whole assign
+2. **A concurrent `stainich clip-index` holds the writer for its whole assign
    pass.** One was started by another job at 00:17, trained its centroids
    read-only, then took the write lock for the assign transaction, and the
    import in flight lost it for longer than the 32 s the retry budget covers
    (ten attempts, 250 ms doubling to 5 s) and exited 1 with
    `store: writer busy`. Nothing was corrupted: batches are atomic, so the
    import was resumed from the next row with
-   `zcat ... | tail -n +165001 | piclite import-ml --file -`. The lesson is
+   `zcat ... | tail -n +165001 | stainich import-ml --file -`. The lesson is
    operational: do not run a rebuild and an import on the same database, which
    is exactly why the rebuild pauses the queues.
 3. **The host, not the importer.** On an idle copy of the database, 5,000 rows
@@ -201,7 +201,7 @@ completing a job in that window waits or fails:
 ```sh
 curl -X PUT -H "x-api-key: $KEY" -H 'content-type: application/json' \
      -d '{"command":"pause"}' http://127.0.0.1:2283/api/jobs/smartSearch
-/opt/piclite/bin/piclite clip-index --config /etc/piclite/config.yml --buckets 128 --quiet
+/opt/stainich/bin/stainich clip-index --config /etc/stainich/config.yml --buckets 128 --quiet
 ```
 
 Measured on the live 1.5 GB database:
@@ -327,7 +327,7 @@ nearly so:
 ### The graph index, measured: latency yes, recall no
 
 The bucket index was replaced in design by a navigable graph over the same int8
-vectors (`clip_graph`, built by `piclite clip-graph`). It was built and measured
+vectors (`clip_graph`, built by `stainich clip-graph`). It was built and measured
 on a copy of the live index, on two cores, and **it does not ship**: it meets the
 query budgets comfortably and misses the recall bar by a wide margin.
 
@@ -442,7 +442,7 @@ Three things, in the order they matter.
    database, of which only the three proved here are known to be in CLIP space.
    They are cache entries, so the cheapest fix is
    `DELETE FROM clip_text_embeddings` once the worker is right, and
-   `piclite clip-index` again so no quantised row outlives its vector.
+   `stainich clip-index` again so no quantised row outlives its vector.
 
 What is *not* a gap any more: the image half. 220,242 of 221,309 live assets
 (99.5%) now carry the vector Immich computed, and a full re-run of the importer
@@ -464,7 +464,7 @@ ended, with the numbers that changed:
 
 ### The three faults that were not the model
 
-1. **The worker used the wrong weights.** `tools/worker/piclite_worker.py` runs
+1. **The worker used the wrong weights.** `tools/worker/stainich_worker.py` runs
    open_clip, and the launcher left its defaults at
    `ViT-B-32` / `laion2b_s34b_b79k`. The library and the reference are
    `ViT-B-32__openai`. Two spaces, hence the −0.01: every new vector was
@@ -507,4 +507,4 @@ through complete, so no figure above was re-derived. What did change is the
 store: `synchronous=FULL`, a 64 MiB WAL limit, a truncated checkpoint on close,
 and a shutdown path that cancels requests instead of being killed with them in
 flight (`3a9761e`). The incident, its causes and the salvage are in
-[`freevm-db-recovery.md`](freevm-db-recovery.md).
+[`db-recovery-2026-12.md`](db-recovery-2026-12.md).

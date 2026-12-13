@@ -1,37 +1,37 @@
--- piclite-stream.lua - optional signed-URL verifier for lighttpd (mod_magnet)
+-- stainich-stream.lua - optional signed-URL verifier for lighttpd (mod_magnet)
 --
--- Implements the PicLite signed-URL contract, see docs/signed-urls.md:
+-- Implements the Stainich signed-URL contract, see docs/signed-urls.md:
 --
 --   message  = PREFIX .. escaped_path .. "|" .. exp
 --   sig      = hex HMAC-SHA256(secret, message)
 --   request  GET PREFIX..escaped_path?exp=<unix seconds>&sig=<sig>
 --
 -- The signature is checked against the raw (still percent-encoded) path, which
--- is exactly what PicLite signed. The file itself is served by mod_staticfile,
+-- is exactly what Stainich signed. The file itself is served by mod_staticfile,
 -- so Range (206), HEAD, Content-Type, Content-Length and ETag come from
 -- lighttpd. Nothing is written anywhere.
 --
 -- Wiring (the URL conditional decides where this runs):
 --
---   $HTTP["url"] =~ "^/piclite-stream/" {
+--   $HTTP["url"] =~ "^/stainich-stream/" {
 --     webdav.activate = "disable"
 --     dir-listing.activate = "disable"
---     magnet.attract-physical-path-to = ( "/etc/lighttpd/piclite-stream.lua" )
+--     magnet.attract-physical-path-to = ( "/etc/lighttpd/stainich-stream.lua" )
 --   }
 --
--- Keep PREFIX equal to PicLite's stream_sign_path and to the conditional above.
+-- Keep PREFIX equal to Stainich's stream_sign_path and to the conditional above.
 
-local PREFIX = "/piclite-stream/"
+local PREFIX = "/stainich-stream/"
 
--- Secret material: one line, identical to PicLite's stream_secret_file. The
+-- Secret material: one line, identical to Stainich's stream_secret_file. The
 -- environment override keeps deployments that store it elsewhere simple.
-local SECRET_FILE = os.getenv("PICLITE_STREAM_SECRET_FILE") or "/etc/lighttpd/piclite-stream.secret"
+local SECRET_FILE = os.getenv("STAINICH_STREAM_SECRET_FILE") or "/etc/lighttpd/stainich-stream.secret"
 local MIN_SECRET_LEN = 16
 
 local r = lighty.r
 local resp = r.resp_header
 
--- Media elements are usually loaded from the PicLite origin, not from here.
+-- Media elements are usually loaded from the Stainich origin, not from here.
 resp["Access-Control-Allow-Origin"] = "*"
 resp["Access-Control-Allow-Methods"] = "GET, HEAD, OPTIONS"
 resp["Access-Control-Allow-Headers"] = "Range, If-Range"

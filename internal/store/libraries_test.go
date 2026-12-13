@@ -12,7 +12,7 @@ func libraryAsset(t *testing.T, s *Store, ownerID, originalPath string) *Asset {
 	a := &Asset{
 		OwnerID:          ownerID,
 		DeviceAssetID:    originalPath,
-		DeviceID:         "piclite-scanner",
+		DeviceID:         "stainich-scanner",
 		Type:             "IMAGE",
 		OriginalPath:     originalPath,
 		OriginalFileName: "photo.jpg",
@@ -32,7 +32,7 @@ func countFor(counts map[string]int, id string) int { return counts[id] }
 // TestCountAssetsByLibrary pins the ownership rule: an asset belongs to the
 // configured library with the longest matching path prefix, counted once,
 // excluding trashed assets. Imported assets carry an upstream library id that
-// is unrelated to PicLite's configured libraries, so their path decides.
+// is unrelated to Stainich's configured libraries, so their path decides.
 func TestCountAssetsByLibrary(t *testing.T) {
 	s := newTestStore(t)
 	owner := mustUser(t, s, "libraries@example.com")

@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 // The OAuth surface and the album collaborator role. This server has no OAuth

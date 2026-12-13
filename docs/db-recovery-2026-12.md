@@ -1,6 +1,6 @@
 # The 2026-12-12 database truncation, and what was salvaged
 
-`piclite-face-redetect.service` failed on 2026-12-12 with
+`stainich-face-redetect.service` failed on 2026-12-12 with
 `sqlite3.DatabaseError: database disk image is malformed`. Nothing else on the
 host looked wrong: no ext4 errors, no I/O errors, no OOM kill in any log. The
 database was truncating itself from the tail while every other signal said the
@@ -33,7 +33,7 @@ reached the platter, while the header in page 1 still promised a file of
    `swapfile.swap` failed, leaving the host on 0 swap. A dirty page that is only
    committed on a 30-second timer needs that timer to fire; a box with no swap
    and ten hard reboots in an afternoon does not reliably get it.
-2. **`piclite` was killed instead of closed.** Graceful shutdown timed out at
+2. **`stainich` was killed instead of closed.** Graceful shutdown timed out at
    20 s and the unit ended on `context deadline exceeded`. `http.Server` had no
    `BaseContext`, so in-flight requests and their writes were still running while
    the process was being taken down, and no checkpoint had a chance to run.
@@ -41,11 +41,11 @@ reached the platter, while the header in page 1 still promised a file of
    99.6% of it stale frames** that had never been checkpointed away. `NORMAL` is
    the mode that trusts the filesystem to still have the tail, and the tail was
    the largest part of the file's uncommitted state.
-4. **A second write handle.** `piclite-face-redetect.service` opened the database
+4. **A second write handle.** `stainich-face-redetect.service` opened the database
    again, as `root`. One SQLite file, two handles, two ideas of its state.
 
 Separately, and worse for the service than for the file,
-`piclite-clip-index.service` ran uncapped — `Nice=10`, no `CPUQuota` — every 2
+`stainich-clip-index.service` ran uncapped — `Nice=10`, no `CPUQuota` — every 2
 hours and 10 minutes after boot, held the SQLite write lock for more than 20
 minutes, and drove the load average to **4.01** on a 2-core host. The import and
 rebuild timings in [`ml-parity.md`](ml-parity.md) were measured under that
@@ -112,7 +112,7 @@ Verified on the result, before it replaced anything:
 | SHA256 | `d60b683b…` |
 
 The cold original is kept at
-`/var/lib/piclite/quarantine-20261213/piclite.db` and is not to be written to. It
+`/var/lib/stainich/quarantine-20261213/stainich.db` and is not to be written to. It
 is the only remaining evidence of what the failure looked like, and the only way
 to answer a question about a row the bisection skipped.
 
@@ -145,17 +145,17 @@ already held it, and pruning them is part of the reclaim recorded in
 
 ### In systemd on `freeVM`
 
-Drop-ins rather than unit rewrites, applied to `piclite-clip-index`,
-`piclite-backup` and `piclite-face-redetect`:
+Drop-ins rather than unit rewrites, applied to `stainich-clip-index`,
+`stainich-backup` and `stainich-face-redetect`:
 
 | Setting | Value | Why |
 | --- | --- | --- |
 | `CPUQuota` | `15%` | the rebuild is bounded work, not a reason to starve the API |
 | `Nice` | `19` | background by default, not by accident |
 | `IOSchedulingClass` | `idle` | its I/O must never outrank a request |
-| `MemoryHigh` / `MemoryMax` | `180M` / `256M` (`piclite-clip-index`) | the index pass peaks well inside this |
+| `MemoryHigh` / `MemoryMax` | `180M` / `256M` (`stainich-clip-index`) | the index pass peaks well inside this |
 
-`piclite-face-redetect` runs as `User=piclite` / `Group=piclite` instead of
+`stainich-face-redetect` runs as `User=stainich` / `Group=stainich` instead of
 `root`, so it no longer holds a second write handle as a different user.
 
 The timer cadence was slowed, because every 2 hours is not what this library
@@ -167,7 +167,7 @@ OnUnitActiveSec=12h
 RandomizedDelaySec=15m
 ```
 
-and `piclite-clip-index.timer` and `piclite-face-redetect.timer` are disabled for
+and `stainich-clip-index.timer` and `stainich-face-redetect.timer` are disabled for
 as long as the external workers are stopped, so the host does not rebuild an
 index nobody is feeding.
 

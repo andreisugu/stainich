@@ -19,26 +19,26 @@ import (
 
 const sqliteMagic = "SQLite format 3\x00"
 
-func TestPicLiteBackupStreamsGzippedSnapshot(t *testing.T) {
+func TestStainichBackupStreamsGzippedSnapshot(t *testing.T) {
 	fx := newHardeningServer(t)
 
-	resp, body := w5Do(t, http.MethodPost, fx.srv.URL+"/api/piclite/backup", fx.token, nil, nil)
+	resp, body := w5Do(t, http.MethodPost, fx.srv.URL+"/api/stainich/backup", fx.token, nil, nil)
 	w5RequireStatus(t, "backup", resp, http.StatusOK)
 	answer := w5DecodeMap(t, body)
 	if answer["successful"] != true {
 		t.Fatalf("backup answer = %#v, want successful", answer)
 	}
-	if got := w5StringField(t, answer, "path"); got != "backups/piclite.db.gz" {
+	if got := w5StringField(t, answer, "path"); got != "backups/stainich.db.gz" {
 		t.Fatalf("backup path = %q, want the default", got)
 	}
-	uploaded, ok := fx.mock.file("/backups/piclite.db.gz")
+	uploaded, ok := fx.mock.file("/backups/stainich.db.gz")
 	if !ok {
 		t.Fatalf("the backup never reached WebDAV: %v", fx.mock.w5Calls())
 	}
 	if size, _ := answer["bytes"].(float64); int64(size) != int64(len(uploaded)) {
 		t.Fatalf("answer bytes = %v, want the %d bytes uploaded", answer["bytes"], len(uploaded))
 	}
-	if contentType := fx.mock.types["/backups/piclite.db.gz"]; contentType != "application/gzip" {
+	if contentType := fx.mock.types["/backups/stainich.db.gz"]; contentType != "application/gzip" {
 		t.Fatalf("upload content type = %q, want application/gzip", contentType)
 	}
 
@@ -63,7 +63,7 @@ func TestPicLiteBackupStreamsGzippedSnapshot(t *testing.T) {
 		t.Fatalf("read data dir: %v", err)
 	}
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), ".piclite-backup-") {
+		if strings.HasPrefix(entry.Name(), ".stainich-backup-") {
 			t.Fatalf("backup left %s behind", filepath.Join(fx.cfg.DataDir, entry.Name()))
 		}
 	}

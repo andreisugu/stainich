@@ -1,6 +1,6 @@
 # Built binaries
-/piclite
-/piclite.exe
+/stainich
+/stainich.exe
 /dist/
 
 # SQLite database and its write-ahead log

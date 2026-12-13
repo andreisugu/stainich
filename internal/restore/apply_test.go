@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// makeDB writes a small but realistic piclite-shaped database at path, tagged
+// makeDB writes a small but realistic stainich-shaped database at path, tagged
 // with value so a test can tell which database is currently live.
 func makeDB(t *testing.T, path, value string) {
 	t.Helper()
@@ -154,7 +154,7 @@ func TestApplyStagedDiscardsExpiredMarker(t *testing.T) {
 	}
 }
 
-// TestApplyStagedRefusesGarbage: a staged file that is not a piclite database
+// TestApplyStagedRefusesGarbage: a staged file that is not a stainich database
 // must leave the live one untouched, marker included, and report failure.
 func TestApplyStagedRefusesGarbage(t *testing.T) {
 	dir := t.TempDir()
@@ -174,7 +174,7 @@ func TestApplyStagedRefusesGarbage(t *testing.T) {
 	}
 }
 
-// TestApplyFileAcceptsGzippedBackup covers the operator path: the dumps piclite
+// TestApplyFileAcceptsGzippedBackup covers the operator path: the dumps stainich
 // writes are gzipped, so restoring one must not need a manual gunzip.
 func TestApplyFileAcceptsGzippedBackup(t *testing.T) {
 	dir := t.TempDir()
@@ -213,7 +213,7 @@ func TestApplyFileAcceptsGzippedBackup(t *testing.T) {
 	}
 }
 
-// TestValidateRejectsForeignDatabase: a plain SQLite file that is not piclite
+// TestValidateRejectsForeignDatabase: a plain SQLite file that is not stainich
 // must not be restorable.
 func TestValidateRejectsForeignDatabase(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "foreign.db")
@@ -231,7 +231,7 @@ func TestValidateRejectsForeignDatabase(t *testing.T) {
 	}
 }
 
-// TestApplyFileRefusesForeignBackup: a file that is not a piclite database must
+// TestApplyFileRefusesForeignBackup: a file that is not a stainich database must
 // be rejected before the live one is touched, however the operator got it.
 func TestApplyFileRefusesForeignBackup(t *testing.T) {
 	dir := t.TempDir()
@@ -280,5 +280,38 @@ func TestValidateRejectsTruncatedFile(t *testing.T) {
 	}
 	if err := Validate(empty); err == nil {
 		t.Fatalf("Validate accepted a file shorter than a header")
+	}
+}
+
+// TestApplyStagedSwapsTheLegacyDatabase: a deployment that has not started
+// under the new name yet still holds the pre-rename database. The restore must
+// swap that file, not create a second database beside the one the service
+// actually opens.
+func TestApplyStagedSwapsTheLegacyDatabase(t *testing.T) {
+	dir := t.TempDir()
+	live := filepath.Join(dir, legacyDBName)
+	staged := filepath.Join(dir, StagedName)
+	makeDB(t, live, "current")
+	makeDB(t, staged, "from-backup")
+
+	now := time.Now().UTC()
+	writeMarker(t, dir, Marker{
+		Backup:    "backup-2026.db.gz",
+		Staged:    staged,
+		ExpiresAt: now.Add(30 * time.Minute).Format(time.RFC3339),
+	})
+
+	applied, err := ApplyStaged(dir, now, nil, Options{})
+	if err != nil {
+		t.Fatalf("ApplyStaged: %v", err)
+	}
+	if !applied {
+		t.Fatalf("applied = false, want true")
+	}
+	if got := readMeta(t, live, "test.tag"); got != "from-backup" {
+		t.Fatalf("legacy database tag = %q, want the restored one", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, DBName)); !os.IsNotExist(err) {
+		t.Fatalf("%s was created beside the legacy database", DBName)
 	}
 }

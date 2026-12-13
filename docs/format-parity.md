@@ -1,6 +1,6 @@
 # Format and extension parity with Immich
 
-What Immich accepts and produces, what PicLite does today, and where the gaps
+What Immich accepts and produces, what Stainich does today, and where the gaps
 are. Status measured against Immich's published list
 (`docs.immich.app/features/supported-formats` plus
 `server/src/utils/mime-types.ts`) and against this tree on 2026-12-11.
@@ -11,7 +11,7 @@ Three different questions are easy to confuse, so they are separated here:
 2. **Stored** — the upload is accepted and the row exists.
 3. **Thumbnailed** — a picture can be rendered for it.
 
-PicLite stores more than it can render. That is the whole gap.
+Stainich stores more than it can render. That is the whole gap.
 
 ## Images
 
@@ -63,7 +63,7 @@ Matroska and FLV rotations are not read at all.
 
 ## Behaviour that is not about a codec
 
-| Area | Immich | PicLite |
+| Area | Immich | Stainich |
 | --- | --- | --- |
 | Transcoding / HLS | H.264/VP9 renditions, adaptive playback | none, by decision; originals served as stored |
 | Video thumbnails | ffmpeg, every supported container | one H.264 keyframe, mp4/mkv/flv only |

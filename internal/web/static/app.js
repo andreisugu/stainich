@@ -1,11 +1,11 @@
-/* PicLite Web UI — zero-framework, zero-build, zero external requests. */
+/* Stainich Web UI — zero-framework, zero-build, zero external requests. */
 (function () {
   'use strict';
 
   var API = '/api';
-  var TOKEN_KEY = 'piclite.token';
-  var DEVICE_KEY = 'piclite.device';
-  var ADMIN_KEY = 'piclite.admin';
+  var TOKEN_KEY = 'stainich.token';
+  var DEVICE_KEY = 'stainich.device';
+  var ADMIN_KEY = 'stainich.admin';
   var PAGE_SIZE = 100;
   var IS_MOBILE = function () { return window.matchMedia('(max-width: 900px)').matches; };
 
@@ -189,7 +189,7 @@
     var id = '';
     try { id = localStorage.getItem(DEVICE_KEY) || ''; } catch (e) { /* ignore */ }
     if (!id) {
-      id = 'piclite-web-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+      id = 'stainich-web-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
       try { localStorage.setItem(DEVICE_KEY, id); } catch (e) { /* ignore */ }
     }
     return id;
@@ -663,7 +663,7 @@
       mode: 'timeline',
       params: {},
       emptyTitle: 'Your library is empty',
-      emptyText: 'Upload photos or videos, or point PicLite at your WebDAV libraries from the Admin page.',
+      emptyText: 'Upload photos or videos, or point Stainich at your WebDAV libraries from the Admin page.',
       emptyAction: actionButton('Upload photos', 'upload', function () { navigate('/upload'); }, 'primary')
     });
   }
@@ -1592,7 +1592,7 @@
       var empty = el('div', 'empty');
       empty.appendChild(icon('people'));
       empty.appendChild(el('h3', '', 'No named people yet'));
-      empty.appendChild(el('p', '', 'Named faces from your Immich backup will appear here. PicLite does not run any ML models.'));
+      empty.appendChild(el('p', '', 'Named faces from your Immich backup will appear here. Stainich does not run any ML models.'));
       view.appendChild(empty);
       return;
     }
@@ -1996,7 +1996,7 @@
       var empty = el('div', 'empty');
       empty.appendChild(icon('shield'));
       empty.appendChild(el('h3', '', 'Admins only'));
-      empty.appendChild(el('p', '', 'Sign in with an administrator account to manage PicLite.'));
+      empty.appendChild(el('p', '', 'Sign in with an administrator account to manage Stainich.'));
       denied.appendChild(empty);
       return;
     }
@@ -2041,7 +2041,7 @@
     var scanBtn = actionButton('Scan WebDAV libraries', 'refresh', async function () {
       scanBtn.disabled = true;
       try {
-        await api('/piclite/scan', { method: 'POST' });
+        await api('/stainich/scan', { method: 'POST' });
         toast('Scan started', 'success');
         await refreshScan();
       } catch (err) {
@@ -2073,7 +2073,7 @@
       var iconEl = backupBtn.querySelector('.icon');
       if (iconEl) iconEl.replaceWith(el('span', 'spinner'));
       try {
-        var res = await api('/piclite/backup', { method: 'POST' });
+        var res = await api('/stainich/backup', { method: 'POST' });
         var text = res && (res.path || res.file || res.message) ? (res.path || res.file || res.message) : 'Backup complete';
         if (res && res.bytes) text += ' · ' + humanBytes(res.bytes);
         toast(text, 'success');
@@ -2131,7 +2131,7 @@
     var step2 = el('li', '', 'Server URL: ');
     step2.appendChild(el('code', '', location.origin));
     steps.appendChild(step2);
-    steps.appendChild(el('li', '', 'Sign in with your PicLite email and password. PicLite accepts Immich bcrypt hashes directly.'));
+    steps.appendChild(el('li', '', 'Sign in with your Stainich email and password. Stainich accepts Immich bcrypt hashes directly.'));
     steps.appendChild(el('li', '', 'The first sync pulls your timeline. Uploads stream straight to the WebDAV host with zero hairpin traffic.'));
     mobilePanel.appendChild(steps);
     var serverRow = codeBlock(location.origin);
@@ -2188,12 +2188,12 @@
 
     async function refreshStats() {
       try {
-        renderStats(await api('/piclite/stats'));
+        renderStats(await api('/stainich/stats'));
       } catch (e) { /* keep last values */ }
     }
 
     async function refreshScan() {
-      try { renderScan(await api('/piclite/scan')); } catch (e) { /* keep last values */ }
+      try { renderScan(await api('/stainich/scan')); } catch (e) { /* keep last values */ }
     }
 
     async function loadKeys() {
@@ -2303,7 +2303,7 @@
     var mark = el('span', 'brand-mark');
     mark.appendChild(icon('photos'));
     brand.appendChild(mark);
-    brand.appendChild(el('span', '', 'PicLite'));
+    brand.appendChild(el('span', '', 'Stainich'));
     head.appendChild(brand);
     head.appendChild(el('span', 'share-tag', 'Shared album'));
     app.appendChild(head);
@@ -2311,9 +2311,9 @@
     var titleWrap = el('div', 'share-title-wrap');
     var title = (link.album && link.album.albumName) || link.description || 'Shared photos';
     titleWrap.appendChild(el('h1', 'share-title', title));
-    titleWrap.appendChild(el('p', 'share-sub', assets.length + ' item' + (assets.length === 1 ? '' : 's') + ' · Shared via PicLite'));
+    titleWrap.appendChild(el('p', 'share-sub', assets.length + ' item' + (assets.length === 1 ? '' : 's') + ' · Shared via Stainich'));
     app.appendChild(titleWrap);
-    document.title = title + ' · PicLite';
+    document.title = title + ' · Stainich';
 
     var body = el('div', 'share-body');
     if (!assets.length) {
@@ -2331,7 +2331,7 @@
 
     var foot = el('footer', 'share-foot');
     foot.appendChild(document.createTextNode('Shared with '));
-    foot.appendChild(el('strong', '', 'PicLite'));
+    foot.appendChild(el('strong', '', 'Stainich'));
     app.appendChild(foot);
   }
 
@@ -2343,7 +2343,7 @@
     var mark = el('span', 'brand-mark');
     mark.appendChild(icon('photos'));
     brand.appendChild(mark);
-    brand.appendChild(el('span', 'auth-brand-name', 'PicLite'));
+    brand.appendChild(el('span', 'auth-brand-name', 'Stainich'));
     art.appendChild(brand);
 
     var copy = el('div', 'auth-copy');
@@ -2406,12 +2406,12 @@
     var mark = el('span', 'brand-mark');
     mark.appendChild(icon('photos'));
     mobileBrand.appendChild(mark);
-    mobileBrand.appendChild(el('span', 'auth-brand-name', 'PicLite'));
+    mobileBrand.appendChild(el('span', 'auth-brand-name', 'Stainich'));
     card.appendChild(mobileBrand);
 
     var setup = mode === 'setup';
     card.appendChild(el('div', 'auth-eyebrow', setup ? 'First run' : 'Welcome back'));
-    card.appendChild(el('h1', 'auth-title', setup ? 'Set up your library' : 'Sign in to PicLite'));
+    card.appendChild(el('h1', 'auth-title', setup ? 'Set up your library' : 'Sign in to Stainich'));
     card.appendChild(el('p', 'auth-sub', setup ? 'Create the first administrator account for this server.' : 'Your photos are waiting.'));
 
     var error = el('div', 'error-text');
@@ -2579,7 +2579,7 @@
     mark.appendChild(icon('photos'));
     head.appendChild(mark);
     var brandText = el('div', '');
-    brandText.appendChild(el('div', 'side-brand', 'PicLite'));
+    brandText.appendChild(el('div', 'side-brand', 'Stainich'));
     brandText.appendChild(el('div', 'side-tag', 'Photo library'));
     head.appendChild(brandText);
     sidebar.appendChild(head);
@@ -2649,7 +2649,7 @@
   function setHeader(title, subtitle, actions) {
     var titleEl = $('#page-title');
     if (!titleEl) return;
-    titleEl.textContent = title || 'PicLite';
+    titleEl.textContent = title || 'Stainich';
     var subEl = $('#page-subtitle');
     if (subEl) subEl.textContent = subtitle || '';
     var box = $('#page-actions');
@@ -2657,7 +2657,7 @@
       box.replaceChildren();
       (actions || []).forEach(function (item) { if (item) box.appendChild(item); });
     }
-    document.title = title ? title + ' · PicLite' : 'PicLite';
+    document.title = title ? title + ' · Stainich' : 'Stainich';
   }
 
   function renderErrorState(view, message, title) {
@@ -2762,7 +2762,7 @@
       route();
     } catch (err) {
       clearSession();
-      renderLogin(err && err.status === 401 ? '' : 'Could not reach PicLite: ' + (err.message || 'unknown error'));
+      renderLogin(err && err.status === 401 ? '' : 'Could not reach Stainich: ' + (err.message || 'unknown error'));
     }
   }
 

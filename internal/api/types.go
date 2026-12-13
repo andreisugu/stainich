@@ -1,4 +1,4 @@
-// Package api implements the Immich v3.4.2-compatible HTTP API plus PicLite
+// Package api implements the Immich v3.4.2-compatible HTTP API plus Stainich
 // admin endpoints (scan, backup, import status).
 package api
 
@@ -13,11 +13,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/andreisugu/piclite/internal/config"
-	"github.com/andreisugu/piclite/internal/media"
-	"github.com/andreisugu/piclite/internal/scanner"
-	"github.com/andreisugu/piclite/internal/storage"
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/config"
+	"github.com/andreisugu/stainich/internal/media"
+	"github.com/andreisugu/stainich/internal/scanner"
+	"github.com/andreisugu/stainich/internal/storage"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 // ServerVersion is the Immich API compatibility target.
@@ -27,13 +27,13 @@ const (
 	ImmichPatch = 2
 	// ImmichFeatureLevel is what /server/version advertises. It is not the
 	// release version: clients use it to decide which optional endpoint
-	// families exist. PicLite has no passkey/WebAuthn routes, so the honest
+	// families exist. Stainich has no passkey/WebAuthn routes, so the honest
 	// value is the password-login level. Raising it to
 	// ServerFeatureLevelPasskeys without registering those routes makes the
 	// app offer a login method the server cannot answer; the guard in
 	// capabilities_test.go fails in that case.
 	ImmichFeatureLevel = ServerFeatureLevelPassword
-	PicLiteVersion     = "1.0.0"
+	StainichVersion    = "1.0.0"
 )
 
 // Server feature levels from docs/immich-v3.4.2-ref/enum.ts (ServerFeatureLevel).

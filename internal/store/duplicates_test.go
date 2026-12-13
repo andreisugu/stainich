@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// TestDuplicateGroupsAreStructurallyEmpty: PicLite enforces one live asset per
+// TestDuplicateGroupsAreStructurallyEmpty: Stainich enforces one live asset per
 // (owner, checksum) with a partial unique index, so the dedupe screen has nothing
 // to show by design — duplicates are rejected at ingestion, not cleaned up later.
 // The endpoint still exists because the app calls it, and it must answer honestly.

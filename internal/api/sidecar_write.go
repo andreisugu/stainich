@@ -2,7 +2,7 @@ package api
 
 // XMP sidecar write-back: the second half of the sidecar story. The import half
 // reads the packet the mobile app uploads beside a photo; this half puts the
-// fields PicLite owns back on disk, so a description, rating or location edited
+// fields Stainich owns back on disk, so a description, rating or location edited
 // here reaches the original instead of living only in the database.
 //
 // Cost order, settled in docs/release-todo.md: PUT is idempotent, so the packet
@@ -20,8 +20,8 @@ import (
 	"log"
 	"time"
 
-	"github.com/andreisugu/piclite/internal/media"
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/media"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 // sidecarWriteTimeout bounds the one PUT or DELETE write-back sends. A slow

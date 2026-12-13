@@ -1,6 +1,6 @@
 #!/bin/sh
 # One-time setup for the face worker. Runs on a worker machine (PC/laptop),
-# never on the low-resource PicLite server.
+# never on the low-resource Stainich server.
 set -eu
 cd "$(dirname "$0")"
 
@@ -21,7 +21,7 @@ if [ ! -f yunet.onnx ]; then
 fi
 
 echo "Face worker ready. Create a scoped key on the server:"
-echo "  piclite apikey add --config /etc/piclite/config.yml \\"
+echo "  stainich apikey add --config /etc/stainich/config.yml \\"
 echo "    --email you@example.com --name face-worker --permissions worker.jobs"
 echo "Then run:"
-echo "  PICLITE_KEY_FILE=/path/to/key .venv/bin/python worker.py"
+echo "  STAINICH_KEY_FILE=/path/to/key .venv/bin/python worker.py"

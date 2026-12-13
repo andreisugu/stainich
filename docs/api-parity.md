@@ -1,7 +1,7 @@
 # Immich API parity
 
-What the Immich mobile app can and cannot do against PicLite, measured against
-the API surface PicLite claims to implement. Every statement here comes from a
+What the Immich mobile app can and cannot do against Stainich, measured against
+the API surface Stainich claims to implement. Every statement here comes from a
 diff or a live request, not from reading feature lists.
 
 Measured on 2026-12-10 against the v3.4.2 OpenAPI document (the same version
@@ -24,7 +24,7 @@ latency of the endpoints the app polls is measured and recorded separately in
 
 ## How this was measured
 
-1. PicLite's routes, straight from the mux: 263 patterns. Four metadata
+1. Stainich's routes, straight from the mux: 263 patterns. Four metadata
    operations are served through two dispatcher patterns, so the pattern count
    is two lower than the operation count.
 2. Baseline: 287 operations in the v3.4.2 spec (`open-api/immich-openapi-specs.json`
@@ -40,13 +40,13 @@ To refresh the numbers:
 
 ```sh
 grep -oE 'mux\.HandleFunc\("[A-Z]+ [^"]+"' internal/api/handler.go \
-  | sed 's/mux\.HandleFunc("//; s/"$//' | sort > /tmp/piclite-routes.txt
+  | sed 's/mux\.HandleFunc("//; s/"$//' | sort > /tmp/stainich-routes.txt
 
 curl -s -o /tmp/spec.json \
   https://raw.githubusercontent.com/immich-app/immich/v3.4.2/open-api/immich-openapi-specs.json
 ```
 
-then diff `/tmp/spec.json` paths against `/tmp/piclite-routes.txt` as described
+then diff `/tmp/spec.json` paths against `/tmp/stainich-routes.txt` as described
 above.
 
 ### Two traps in that diff, both of which bit this document
@@ -74,7 +74,7 @@ Each item was implemented, tested and then probed live against a scratch library
 | Notifications | 6 | Server-generated rows; the app lists, marks read and dismisses. |
 | People | 4 | Merge (one transaction, ownership-checked), delete (faces kept with a null person) and create (all fields optional, future birth dates refused). |
 | Search | 2 | `GET /search/person` and `POST /search/random`. |
-| Duplicates | 4 | Implemented, and honest: PicLite enforces one live asset per (owner, checksum), so the list is empty by design here. |
+| Duplicates | 4 | Implemented, and honest: Stainich enforces one live asset per (owner, checksum), so the list is empty by design here. |
 | Folder view | 1 | Lists files directly inside a folder, capped by `?size`. |
 | Activities | 4 | Album comments and likes; a repeated like is idempotent. |
 | API keys | 4 | Detail, rename, rotation (old secret stops working) and `/me`. |

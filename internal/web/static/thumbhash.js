@@ -2,7 +2,7 @@
  * ThumbHash decoder — browser-ready port of Evan Wallace's reference
  * implementation (https://github.com/evanw/thumbhash).
  *
- * PicLite stores Immich-compatible base64 ThumbHashes. This file is deliberately
+ * Stainich stores Immich-compatible base64 ThumbHashes. This file is deliberately
  * plain global JavaScript (no ESM, no bundler): index.html loads it before
  * app.js and the gallery renders instant blurred placeholders with it.
  */

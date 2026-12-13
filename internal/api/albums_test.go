@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/andreisugu/piclite/internal/config"
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/config"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 type albumsListResponse struct {
@@ -34,7 +34,7 @@ func albumsTestAsset(t *testing.T, st *store.Store, ownerID, path, visibility st
 	a := &store.Asset{
 		OwnerID:          ownerID,
 		DeviceAssetID:    path,
-		DeviceID:         "piclite-scanner",
+		DeviceID:         "stainich-scanner",
 		Type:             "IMAGE",
 		OriginalPath:     path,
 		OriginalFileName: "photo.jpg",
@@ -67,7 +67,7 @@ type albumsTestFixture struct {
 
 func newAlbumsTestFixture(t *testing.T) *albumsTestFixture {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "piclite.db"))
+	st, err := store.Open(filepath.Join(t.TempDir(), "stainich.db"))
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}

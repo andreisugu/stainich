@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 // Library records and the handful of state endpoints that only need to answer.
@@ -256,7 +256,7 @@ func (h *Handler) handleAdminPutConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeError(w, http.StatusBadRequest,
-		"Configuration is managed by piclite's config file, not over the API")
+		"Configuration is managed by stainich's config file, not over the API")
 }
 
 func (h *Handler) handleAdminNotificationTemplate(w http.ResponseWriter, r *http.Request) {

@@ -37,7 +37,7 @@ const DefaultStreamSignPath = "/stream/"
 const (
 	DefaultUploadPrefix  = "immich/library"
 	DefaultEncodedPrefix = "immich/encoded-video"
-	DefaultBackupPath    = "backups/piclite.db.gz"
+	DefaultBackupPath    = "backups/stainich.db.gz"
 )
 
 // Scan worker bounds. Measured against a WebDAV subtree of 815 assets on a
@@ -50,7 +50,7 @@ const (
 	MaxScanWorkers     = 32
 )
 
-// LibraryConfig maps a WebDAV directory into PicLite.
+// LibraryConfig maps a WebDAV directory into Stainich.
 type LibraryConfig struct {
 	Name       string `yaml:"name"`
 	Prefix     string `yaml:"prefix"`      // e.g. "immich/library" or "external/2024"
@@ -58,7 +58,7 @@ type LibraryConfig struct {
 	ReadOnly   bool   `yaml:"read_only"`
 }
 
-// Config is loaded from /etc/piclite/config.yml (non-secret runtime config).
+// Config is loaded from /etc/stainich/config.yml (non-secret runtime config).
 type Config struct {
 	ListenAddr string `yaml:"listen_addr"`
 	PublicURL  string `yaml:"public_url"`
@@ -66,7 +66,7 @@ type Config struct {
 	DataDir    string `yaml:"data_dir"`
 	// TrustedProxies lists the addresses (an IP or a CIDR) allowed to speak for
 	// the visitor through X-Forwarded-For. Empty means nothing is trusted and
-	// the header is ignored, which is right when clients reach PicLite directly.
+	// the header is ignored, which is right when clients reach Stainich directly.
 	TrustedProxies []string `yaml:"trusted_proxies"`
 	// AllowedOrigins lists the browser origins allowed to make credentialed
 	// cross-origin calls. Any other Origin is refused instead of reflected:
@@ -78,13 +78,13 @@ type Config struct {
 	WebDAVBaseURL     string          `yaml:"webdav_base_url"`      // e.g. "https://nas.example.com"
 	StreamBaseURL     string          `yaml:"stream_base_url"`      // e.g. "https://media.example.com/stream"
 	LANStreamBaseURL  string          `yaml:"lan_stream_base_url"`  // optional LAN alternative
-	StreamSecretFile  string          `yaml:"stream_secret_file"`   // e.g. "/etc/piclite/stream.secret"
+	StreamSecretFile  string          `yaml:"stream_secret_file"`   // e.g. "/etc/stainich/stream.secret"
 	StreamSignPath    string          `yaml:"stream_sign_path"`     // signed prefix; default "/stream/"
 	StreamTTLSeconds  int             `yaml:"stream_ttl_seconds"`   // default 21600 (6h)
 	DefaultStreamMode string          `yaml:"default_stream_mode"`  // auto|redirect|proxy
 	UploadPrefix      string          `yaml:"upload_prefix"`        // default "immich/library"
 	EncodedPrefix     string          `yaml:"encoded_video_prefix"` // default "immich/encoded-video"
-	BackupNASPath     string          `yaml:"backup_nas_path"`      // default "backups/piclite.db.gz"
+	BackupNASPath     string          `yaml:"backup_nas_path"`      // default "backups/stainich.db.gz"
 	ScanIntervalMin   int             `yaml:"scan_interval_min"`    // default 60; 0 disables
 	ScanWorkers       int             `yaml:"scan_workers"`         // concurrent file reads during a scan; default 8
 	ThumbCacheMaxGB   int             `yaml:"thumb_cache_max_gb"`   // soft limit on the disk thumb cache
@@ -109,7 +109,7 @@ type Config struct {
 	configPath string
 }
 
-// Secrets lives in a separate 0600 file (/etc/piclite/secrets.yml).
+// Secrets lives in a separate 0600 file (/etc/stainich/secrets.yml).
 type Secrets struct {
 	WebDAVUser    string `yaml:"webdav_user"`
 	WebDAVPass    string `yaml:"webdav_pass"`
@@ -123,8 +123,8 @@ func Load(path string) (*Config, error) {
 	}
 	cfg := &Config{
 		ListenAddr:        "127.0.0.1:2283",
-		ServerName:        "PicLite",
-		DataDir:           "/var/lib/piclite",
+		ServerName:        "Stainich",
+		DataDir:           "/var/lib/stainich",
 		StreamTTLSeconds:  21600,
 		DefaultStreamMode: "auto",
 		UploadPrefix:      DefaultUploadPrefix,
@@ -172,7 +172,27 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
-func (c *Config) DBPath() string     { return filepath.Join(c.DataDir, "piclite.db") }
+// Database file names. DBName is what a fresh install creates; LegacyDBName is
+// the file the same deployment used before the project was renamed.
+const (
+	DBName       = "stainich.db"
+	LegacyDBName = "piclite.db"
+)
+
+// DBPath returns the database file to open. A fresh install gets DBName; a
+// deployment that still holds the pre-rename LegacyDBName keeps using it, so an
+// upgrade in place does not come back to an empty library.
+func (c *Config) DBPath() string {
+	current := filepath.Join(c.DataDir, DBName)
+	if _, err := os.Stat(current); err != nil {
+		legacy := filepath.Join(c.DataDir, LegacyDBName)
+		if _, legacyErr := os.Stat(legacy); legacyErr == nil {
+			return legacy
+		}
+	}
+	return current
+}
+
 func (c *Config) ThumbsDir() string  { return filepath.Join(c.DataDir, "thumbs") }
 func (c *Config) AvatarsDir() string { return filepath.Join(c.DataDir, "avatars") }
 

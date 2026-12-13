@@ -19,10 +19,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/andreisugu/piclite/internal/config"
-	"github.com/andreisugu/piclite/internal/media"
-	"github.com/andreisugu/piclite/internal/store"
-	"github.com/andreisugu/piclite/internal/vthumb"
+	"github.com/andreisugu/stainich/internal/config"
+	"github.com/andreisugu/stainich/internal/media"
+	"github.com/andreisugu/stainich/internal/store"
+	"github.com/andreisugu/stainich/internal/vthumb"
 )
 
 // ---------------------------------------------------------------------------
@@ -197,7 +197,7 @@ func (h *Handler) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The header checksum was already answered above; this one comes out of the
-	// body PicLite has just spooled, which is the checksum of what actually
+	// body Stainich has just spooled, which is the checksum of what actually
 	// arrived.
 	if checksumB64 != "" {
 		if existing, err := h.st.GetAssetByChecksum(auth.User.ID, checksumB64); err == nil && existing != nil {
@@ -1219,7 +1219,7 @@ spool:
 	if contentLength > maxVideoBytes {
 		return fail("file is %d bytes, over the %d cap", contentLength, maxVideoBytes)
 	}
-	spool, err := os.CreateTemp("", "piclite-vthumb-*")
+	spool, err := os.CreateTemp("", "stainich-vthumb-*")
 	if err != nil {
 		return fail("temp file: %v", err)
 	}
@@ -1384,7 +1384,7 @@ func (h *Handler) handleAssetVideoPlayback(w http.ResponseWriter, r *http.Reques
 // w5ServeStream delivers an original or video. Delivery follows, in order:
 //
 //  1. ?proxy=1 forces the zero-copy proxy; ?proxy=0 forces a signed redirect.
-//  2. Otherwise default_stream_mode decides: proxy streams through PicLite,
+//  2. Otherwise default_stream_mode decides: proxy streams through Stainich,
 //     redirect always answers 302, auto signs when a stream base applies for
 //     this client and falls back to the proxy when it does not.
 func (h *Handler) w5ServeStream(w http.ResponseWriter, r *http.Request, relPath, contentType string) {

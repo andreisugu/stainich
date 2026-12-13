@@ -12,11 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/andreisugu/piclite/internal/config"
-	"github.com/andreisugu/piclite/internal/media"
-	"github.com/andreisugu/piclite/internal/scanner"
-	"github.com/andreisugu/piclite/internal/storage"
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/config"
+	"github.com/andreisugu/stainich/internal/media"
+	"github.com/andreisugu/stainich/internal/scanner"
+	"github.com/andreisugu/stainich/internal/storage"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 // seedTimeline inserts n assets in one statement so the fixture does not
@@ -81,7 +81,7 @@ func TestScanKeepsAPIServed(t *testing.T) {
 		t.Skip("scale fixture")
 	}
 	dir := t.TempDir()
-	st, err := store.Open(filepath.Join(dir, "piclite.db"))
+	st, err := store.Open(filepath.Join(dir, "stainich.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -92,7 +92,7 @@ func TestScanKeepsAPIServed(t *testing.T) {
 		t.Fatalf("create user: %v", err)
 	}
 	const rows = 220980
-	seedTimeline(t, filepath.Join(dir, "piclite.db"), user.ID, rows)
+	seedTimeline(t, filepath.Join(dir, "stainich.db"), user.ID, rows)
 
 	davSrv := slowDAV(t, 6, 120*time.Millisecond)
 	defer davSrv.Close()

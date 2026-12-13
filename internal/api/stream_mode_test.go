@@ -16,10 +16,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/andreisugu/piclite/internal/config"
-	"github.com/andreisugu/piclite/internal/media"
-	"github.com/andreisugu/piclite/internal/storage"
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/config"
+	"github.com/andreisugu/stainich/internal/media"
+	"github.com/andreisugu/stainich/internal/storage"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 // streamFixture builds one authenticated asset whose bytes live on the mock
@@ -41,7 +41,7 @@ func newStreamFixture(t *testing.T, cfg *config.Config) *streamFixture {
 func newStreamFixtureAt(t *testing.T, cfg *config.Config, relPath string) *streamFixture {
 	t.Helper()
 	dir := t.TempDir()
-	st, err := store.Open(filepath.Join(dir, "piclite.db"))
+	st, err := store.Open(filepath.Join(dir, "stainich.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -88,7 +88,7 @@ func newStreamFixtureAt(t *testing.T, cfg *config.Config, relPath string) *strea
 		t.Fatalf("upsert asset: %v", err)
 	}
 
-	dav, err := storage.NewClient(mock.srv.URL, "piclite", "secret",
+	dav, err := storage.NewClient(mock.srv.URL, "stainich", "secret",
 		cfg.StreamBaseURL, streamTestSecret(cfg), 6*time.Hour)
 	if err != nil {
 		t.Fatalf("new webdav client: %v", err)
@@ -305,7 +305,7 @@ func TestSignPathDrivesRedirectURLAndMessage(t *testing.T) {
 	cfg := streamConfig("redirect")
 	cfg.StreamBaseURL = "https://media.example.com"
 	cfg.LANStreamBaseURL = ""
-	cfg.StreamSignPath = "/piclite-stream/"
+	cfg.StreamSignPath = "/stainich-stream/"
 	f := newStreamFixture(t, cfg)
 
 	resp, _ := f.get(t, "/api/assets/"+f.assetID+"/original")
@@ -320,7 +320,7 @@ func TestSignPathDrivesRedirectURLAndMessage(t *testing.T) {
 	if signed.Host != "media.example.com" {
 		t.Fatalf("signed url host = %q, want media.example.com", signed.Host)
 	}
-	if !strings.HasPrefix(signed.EscapedPath(), "/piclite-stream/") {
+	if !strings.HasPrefix(signed.EscapedPath(), "/stainich-stream/") {
 		t.Fatalf("signed url path = %q, want the configured prefix", signed.EscapedPath())
 	}
 	if !strings.HasSuffix(signed.EscapedPath(), "/gallery/photo.jpg") {

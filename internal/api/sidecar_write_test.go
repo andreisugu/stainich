@@ -17,10 +17,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/andreisugu/piclite/internal/config"
-	"github.com/andreisugu/piclite/internal/media"
-	"github.com/andreisugu/piclite/internal/storage"
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/config"
+	"github.com/andreisugu/stainich/internal/media"
+	"github.com/andreisugu/stainich/internal/storage"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 type writeBackFixture struct {
@@ -35,7 +35,7 @@ type writeBackFixture struct {
 func newWriteBackFixture(t *testing.T, enabled bool) *writeBackFixture {
 	t.Helper()
 	dir := t.TempDir()
-	st, err := store.Open(filepath.Join(dir, "piclite.db"))
+	st, err := store.Open(filepath.Join(dir, "stainich.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -49,7 +49,7 @@ func newWriteBackFixture(t *testing.T, enabled bool) *writeBackFixture {
 		DefaultStreamMode: "auto",
 		SidecarWriteBack:  enabled,
 	}
-	secrets := config.Secrets{WebDAVUser: "piclite", WebDAVPass: "secret"}
+	secrets := config.Secrets{WebDAVUser: "stainich", WebDAVPass: "secret"}
 	if err := cfg.SaveSecrets(secrets); err != nil {
 		t.Fatalf("save secrets: %v", err)
 	}

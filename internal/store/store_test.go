@@ -16,7 +16,7 @@ import (
 
 func newTestStore(t testing.TB) *Store {
 	t.Helper()
-	s, err := Open(filepath.Join(t.TempDir(), "piclite.db"))
+	s, err := Open(filepath.Join(t.TempDir(), "stainich.db"))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -72,7 +72,7 @@ func ptrTime(v time.Time) *time.Time {
 
 func TestOpenMetaReopen(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "nested", "piclite.db")
+	path := filepath.Join(dir, "nested", "stainich.db")
 	s, err := Open(path)
 	if err != nil {
 		t.Fatalf("Open: %v", err)

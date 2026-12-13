@@ -85,7 +85,7 @@ func (h *Handler) handlePutSystemConfig(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeError(w, http.StatusBadRequest,
-		"Configuration is managed by piclite's config file, not over the API")
+		"Configuration is managed by stainich's config file, not over the API")
 }
 
 func (h *Handler) handleStorageTemplateOptions(w http.ResponseWriter, r *http.Request) {

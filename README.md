@@ -1,12 +1,14 @@
-# PicLite
+# Stainich
 
-PicLite is a self-hosted photo and video library in a single static Go binary.
-It implements the Immich v3.4.2 HTTP API, so the official Immich mobile app can
-use it as its server, while originals stay on a WebDAV host and metadata stays
-in a local SQLite database. No Postgres, no Redis, no ML container, no ffmpeg.
+Stainich is a self-hosted photo and video library in a single static Go binary.
+The name is Old High German *stain*, "stone", with the *-ich* suffix: "strong as
+stone", following the same naming shape as Immich. It implements the Immich
+v3.4.2 HTTP API, so the official Immich mobile app can use it as its server,
+while originals stay on a WebDAV host and metadata stays in a local SQLite
+database. No Postgres, no Redis, no ML container, no ffmpeg.
 
 > **Status: pre-release.** The tree builds, vets and tests clean and the API is
-> pinned by a conformance test, but PicLite has never been tagged, has no
+> pinned by a conformance test, but Stainich has never been tagged, has no
 > published binaries, and has not been run at scale by anyone else. Treat it as
 > software to evaluate, not to trust with the only copy of your library. No
 > upgrade or migration path is promised before the first tagged release.
@@ -33,7 +35,7 @@ device assets, statistics, timeline buckets and pages, album CRUD and
 membership, people, memories ("on this day"), map markers, cities and places,
 metadata search, shared links with public access, libraries, and the v2 sync
 stream (including face records) with persisted checkpoints. A small
-`/api/piclite/*` group adds scan status/trigger, stats and backup.
+`/api/stainich/*` group adds scan status/trigger, stats and backup.
 
 **Media delivery.** Originals and pre-encoded videos are served either through
 a zero-buffer proxy or as short-lived signed `302` redirects to a host of your
@@ -49,7 +51,7 @@ decoder cannot read, serve a memoized placeholder card instead.
 **Metadata.** EXIF and ThumbHash are extracted in pure Go at scan and upload
 time, so no external image tooling is needed.
 
-**Import.** `piclite import-immich` reads a plain Immich `pg_dump` or a
+**Import.** `stainich import-immich` reads a plain Immich `pg_dump` or a
 `pg_dumpall` cluster dump (importing only the Immich database section), maps
 Immich's library paths onto your WebDAV prefixes, and keeps existing bcrypt
 password hashes usable.
@@ -116,7 +118,7 @@ and no external assets.
   work with `CGO_ENABLED=0`.
 - A WebDAV host with read/write access to the trees you configure, reachable
   over HTTP or HTTPS with Basic auth.
-- A writable data directory for `piclite.db`, thumbnails and avatars.
+- A writable data directory for `stainich.db`, thumbnails and avatars.
 
 ## Five-minute quick start
 
@@ -126,12 +128,12 @@ The example config is the reference for every key; this walks the minimum.
 
    ```sh
    make build
-   sudo install -m 0755 piclite /usr/local/bin/piclite
-   sudo install -d -m 0755 /etc/piclite /var/lib/piclite
-   sudo install -m 0644 config.example.yml /etc/piclite/config.yml
+   sudo install -m 0755 stainich /usr/local/bin/stainich
+   sudo install -d -m 0755 /etc/stainich /var/lib/stainich
+   sudo install -m 0644 config.example.yml /etc/stainich/config.yml
    ```
 
-2. **Edit `/etc/piclite/config.yml`.** At minimum set `public_url` and the real
+2. **Edit `/etc/stainich/config.yml`.** At minimum set `public_url` and the real
    `webdav_base_url`, and check that `data_dir` is writable by the service user
    while `secrets_file` is readable by it. Leave `listen_addr` on loopback
    unless a reverse proxy fronts it. The configured prefixes must already exist
@@ -141,12 +143,12 @@ The example config is the reference for every key; this walks the minimum.
    automatically through `secrets_file` in the config.
 
    ```sh
-   sudo install -m 0600 /dev/null /etc/piclite/secrets.yml
-   sudoedit /etc/piclite/secrets.yml
+   sudo install -m 0600 /dev/null /etc/stainich/secrets.yml
+   sudoedit /etc/stainich/secrets.yml
    ```
 
    ```yaml
-   webdav_user: "piclite"
+   webdav_user: "stainich"
    webdav_pass: "replace-me"
    ```
 
@@ -158,37 +160,37 @@ The example config is the reference for every key; this walks the minimum.
    throwaway shell if that matters to you.
 
    ```sh
-   sudo piclite user add --config /etc/piclite/config.yml \
+   sudo stainich user add --config /etc/stainich/config.yml \
      --email you@example.com --name "You" --password 'a-long-password' --admin
    ```
 
 5. **Run it.**
 
    ```sh
-   sudo piclite serve --config /etc/piclite/config.yml
+   sudo stainich serve --config /etc/stainich/config.yml
    ```
 
    Open `http://127.0.0.1:2283/` for the web UI, or put your TLS proxy in front
    and use `public_url`. The first periodic scan runs after `scan_interval_min`
-   minutes; trigger one immediately with `POST /api/piclite/scan` from an
-   authenticated session. Run `piclite scan` only while `serve` is stopped,
+   minutes; trigger one immediately with `POST /api/stainich/scan` from an
+   authenticated session. Run `stainich scan` only while `serve` is stopped,
    never alongside it.
 
 ## CLI
 
 ```
-piclite serve          --config /etc/piclite/config.yml [--secrets /etc/piclite/secrets.yml]
-piclite scan           --config ... [--secrets ...] [--force]
-piclite import-immich  --config ... --file dump.sql.gz [--database immich] [--dry-run]
-piclite user add       --config ... --email ... --name ... --password ... [--admin]
-piclite user passwd    --config ... --email ... --password ...
-piclite user list      --config ...
-piclite apikey add     --config ... --email ... --name ...
-piclite backup         --config ... [--out /path/or/webdav/path]
-piclite migrate        --config ...
-piclite restore        [--config ... | --data-dir ...] [--file backup[.gz]]
-piclite apply-staged-restore [--data-dir ... | --config ...]
-piclite version
+stainich serve          --config /etc/stainich/config.yml [--secrets /etc/stainich/secrets.yml]
+stainich scan           --config ... [--secrets ...] [--force]
+stainich import-immich  --config ... --file dump.sql.gz [--database immich] [--dry-run]
+stainich user add       --config ... --email ... --name ... --password ... [--admin]
+stainich user passwd    --config ... --email ... --password ...
+stainich user list      --config ...
+stainich apikey add     --config ... --email ... --name ...
+stainich backup         --config ... [--out /path/or/webdav/path]
+stainich migrate        --config ...
+stainich restore        [--config ... | --data-dir ...] [--file backup[.gz]]
+stainich apply-staged-restore [--data-dir ... | --config ...]
+stainich version
 ```
 
 - `serve` runs the HTTP server, the scanner loop and graceful shutdown.
@@ -216,7 +218,7 @@ piclite version
 1. Install the official Immich mobile app at a version that targets API 3.4.2.
 2. Enter your `public_url` (for example `https://photos.example.com`) as the
    server address. Do not append `/api`.
-3. Log in with the email and password created by `piclite user add`.
+3. Log in with the email and password created by `stainich user add`.
 4. The app reads `/api/server/features`: faces, smart search and OCR are
    reported as available, but they only produce data once a worker is draining
    the job queue - with none, the people screen stays empty and smart search
@@ -242,7 +244,10 @@ pruned again. The Makefile adds `-trimpath -ldflags="-s -w"`. With those flags
 the build measures 13,893,816 bytes without the tag (`linux/amd64`, 13.25 MiB),
 and 14,643,384 bytes (13.97 MiB, `linux/amd64`) or 13,697,208 bytes (13.06 MiB,
 `linux/arm64`) with it, against the 16 MiB design budget in `ARCHITECTURE.md`.
-All three figures are `go build -trimpath -ldflags="-s -w"` on Go 1.25.5.
+All three figures are `go build -trimpath -ldflags="-s -w"` on Go 1.25.5. They
+were re-measured after the rename to Stainich and did not move: the one extra
+byte per module path in the symbol table fits in the section padding the linker
+already emits.
 
 **Memory.** The process sets `GOGC=50` and a 96 MiB soft Go memory limit at
 startup, so it does not need `GOMEMLIMIT` in the environment. With an empty
@@ -254,16 +259,16 @@ A minimal unit:
 
 ```ini
 [Unit]
-Description=PicLite photo server
+Description=Stainich photo server
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-User=piclite
-Group=piclite
+User=stainich
+Group=stainich
 # Applies a staged restore before the database is opened; a no-op otherwise.
-ExecStartPre=/usr/local/bin/piclite apply-staged-restore --config /etc/piclite/config.yml
-ExecStart=/usr/local/bin/piclite serve --config /etc/piclite/config.yml
+ExecStartPre=/usr/local/bin/stainich apply-staged-restore --config /etc/stainich/config.yml
+ExecStart=/usr/local/bin/stainich serve --config /etc/stainich/config.yml
 Restart=on-failure
 RestartSec=3
 MemoryHigh=96M
@@ -272,23 +277,23 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/piclite
+ReadWritePaths=/var/lib/stainich
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-`/etc/piclite` stays readable but not writable under `ProtectSystem=strict`,
+`/etc/stainich` stays readable but not writable under `ProtectSystem=strict`,
 which is what the config and secrets need. The service user must own
 `data_dir`.
 
-**TLS and exposure.** PicLite does not terminate TLS and binds loopback by
+**TLS and exposure.** Stainich does not terminate TLS and binds loopback by
 default. Put it behind a reverse proxy that terminates TLS, forwards to
 `127.0.0.1:2283`, and sets an upload body limit at least as large as your
 biggest video. `public_url` must be the origin clients actually use, because
 URLs handed to the app are built from it.
 
-If that proxy is the only thing in front of PicLite, list it in
+If that proxy is the only thing in front of Stainich, list it in
 `trusted_proxies`. `X-Forwarded-For` is ignored from any other peer, because
 anyone can send it: without that list a remote caller could claim a LAN address
 and be handed the split-horizon stream URL. The chain is read right-to-left,
@@ -304,9 +309,9 @@ the reflected origin older builds echoed.
 
 **SQLite.** WAL mode, one pooled connection, explicit `rows.Close()` before
 nested queries. Do not point a second process at the same database file. Back up
-with `piclite backup`, not by copying the file under a running server; the
+with `stainich backup`, not by copying the file under a running server; the
 snapshot path is the supported one. To restore, stop the service and run
-`piclite restore --config /etc/piclite/config.yml`; it verifies the dump, keeps
+`stainich restore --config /etc/stainich/config.yml`; it verifies the dump, keeps
 the database it replaces as `restore-backup-<time>.db`, clears maintenance mode
 in the restored copy and removes stale `-wal`/`-shm` files itself. A plain byte
 copy is not equivalent: the schema of a WAL database can live in the log, so a
@@ -325,9 +330,9 @@ and answers `403` naming the library.
 Serving bytes from a separate host is optional. The contract - HMAC-SHA256 over
 the sign path, the percent-encoded relative path and an expiry, plus what a
 verifier must reject - is in [`docs/signed-urls.md`](docs/signed-urls.md). With
-`stream_base_url` empty, PicLite proxies every byte itself. `?proxy=1` and
+`stream_base_url` empty, Stainich proxies every byte itself. `?proxy=1` and
 `?proxy=0` override the configured mode per request. `contrib/router-lighttpd/`
-holds one reference verifier; nothing in PicLite depends on it.
+holds one reference verifier; nothing in Stainich depends on it.
 
 ## Documentation map
 
@@ -354,7 +359,7 @@ a public issue.
 
 ## Licence
 
-PicLite is licensed under the GNU Affero General Public License v3.0
+Stainich is licensed under the GNU Affero General Public License v3.0
 (AGPL-3.0); the full text is in [`LICENSE`](LICENSE). The AGPL treats network
 use as distribution, so if you run a modified version as a hosted service you
 must offer the corresponding source to the people using that service.

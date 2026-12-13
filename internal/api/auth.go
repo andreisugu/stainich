@@ -10,7 +10,7 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 const (
@@ -24,7 +24,7 @@ const (
 
 	defaultDeviceType = "Web"
 	defaultDeviceOS   = "Unknown"
-	defaultAppVersion = "PicLite"
+	defaultAppVersion = "Stainich"
 )
 
 // errUnauthorized is returned when no credential channel matched.
@@ -669,7 +669,7 @@ func (h *Handler) w5UserSession(userID, id string) (*store.Session, error) {
 }
 
 type w5SessionCreateRequest struct {
-	// Duration is part of the casting DTO. PicLite sessions do not expire, so it
+	// Duration is part of the casting DTO. Stainich sessions do not expire, so it
 	// is accepted and ignored rather than stored and misreported as an expiry.
 	Duration   *int   `json:"duration"`
 	DeviceType string `json:"deviceType"`
@@ -746,7 +746,7 @@ func (h *Handler) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleLockSession answers POST /api/sessions/{id}/lock. Immich clears the PIN
-// expiry on that session; PicLite has no expiry column, and the equivalent act
+// expiry on that session; Stainich has no expiry column, and the equivalent act
 // is dropping the elevation that /auth/session/unlock granted.
 func (h *Handler) handleLockSession(w http.ResponseWriter, r *http.Request) {
 	auth := h.requireUser(w, r)

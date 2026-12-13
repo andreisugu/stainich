@@ -1,6 +1,6 @@
-# PicLite face worker (lightweight)
+# Stainich face worker (lightweight)
 
-Offloads face detection to a normal PC or laptop. The PicLite VM stays a
+Offloads face detection to a normal PC or laptop. The Stainich VM stays a
 lightweight control plane: it only stores a few queue rows and applies results.
 
 ## Footprint
@@ -16,7 +16,7 @@ lightweight control plane: it only stores a few queue rows and applies results.
 
 Create a **scoped** API key on the server (never a full-access key):
 ```sh
-piclite apikey add --config /etc/piclite/config.yml \
+stainich apikey add --config /etc/stainich/config.yml \
   --email you@example.com --name face-worker --permissions worker.jobs
 ```
 Store the printed secret in a `chmod 600` file on the worker. It is the only
@@ -24,8 +24,8 @@ credential used; nothing is printed by the worker.
 
 ## Run
 ```sh
-export PICLITE_URL=http://piclite.example:2283
-export PICLITE_KEY_FILE=/path/to/key   # or PICLITE_KEY=...
+export STAINICH_URL=http://stainich.example:2283
+export STAINICH_KEY_FILE=/path/to/key   # or STAINICH_KEY=...
 .venv/bin/python worker.py
 ```
 
@@ -59,7 +59,7 @@ The worker returns normalized boxes relative to the image it fetched:
 ```json
 [{"x1":0.12,"y1":0.20,"x2":0.31,"y2":0.40,"score":0.94}]
 ```
-PicLite scales them to the asset's real dimensions and inserts `asset_faces`
+Stainich scales them to the asset's real dimensions and inserts `asset_faces`
 rows with `source_type='machine-learning'` and `person_id=NULL`, so the app's
 "unassigned faces" flow can assign them to people.
 

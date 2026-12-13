@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 // Asset metadata answers the six key-value routes the app uses for the chips it

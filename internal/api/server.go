@@ -9,11 +9,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/andreisugu/piclite/internal/config"
+	"github.com/andreisugu/stainich/internal/config"
 )
 
-// picliteStartedAt records process start for uptime reporting.
-var picliteStartedAt = time.Now()
+// stainichStartedAt records process start for uptime reporting.
+var stainichStartedAt = time.Now()
 
 // ---- Server endpoints ----
 
@@ -53,7 +53,7 @@ func (h *Handler) handleServerAbout(w http.ResponseWriter, r *http.Request) {
 		"sourceRef":     fmt.Sprintf("v%d.%d.%d", ImmichMajor, ImmichMinor, ImmichPatch),
 		"sourceCommit":  "",
 		"sourceUrl":     "",
-		"build":         "PicLite " + PicLiteVersion,
+		"build":         "Stainich " + StainichVersion,
 		"buildUrl":      "",
 		"buildImage":    "",
 		"buildImageUrl": "",
@@ -95,7 +95,7 @@ func (h *Handler) handleServerConfig(w http.ResponseWriter, r *http.Request) {
 // duplicateDetection is the SHA-1 upload check, not near-duplicate grouping:
 // the mobile app reads it to decide whether to call
 // POST /api/assets/bulk-upload-check before sending bytes, which is exactly
-// what PicLite answers. With it false a re-backup uploads every file in full
+// what Stainich answers. With it false a re-backup uploads every file in full
 // only for the server to discard the duplicate.
 func (h *Handler) handleServerFeatures(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -261,9 +261,9 @@ func (h *Handler) handleSetAdminOnboarding(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]any{"isOnboarded": true})
 }
 
-// ---- PicLite admin endpoints ----
+// ---- Stainich admin endpoints ----
 
-func (h *Handler) handlePicLiteStats(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) handleStainichStats(w http.ResponseWriter, r *http.Request) {
 	if auth := h.requireAuth(w, r); auth == nil {
 		return
 	}
@@ -275,10 +275,10 @@ func (h *Handler) handlePicLiteStats(w http.ResponseWriter, r *http.Request) {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":       PicLiteVersion,
+		"version":       StainichVersion,
 		"immichVersion": fmt.Sprintf("%d.%d.%d", ImmichMajor, ImmichMinor, ImmichPatch),
-		"startedAt":     isoTime(picliteStartedAt),
-		"uptimeSeconds": int64(time.Since(picliteStartedAt).Seconds()),
+		"startedAt":     isoTime(stainichStartedAt),
+		"uptimeSeconds": int64(time.Since(stainichStartedAt).Seconds()),
 		"database": map[string]any{
 			"photos":     stats.Photos,
 			"videos":     stats.Videos,
@@ -300,7 +300,7 @@ func (h *Handler) handlePicLiteStats(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (h *Handler) handlePicLiteScanStatus(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) handleStainichScanStatus(w http.ResponseWriter, r *http.Request) {
 	if auth := h.requireAuth(w, r); auth == nil {
 		return
 	}
@@ -311,7 +311,7 @@ func (h *Handler) handlePicLiteScanStatus(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, h.scan.Status())
 }
 
-func (h *Handler) handlePicLiteScanTrigger(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) handleStainichScanTrigger(w http.ResponseWriter, r *http.Request) {
 	if auth := h.requireAuth(w, r); auth == nil {
 		return
 	}
@@ -330,12 +330,12 @@ func (h *Handler) handlePicLiteScanTrigger(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]any{"started": started, "force": force})
 }
 
-// handlePicLiteBackup snapshots the database to WebDAV. The gzip stream goes
+// handleStainichBackup snapshots the database to WebDAV. The gzip stream goes
 // through a temp file rather than a buffer: the library is hundreds of
 // megabytes, and holding even the compressed copy cost this 1 GiB host around
 // 900 MiB of RSS before the kernel killed it. The file is also what gives the
 // upload its Content-Length, so the PUT is sized instead of chunked.
-func (h *Handler) handlePicLiteBackup(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) handleStainichBackup(w http.ResponseWriter, r *http.Request) {
 	if auth := h.requireAuth(w, r); auth == nil {
 		return
 	}
@@ -347,7 +347,7 @@ func (h *Handler) handlePicLiteBackup(w http.ResponseWriter, r *http.Request) {
 	if h.cfg != nil && h.cfg.DataDir != "" {
 		dir = h.cfg.DataDir
 	}
-	tmp, err := os.CreateTemp(dir, ".piclite-backup-*.db.gz")
+	tmp, err := os.CreateTemp(dir, ".stainich-backup-*.db.gz")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "Could not create backup file")
 		return

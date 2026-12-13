@@ -50,7 +50,7 @@ func TestTimeBucketsScale220k(t *testing.T) {
 	if testing.Short() {
 		t.Skip("scale fixture")
 	}
-	s, err := Open(filepath.Join(t.TempDir(), "piclite.db"))
+	s, err := Open(filepath.Join(t.TempDir(), "stainich.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -158,7 +158,7 @@ func TestPathSizesInDirScale220k(t *testing.T) {
 	if testing.Short() {
 		t.Skip("scale fixture")
 	}
-	s, err := Open(filepath.Join(t.TempDir(), "piclite.db"))
+	s, err := Open(filepath.Join(t.TempDir(), "stainich.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PicLite CLIP worker (Immich's "clip" task, offloaded).
+"""Stainich CLIP worker (Immich's "clip" task, offloaded).
 
 Two job types:
   clip       image -> 512-d embedding (ViT-B/32 visual encoder ONNX)
@@ -27,7 +27,7 @@ downloads them into --model-dir before claiming jobs. Inference runs on
 onnxruntime (CUDA build when it installs); OpenCV is only used to decode and
 preprocess images.
 
-Config (env or --flags): PICLITE_URL / PICLITE_KEY(_FILE) / WORKER_ID / LEASE.
+Config (env or --flags): STAINICH_URL / STAINICH_KEY(_FILE) / WORKER_ID / LEASE.
 """
 
 import argparse
@@ -62,7 +62,7 @@ def _ensure_runtime():
         return
     except ImportError:
         pass
-    if os.getenv("PICLITE_CLIP_BOOTSTRAPPED"):
+    if os.getenv("STAINICH_CLIP_BOOTSTRAPPED"):
         raise SystemExit("runtime deps missing even after bootstrap; "
                          "install numpy, opencv-python-headless and onnxruntime by hand")
     pkgs = ["numpy", "opencv-python-headless", "pillow"]
@@ -75,7 +75,7 @@ def _ensure_runtime():
             # log() is defined further down; this runs before it exists.
             print(f"[clip-worker] pip install {candidate} failed; trying the next runtime",
                   file=sys.stderr, flush=True)
-    os.environ["PICLITE_CLIP_BOOTSTRAPPED"] = "1"
+    os.environ["STAINICH_CLIP_BOOTSTRAPPED"] = "1"
     os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
 
 
@@ -127,7 +127,7 @@ _RECONNECT_ON = (
 
 
 class KeepAliveClient:
-    """One persistent HTTP/1.1 connection per calling thread to the PicLite API.
+    """One persistent HTTP/1.1 connection per calling thread to the Stainich API.
 
     urllib.request dials a new TCP connection (and, for https, a new TLS
     handshake) for every call, and this worker makes up to three per job -- job
@@ -480,8 +480,9 @@ def poll_ceiling(args, need_text):
 
 def build_arg_parser():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--url", default=os.getenv("PICLITE_URL", "http://piclite.example:2283"))
-    ap.add_argument("--key-file", default=os.getenv("PICLITE_KEY_FILE", ""))
+    ap.add_argument("--url", default=os.getenv("STAINICH_URL")
+                                     or os.getenv("PICLITE_URL") or "http://stainich.example:2283")
+    ap.add_argument("--key-file", default=os.getenv("STAINICH_KEY_FILE") or os.getenv("PICLITE_KEY_FILE") or "")
     default_id = os.getenv("WORKER_ID") or f"{socket.gethostname()}-{os.getpid()}"
     ap.add_argument("--worker-id", default=default_id)
     # On Colab nothing is pre-staged: point these at model URLs and the worker
@@ -505,7 +506,7 @@ def build_arg_parser():
                          "clip, clip-text or both (default both)")
     ap.add_argument("--batch", type=int, default=int(os.getenv("BATCH", "2")))
     # CLIP resizes to 224x224 anyway, so ask for the smallest rendition: the
-    # thumbnail is PicLite's EXIF-embedded preview (instant, no full-res decode),
+    # thumbnail is Stainich's EXIF-embedded preview (instant, no full-res decode),
     # while `preview` decodes a 12-24 MP original to hand back 1440 px.
     ap.add_argument("--size", default=os.getenv("THUMB_SIZE", "thumbnail"))
     ap.add_argument("--threads", type=int,
@@ -559,12 +560,12 @@ def main(argv=None):
     if missing:
         return 2
 
-    key = os.getenv("PICLITE_KEY", "")
+    key = os.getenv("STAINICH_KEY") or os.getenv("PICLITE_KEY") or ""
     if args.key_file:
         with open(args.key_file, encoding="utf-8") as f:
             key = f.read().strip()
     if not key:
-        log("no API key: set PICLITE_KEY or PICLITE_KEY_FILE")
+        log("no API key: set STAINICH_KEY or STAINICH_KEY_FILE")
         return 2
 
     encoders = Encoders(

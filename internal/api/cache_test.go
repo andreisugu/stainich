@@ -23,11 +23,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/andreisugu/piclite/internal/config"
-	"github.com/andreisugu/piclite/internal/media"
-	"github.com/andreisugu/piclite/internal/storage"
-	"github.com/andreisugu/piclite/internal/store"
-	"github.com/andreisugu/piclite/internal/vthumb"
+	"github.com/andreisugu/stainich/internal/config"
+	"github.com/andreisugu/stainich/internal/media"
+	"github.com/andreisugu/stainich/internal/storage"
+	"github.com/andreisugu/stainich/internal/store"
+	"github.com/andreisugu/stainich/internal/vthumb"
 )
 
 // w5CacheTestServer is a full HTTP stack whose mock storage and thumbnail cache
@@ -43,7 +43,7 @@ type w5CacheTestServer struct {
 func newCacheTestServer(t *testing.T) *w5CacheTestServer {
 	t.Helper()
 	dir := t.TempDir()
-	st, err := store.Open(filepath.Join(dir, "piclite.db"))
+	st, err := store.Open(filepath.Join(dir, "stainich.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -56,7 +56,7 @@ func newCacheTestServer(t *testing.T) *w5CacheTestServer {
 		StreamTTLSeconds:  21600,
 		DefaultStreamMode: "auto",
 	}
-	secrets := config.Secrets{WebDAVUser: "piclite", WebDAVPass: "secret"}
+	secrets := config.Secrets{WebDAVUser: "stainich", WebDAVPass: "secret"}
 	if err := cfg.SaveSecrets(secrets); err != nil {
 		t.Fatalf("save secrets: %v", err)
 	}

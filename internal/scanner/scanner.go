@@ -1,4 +1,4 @@
-// Package scanner keeps the PicLite catalogue in sync with the configured
+// Package scanner keeps the Stainich catalogue in sync with the configured
 // WebDAV libraries. It depends on narrow interfaces instead of concrete clients
 // so it can run against *store.Store / *storage.Client in production and
 // against tiny mocks in tests.
@@ -18,10 +18,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/andreisugu/piclite/internal/config"
-	"github.com/andreisugu/piclite/internal/media"
-	"github.com/andreisugu/piclite/internal/storage"
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/config"
+	"github.com/andreisugu/stainich/internal/media"
+	"github.com/andreisugu/stainich/internal/storage"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 // Store is the subset of *store.Store required by the scanner.
@@ -484,7 +484,7 @@ func (s *Scanner) processFile(ctx context.Context, run *scanRun, job fileJob) {
 		ID:               assetID,
 		OwnerID:          owner,
 		DeviceAssetID:    relPath,
-		DeviceID:         "piclite-scanner",
+		DeviceID:         "stainich-scanner",
 		Type:             mediaType,
 		OriginalPath:     relPath,
 		OriginalFileName: name,

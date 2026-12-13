@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/andreisugu/piclite/internal/config"
-	"github.com/andreisugu/piclite/internal/media"
-	"github.com/andreisugu/piclite/internal/storage"
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/config"
+	"github.com/andreisugu/stainich/internal/media"
+	"github.com/andreisugu/stainich/internal/storage"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 // readOnlyFixture wires a store + mock WebDAV + handler where one library is
@@ -28,7 +28,7 @@ type readOnlyFixture struct {
 func newReadOnlyFixture(t *testing.T) *readOnlyFixture {
 	t.Helper()
 	dir := t.TempDir()
-	st, err := store.Open(filepath.Join(dir, "piclite.db"))
+	st, err := store.Open(filepath.Join(dir, "stainich.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -57,7 +57,7 @@ func newReadOnlyFixture(t *testing.T) *readOnlyFixture {
 
 	mock := w5NewMockDAV()
 	t.Cleanup(mock.close)
-	dav, err := storage.NewClient(mock.srv.URL, "piclite", "secret", cfg.StreamBaseURL, "", 6*time.Hour)
+	dav, err := storage.NewClient(mock.srv.URL, "stainich", "secret", cfg.StreamBaseURL, "", 6*time.Hour)
 	if err != nil {
 		t.Fatalf("new webdav client: %v", err)
 	}
@@ -107,7 +107,7 @@ func TestHardDeleteInReadOnlyLibraryIsRefused(t *testing.T) {
 	asset := &store.Asset{
 		OwnerID:          f.userID,
 		DeviceAssetID:    "keep.jpg",
-		DeviceID:         "piclite-scanner",
+		DeviceID:         "stainich-scanner",
 		Type:             "IMAGE",
 		OriginalPath:     "external/2020/keep.jpg",
 		OriginalFileName: "keep.jpg",
@@ -149,7 +149,7 @@ func TestTrashEmptyInReadOnlyLibraryIsRefused(t *testing.T) {
 	asset := &store.Asset{
 		OwnerID:          f.userID,
 		DeviceAssetID:    "trashed.jpg",
-		DeviceID:         "piclite-scanner",
+		DeviceID:         "stainich-scanner",
 		Type:             "IMAGE",
 		OriginalPath:     "external/2021/trashed.jpg",
 		OriginalFileName: "trashed.jpg",
@@ -179,7 +179,7 @@ func TestTrashEmptyInReadOnlyLibraryIsRefused(t *testing.T) {
 // paths inside a read_only prefix are refused.
 func TestWritableLibraryStillAcceptsUploads(t *testing.T) {
 	dir := t.TempDir()
-	st, err := store.Open(filepath.Join(dir, "piclite.db"))
+	st, err := store.Open(filepath.Join(dir, "stainich.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -206,7 +206,7 @@ func TestWritableLibraryStillAcceptsUploads(t *testing.T) {
 	}
 	mock := w5NewMockDAV()
 	t.Cleanup(mock.close)
-	dav, err := storage.NewClient(mock.srv.URL, "piclite", "secret", "", "", time.Hour)
+	dav, err := storage.NewClient(mock.srv.URL, "stainich", "secret", "", "", time.Hour)
 	if err != nil {
 		t.Fatalf("new webdav client: %v", err)
 	}

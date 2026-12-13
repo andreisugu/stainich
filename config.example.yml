@@ -1,19 +1,19 @@
-# PicLite configuration example. Copy it to /etc/piclite/config.yml.
+# Stainich configuration example. Copy it to /etc/stainich/config.yml.
 # Every host, path and credential below is a placeholder: replace it with the
 # one your deployment uses. Secrets do not belong in this file; keep them in the
 # 0600 secrets_file referenced below.
 
 # --- HTTP ---------------------------------------------------------------
 # Loopback by default. Put a TLS-terminating reverse proxy in front to expose
-# PicLite to the network.
+# Stainich to the network.
 listen_addr: "127.0.0.1:2283"
 # Public origin clients use to reach the API.
 public_url: "https://photos.example.com"
-server_name: "PicLite"
+server_name: "Stainich"
 # Addresses (an IP or a CIDR, one per entry) allowed to speak for the visitor
 # through X-Forwarded-For, CF-Connecting-IP and X-Forwarded-Proto. Empty means no
 # proxy is trusted and those headers are ignored, which is right when clients
-# reach PicLite directly. Behind a proxy, list only the proxy itself, never a
+# reach Stainich directly. Behind a proxy, list only the proxy itself, never a
 # whole private range: every address in it could then set the header. The
 # forwarded chain is read right-to-left, so a visitor cannot choose their own
 # address by sending X-Forwarded-For, and X-Forwarded-Proto: https from a listed
@@ -29,9 +29,9 @@ server_name: "PicLite"
 
 # --- Storage ------------------------------------------------------------
 # Holds the SQLite database, the thumbnail cache and avatars.
-data_dir: "/var/lib/piclite"
+data_dir: "/var/lib/stainich"
 # YAML with webdav_user, webdav_pass and optional internal_token.
-secrets_file: "/etc/piclite/secrets.yml"
+secrets_file: "/etc/stainich/secrets.yml"
 # WebDAV root that exposes the media trees. Every prefix below is relative to
 # this URL.
 webdav_base_url: "https://storage.example.com"
@@ -57,9 +57,9 @@ trash_days: 30
 sidecar_write_back: false
 
 # --- Backup -------------------------------------------------------------
-# WebDAV path for the SQLite snapshot when `piclite backup` gets no --out.
-# Default: backups/piclite.db.gz
-backup_nas_path: "backups/piclite.db.gz"
+# WebDAV path for the SQLite snapshot when `stainich backup` gets no --out.
+# Default: backups/stainich.db.gz
+backup_nas_path: "backups/stainich.db.gz"
 
 # --- Libraries ----------------------------------------------------------
 # Prefixes must be unique and must not overlap: each file belongs to exactly
@@ -75,7 +75,7 @@ libraries:
     read_only: true
 
 # --- Immich import ------------------------------------------------------
-# `piclite import-immich` already maps Immich's own layout
+# `stainich import-immich` already maps Immich's own layout
 # (/data/library, upload/library, /usr/src/app/library, /data/encoded-video,
 # upload/encoded-video) onto upload_prefix and encoded_video_prefix above.
 # Add entries only for external library roots, which Immich stores as host
@@ -84,10 +84,10 @@ libraries:
 #   "/mnt/photos": "external"
 
 # --- Signed URL redirects (optional; see docs/signed-urls.md) -----------
-# With stream_base_url empty, PicLite serves every byte itself.
+# With stream_base_url empty, Stainich serves every byte itself.
 # stream_base_url: "https://media.example.com"
 # lan_stream_base_url: "https://media.lan.example.com"
-# stream_secret_file: "/etc/piclite/stream.secret"
+# stream_secret_file: "/etc/stainich/stream.secret"
 # Path prefix that is signed and served by the verifier. Default: /stream/
 # stream_sign_path: "/stream/"
 # Signed-URL lifetime in seconds. Default: 21600 (6 hours)

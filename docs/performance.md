@@ -145,7 +145,7 @@ this query needs survive longer in page cache.
 
 ## Memory after the change
 
-`systemctl show piclite -p MemoryCurrent -p MemoryPeak -p MemoryMax`, settled
+`systemctl show stainich -p MemoryCurrent -p MemoryPeak -p MemoryMax`, settled
 after the restart that installed this change: `MemoryCurrent=278,409,216`,
 `MemoryPeak=278,409,216`, `MemoryMax=402,653,184` (69% of the cap). After a
 second restart twenty minutes later the same unit read
@@ -159,17 +159,17 @@ change.
 ## Re-measuring
 
 ```sh
-# endpoint latency (before/after); PICLITE_URL is the deployment's API base
-K=$(cat ~/.config/piclite/face-worker.key)
+# endpoint latency (before/after); STAINICH_URL is the deployment's API base
+K=$(cat ~/.config/stainich/face-worker.key)
 for ep in /api/jobs /api/queues /api/search/explore; do
   curl -s -o /dev/null -w "$ep %{http_code} %{time_total}\n" \
-    -H "x-api-key: $K" "${PICLITE_URL:?}$ep"
+    -H "x-api-key: $K" "${STAINICH_URL:?}$ep"
 done
 
-# the two query shapes against the live file, read-only; PICLITE_DB is its path
-sudo -u piclite python3 - <<'PY'
+# the two query shapes against the live file, read-only; STAINICH_DB is its path
+sudo -u stainich python3 - <<'PY'
 import os, sqlite3, time
-con = sqlite3.connect("file:" + os.environ["PICLITE_DB"] + "?mode=ro", uri=True)
+con = sqlite3.connect("file:" + os.environ["STAINICH_DB"] + "?mode=ro", uri=True)
 for sql in ("SELECT type, status, count(*) FROM jobs GROUP BY type, status",
             "SELECT status, count(*) FROM jobs WHERE type = 'clip' GROUP BY status"):
     t = time.time(); con.execute(sql).fetchall()
@@ -187,7 +187,7 @@ go test ./internal/store -run TestQueueCounts -bench 'QueueCounts|StatisticsPerT
   above carries the measurements that say so.
 - No cache, no background refresh, no eager precompute, no new dependency, no
   goroutine: the counts are still computed per request, from one scan.
-- The 20-second graceful shutdown on restart (`piclite: graceful shutdown:
+- The 20-second graceful shutdown on restart (`stainich: graceful shutdown:
   context deadline exceeded`, systemd then reports the unit as failed before
   starting the new binary). Noticed while deploying, unrelated to this change,
   and left for its own item.

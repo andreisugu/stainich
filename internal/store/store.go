@@ -1,4 +1,4 @@
-// Package store implements PicLite's SQLite persistence layer.
+// Package store implements Stainich's SQLite persistence layer.
 //
 // Writes go through a single pooled connection (db.SetMaxOpenConns(1)) so
 // SQLite keeps exactly one writer; reads use a small bounded pool
@@ -90,7 +90,7 @@ var (
 // timeLayout is fixed width UTC so stored timestamps compare lexicographically.
 const timeLayout = "2006-01-02T15:04:05.000000000Z"
 
-// Store is a SQLite-backed PicLite database handle.
+// Store is a SQLite-backed Stainich database handle.
 type Store struct {
 	clipMat    *clipMatrixState // resident vector matrix, loaded on first search
 	centroids  *centroidCache   // resident person centroids per owner, loaded on first face-embed job
@@ -645,7 +645,7 @@ var schemaStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_sync_deletes_update ON sync_deletes(update_id)`,
 	// jobs is the lightweight offload queue. There is no Redis or background
 	// daemon on the server: external workers claim with a short lease, report a
-	// result, and PicLite applies it exactly once. Rows are tiny and bounded.
+	// result, and Stainich applies it exactly once. Rows are tiny and bounded.
 	`CREATE TABLE IF NOT EXISTS jobs (
 		id          TEXT PRIMARY KEY,
 		type        TEXT NOT NULL,
@@ -1170,7 +1170,7 @@ func (s *Store) SnapshotGzipTo(w io.Writer) error {
 	if s.path == ":memory:" || strings.HasPrefix(s.path, "file:") || dir == "" || dir == "." {
 		dir = os.TempDir()
 	}
-	f, err := os.CreateTemp(dir, ".piclite-snapshot-*.db")
+	f, err := os.CreateTemp(dir, ".stainich-snapshot-*.db")
 	if err != nil {
 		return fmt.Errorf("store: snapshot temp file: %w", err)
 	}

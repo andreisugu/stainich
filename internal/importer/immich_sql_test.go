@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 const (
@@ -297,7 +297,7 @@ func buildDump() string {
 	face["updatedAt"] = "2024-05-02 08:00:00+00"
 	b.WriteString(copyStmt("asset_face", faceCols, buildRow(faceCols, face)))
 
-	// A 260 KB embedding row in a table PicLite does not import. The importer
+	// A 260 KB embedding row in a table Stainich does not import. The importer
 	// must drain it in 64 KiB chunks without retaining it.
 	embedding := strings.Repeat("0.123456789,", 22000)
 	b.WriteString(copyStmt("smart_search", []string{"id", "assetId", "embedding"},

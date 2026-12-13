@@ -1,19 +1,22 @@
 # Release TODO
 
-Deferred work that must be settled before PicLite is published. Nothing here
+Deferred work that must be settled before Stainich is published. Nothing here
 blocks development; each item is a decision already made, with the mechanical
 steps left to run.
 
-## 1. Module path: moved to `github.com/andreisugu/piclite`
+## 1. Module path: moved to `github.com/andreisugu/stainich`
 
-**Done 2026-12-11.** The module directive and all 55 Go files that imported
-`chaonius/piclite` now use `github.com/andreisugu/piclite`, as one commit with no
-behaviour change, per the steps this section used to carry:
+**Done.** The module directive and every Go file that imported the old path now
+use `github.com/andreisugu/stainich`. The project was developed and deployed as
+**PicLite** before publishing, so the path has moved twice: `chaonius/piclite`
+while it was private, `github.com/andreisugu/piclite` when the repository was
+published, and `github.com/andreisugu/stainich` on the rename. Each move was one
+commit with no behaviour change, from the steps this section used to carry:
 
 ```sh
-go mod edit -module github.com/andreisugu/piclite
-grep -rl 'chaonius/piclite' --include='*.go' . \
-  | xargs sed -i 's|chaonius/piclite|github.com/andreisugu/piclite|g'
+go mod edit -module github.com/andreisugu/stainich
+grep -rl 'github.com/andreisugu/piclite' --include='*.go' . \
+  | xargs sed -i 's|github.com/andreisugu/piclite|github.com/andreisugu/stainich|g'
 go mod tidy                    # with GOFLAGS=-tags=vthumb, or the modules prune
 gofmt -s -l cmd internal       # empty
 CGO_ENABLED=0 go vet ./...
@@ -21,18 +24,24 @@ CGO_ENABLED=0 go test ./...
 go test ./internal/releasecheck -run TestNoDeploymentIdentifiers
 ```
 
-`grep -rn 'chaonius/piclite' --include='*.go' .` prints nothing; `go mod tidy`
-changed no dependency line, and `go.sum` is byte-identical. CI needed no edit,
-because every workflow path is relative.
+`grep -rn 'github.com/andreisugu/piclite' --include='*.go' .` prints nothing;
+`go mod tidy` changed no dependency line, and `go.sum` is byte-identical. CI
+needed no edit, because every workflow path is relative.
 
-The one measurable effect: a longer import path is a longer string in the symbol
-table, so the tagged `linux/amd64` build grew 20,480 bytes (14,282,936 ->
-14,303,416). The figures in `README.md` were re-measured on the renamed tree:
-13,553,848 untagged, 13,369,528 tagged `linux/arm64`.
+The cost was smaller than the first move predicted. Going from `chaonius/piclite`
+to `github.com/andreisugu/piclite` grew the tagged `linux/amd64` build 20,480
+bytes (14,282,936 -> 14,303,416). The rename to Stainich moved it by zero: the
+three builds still measure 13,893,816 bytes untagged `linux/amd64` (13.25 MiB),
+14,643,384 tagged `linux/amd64` (13.97 MiB) and 13,697,208 tagged `linux/arm64`
+(13.06 MiB), byte for byte the figures `README.md` recorded before the rename.
+The extra byte per import path in the symbol table fits inside the section
+padding the linker already emits.
 
-The `docs/` directory still names the old path in this section and in
-migration notes on purpose: they record what changed. The product tree (Go
-sources, `go.mod`) no longer carries it at all.
+`docs/` still names the old paths on purpose in this section and in the
+migration notes: they record what changed. The product tree (Go sources,
+`go.mod`, the CLI, the units, the workers) carries the old name only in the
+compatibility fallbacks listed in
+[`migration-neutral-defaults.md`](migration-neutral-defaults.md).
 
 ## 2. Decisions recorded
 
@@ -87,7 +96,7 @@ and the long tail is what is left.
   GPS edit writes one packet to `<original path>.xmp`, and the permanent-delete
   path deletes that packet, both behind `sidecar_write_back`, which ships off.
   Numbers in [`format-parity.md`](format-parity.md). Nothing wrote a packet back
-  before this, so a description edited in PicLite never reached a `.xmp` and no
+  before this, so a description edited in Stainich never reached a `.xmp` and no
   `.xmp` was ever created; the import half landed on 2026-12-11 and is the half
   that loses data when it is missing. Neither cost turned out to be real. `PUT`
   is idempotent, so no `stat` is needed — the packet goes out in one request
@@ -101,7 +110,7 @@ and the long tail is what is left.
   description, so with the flag off the cost is exactly zero. Note what this is
   for: Immich's mobile flow sends the packet as an upload part, which the import
   half already reads, so write-back serves external tools and other servers, not
-  PicLite itself.
+  Stainich itself.
 - [x] **FLV.** Done 2026-12-11: the H.264 guard accepts FLV and the serving
   path admits `video/x-flv`; numbers in [`format-parity.md`](format-parity.md).
 - **VP8/VP9 for WebM.** Container support is already there via Matroska; the
@@ -120,28 +129,30 @@ justify an ffmpeg dependency, and each was declined on purpose.
 
 ## 3. Before the first public tag
 
-- Pick the hosting location and add the remote, then push `main`.
-- Tag the release and state the supported Immich app version in the notes. The
+- [x] Pick the hosting location and add the remote, then push `main`. The
+  repository is public at `https://github.com/andreisugu/stainich`, `origin`
+  points at it and `main` is pushed.
+- [ ] Tag the release and state the supported Immich app version in the notes. The
   API target is 3.4.2; the conformance test is the evidence.
-- Build and publish `linux/amd64` and `linux/arm64` binaries with checksums, or
+- [ ] Build and publish `linux/amd64` and `linux/arm64` binaries with checksums, or
   say explicitly that only source is published.
-- Re-read `README.md` for claims that have aged: sizes, the pre-release banner,
+- [ ] Re-read `README.md` for claims that have aged: sizes, the pre-release banner,
   the supported app version.
-- Enable private vulnerability reporting on the repository, as `SECURITY.md`
+- [x] Enable private vulnerability reporting on the repository, as `SECURITY.md`
   assumes it.
 - Publish only after `go test ./internal/releasecheck` is green on the exact
-  tree being pushed. It now walks 187 product files instead of 181: `.py`,
-  `.service`, `.example`, `.env` and `.toml` were outside the scan, which is
-  where the three remaining personal identifiers had collected — an absolute
-  home path in the shipped face-worker unit, a LAN address in the worker's help
-  text, and the author's email in a curl example. A scan that skips the files
-  most likely to quote a real host is not a scan.
+  tree being pushed. It now walks 231 product files instead of the 181 the
+  original scan covered: `.py`, `.service`, `.example`, `.env` and `.toml` were
+  outside it, which is where the three remaining personal identifiers had
+  collected — an absolute home path in the shipped face-worker unit, a LAN
+  address in the worker's help text, and the author's email in a curl example. A
+  scan that skips the files most likely to quote a real host is not a scan.
 
 ## 5. Smart search: the worker's model is still wrong (open)
 
-The 30,233 vectors PicLite had stored were not in CLIP space, and they are gone:
+The 30,233 vectors Stainich had stored were not in CLIP space, and they are gone:
 on 2026-12-11 the real ones were imported from the old Immich database with
-`piclite import-ml` and the smart-search index was rebuilt over them, so ranking
+`stainich import-ml` and the smart-search index was rebuilt over them, so ranking
 now comes from CLIP. `docs/ml-parity.md` has the measurement (0.9990 against
 Immich's vector, -0.0100 against ours) and the importer's contract.
 
@@ -161,7 +172,7 @@ Fixing it is its own item and needs, in this order:
 2. Prove it the way this item did: post one photo to Immich's ML container and
    to the worker, and compare the two vectors. 0.999 against Immich's stored
    vector is the bar; anything under 0.99 is a different space again.
-3. `DELETE FROM clip_text_embeddings` and re-run `piclite clip-index` once the
+3. `DELETE FROM clip_text_embeddings` and re-run `stainich clip-index` once the
    worker answers with the right model, so stale query vectors and stale
    quantised rows cannot outlive the fix.
 

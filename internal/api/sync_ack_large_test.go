@@ -10,10 +10,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/andreisugu/piclite/internal/config"
-	"github.com/andreisugu/piclite/internal/media"
-	"github.com/andreisugu/piclite/internal/storage"
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/config"
+	"github.com/andreisugu/stainich/internal/media"
+	"github.com/andreisugu/stainich/internal/storage"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 // TestSyncAckAcceptsLargeAckBody reproduces the mobile sync stall: the phone
@@ -23,7 +23,7 @@ import (
 // entire library. The ack endpoint must stream the array instead.
 func TestSyncAckAcceptsLargeAckBody(t *testing.T) {
 	dir := t.TempDir()
-	st, err := store.Open(filepath.Join(dir, "piclite.db"))
+	st, err := store.Open(filepath.Join(dir, "stainich.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -35,7 +35,7 @@ func TestSyncAckAcceptsLargeAckBody(t *testing.T) {
 		StreamBaseURL:    "https://media.example.com/stream",
 		StreamTTLSeconds: 21600,
 	}
-	secrets := config.Secrets{WebDAVUser: "piclite", WebDAVPass: "secret"}
+	secrets := config.Secrets{WebDAVUser: "stainich", WebDAVPass: "secret"}
 	if err := cfg.SaveSecrets(secrets); err != nil {
 		t.Fatalf("save secrets: %v", err)
 	}

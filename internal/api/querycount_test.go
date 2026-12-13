@@ -12,7 +12,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 // queryLog records every statement the store hands to the driver.

@@ -1,6 +1,6 @@
-# Contributing to PicLite
+# Contributing to Stainich
 
-PicLite is pre-release and small on purpose. Changes are welcome when they keep
+Stainich is pre-release and small on purpose. Changes are welcome when they keep
 it a single static binary with no sidecars: no Postgres, no Redis, no ML
 service, no `ffmpeg` subprocess, no CGO.
 
@@ -44,7 +44,7 @@ Run all of this before you commit; CI runs the same set.
 gofmt -s -l cmd internal     # must print nothing
 CGO_ENABLED=0 go vet ./...
 CGO_ENABLED=0 go test ./...
-CGO_ENABLED=0 go build -trimpath ./cmd/piclite
+CGO_ENABLED=0 go build -trimpath ./cmd/stainich
 ```
 
 `gofmt -s -l` is the check; `gofmt -s -w` (or `make fmt`) rewrites. Never commit
@@ -67,7 +67,7 @@ hard failure, not a lint warning:
 - Do not name a real host, share, LAN address or account in code, examples,
   tests or docs. Use `example.com`, `127.0.0.1` and clearly fake names.
 - Defaults must be neutral (`immich/library`, `immich/encoded-video`,
-  `backups/piclite.db.gz`).
+  `backups/stainich.db.gz`).
 
 Run it alone with:
 

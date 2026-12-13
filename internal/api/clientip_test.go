@@ -5,7 +5,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/andreisugu/piclite/internal/config"
+	"github.com/andreisugu/stainich/internal/config"
 )
 
 func requestFrom(remoteAddr string, headers map[string]string) *http.Request {

@@ -10,7 +10,7 @@ import (
 )
 
 // Job is one unit of offloaded work (face detection, OCR, embeddings, ...).
-// Workers claim with a lease, report a result, and PicLite applies it once.
+// Workers claim with a lease, report a result, and Stainich applies it once.
 type Job struct {
 	ID         string
 	Type       string

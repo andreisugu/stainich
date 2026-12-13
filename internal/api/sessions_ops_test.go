@@ -1,6 +1,6 @@
 package api
 
-// The three session operations the app still calls and PicLite did not answer:
+// The three session operations the app still calls and Stainich did not answer:
 // POST /api/sessions (a child session, used for casting), PUT /api/sessions/{id}
 // (clear the pending-sync flag) and POST /api/sessions/{id}/lock. Listing,
 // revoking one and revoking all already worked.

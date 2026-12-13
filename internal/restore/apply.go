@@ -28,7 +28,11 @@ const (
 	// StagedName is where the API unpacks the dump it intends to apply.
 	StagedName = "restore-staging.db"
 	// DBName is the database file this package swaps.
-	DBName = "piclite.db"
+	DBName = "stainich.db"
+	// legacyDBName is the pre-rename database file. It is still swapped when it
+	// is the only one in the data directory, so an upgrade in place restores
+	// the database the deployment actually runs on.
+	legacyDBName = "piclite.db"
 )
 
 // Marker is the staged-restore record. It is JSON because the API writes it and
@@ -84,7 +88,7 @@ func ApplyStaged(dataDir string, now time.Time, logger Logger, opts Options) (bo
 
 	if expired(marker.ExpiresAt, now) {
 		discard(markerPath, staged)
-		logf(logger, "piclite-restore: pending restore expired at %s; starting on the current database", marker.ExpiresAt)
+		logf(logger, "stainich-restore: pending restore expired at %s; starting on the current database", marker.ExpiresAt)
 		return false, nil
 	}
 	if _, err := os.Stat(staged); err != nil {
@@ -96,7 +100,7 @@ func ApplyStaged(dataDir string, now time.Time, logger Logger, opts Options) (bo
 	if err := os.Remove(markerPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return true, fmt.Errorf("remove %s: %w", markerPath, err)
 	}
-	logf(logger, "piclite-restore: restored from %s", marker.Backup)
+	logf(logger, "stainich-restore: restored from %s", marker.Backup)
 	return true, nil
 }
 
@@ -113,7 +117,7 @@ func ApplyFile(dataDir, src string, now time.Time, logger Logger, opts Options) 
 	if err := swapIn(dataDir, staged, now, logger, opts); err != nil {
 		return err
 	}
-	logf(logger, "piclite-restore: restored from %s", src)
+	logf(logger, "stainich-restore: restored from %s", src)
 	return nil
 }
 
@@ -197,7 +201,7 @@ func validate(path string, full bool) error {
 		return fmt.Errorf("inspect %s: %w", path, err)
 	}
 	if tables != 2 {
-		return fmt.Errorf("%s does not look like a piclite database", path)
+		return fmt.Errorf("%s does not look like a stainich database", path)
 	}
 	if full {
 		var check string
@@ -221,6 +225,14 @@ func swapIn(dataDir, staged string, now time.Time, logger Logger, opts Options) 
 		return err
 	}
 	db := filepath.Join(dataDir, DBName)
+	if _, err := os.Stat(db); err != nil {
+		// A deployment that has not started under the new name yet still holds
+		// the pre-rename database; swap that one instead of renaming beside it.
+		legacy := filepath.Join(dataDir, legacyDBName)
+		if _, legacyErr := os.Stat(legacy); legacyErr == nil {
+			db = legacy
+		}
+	}
 	if _, err := os.Stat(db); err == nil {
 		// Keep the database being replaced. Checking the log into the main file
 		// first is what makes the kept copy self-contained: a byte copy without
@@ -238,7 +250,7 @@ func swapIn(dataDir, staged string, now time.Time, logger Logger, opts Options) 
 		if err := os.Link(db, backup); err != nil {
 			return fmt.Errorf("keep the current database: %w", err)
 		}
-		logf(logger, "piclite-restore: previous database kept as %s", backup)
+		logf(logger, "stainich-restore: previous database kept as %s", backup)
 	}
 	for _, suffix := range []string{"-wal", "-shm"} {
 		if err := os.Remove(db + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -254,9 +266,9 @@ func swapIn(dataDir, staged string, now time.Time, logger Logger, opts Options) 
 	// The flag lives inside the database, so a restored dump brings its own copy.
 	// Leaving maintenance on would come back to a server that refuses everything.
 	if err := clearMaintenance(db); err != nil {
-		logf(logger, "piclite-restore: could not clear maintenance mode: %v", err)
+		logf(logger, "stainich-restore: could not clear maintenance mode: %v", err)
 	} else {
-		logf(logger, "piclite-restore: maintenance mode cleared in the restored database")
+		logf(logger, "stainich-restore: maintenance mode cleared in the restored database")
 	}
 	return nil
 }

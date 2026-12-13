@@ -1,4 +1,4 @@
-module github.com/andreisugu/piclite
+module github.com/andreisugu/stainich
 
 go 1.25.0
 

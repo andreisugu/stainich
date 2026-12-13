@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/andreisugu/piclite/internal/config"
-	"github.com/andreisugu/piclite/internal/media"
-	"github.com/andreisugu/piclite/internal/storage"
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/config"
+	"github.com/andreisugu/stainich/internal/media"
+	"github.com/andreisugu/stainich/internal/storage"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 type hardeningServer struct {
@@ -32,7 +32,7 @@ type hardeningServer struct {
 func newHardeningServer(t *testing.T) *hardeningServer {
 	t.Helper()
 	dir := t.TempDir()
-	st, err := store.Open(filepath.Join(dir, "piclite.db"))
+	st, err := store.Open(filepath.Join(dir, "stainich.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -45,10 +45,10 @@ func newHardeningServer(t *testing.T) *hardeningServer {
 		StreamTTLSeconds:  21600,
 		DefaultStreamMode: "auto",
 		// The httptest server connects from loopback, which is exactly the peer
-		// a tunnel in front of PicLite presents.
+		// a tunnel in front of Stainich presents.
 		TrustedProxies: []string{"127.0.0.1/32"},
 	}
-	secrets := config.Secrets{WebDAVUser: "piclite", WebDAVPass: "secret"}
+	secrets := config.Secrets{WebDAVUser: "stainich", WebDAVPass: "secret"}
 	if err := cfg.SaveSecrets(secrets); err != nil {
 		t.Fatalf("save secrets: %v", err)
 	}

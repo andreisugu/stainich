@@ -15,7 +15,7 @@ import (
 
 func TestOpenMigratesOlderMemoriesTable(t *testing.T) {
 	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "piclite.db")
+	dbPath := filepath.Join(dir, "stainich.db")
 
 	raw, err := sql.Open("sqlite", dbPath)
 	if err != nil {

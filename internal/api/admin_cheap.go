@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 // Admin reads over tables that already exist, plus the two maintenance endpoints

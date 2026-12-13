@@ -67,14 +67,14 @@ func TestSignStreamURLSignPath(t *testing.T) {
 		{
 			name:     "custom path",
 			baseURL:  "https://media.example.com/signed",
-			signPath: "/piclite-stream/",
-			wantBase: "https://media.example.com/signed/piclite-stream",
+			signPath: "/stainich-stream/",
+			wantBase: "https://media.example.com/signed/stainich-stream",
 		},
 		{
 			name:     "custom path already in base",
-			baseURL:  "https://media.example.com/piclite-stream",
-			signPath: "/piclite-stream/",
-			wantBase: "https://media.example.com/piclite-stream",
+			baseURL:  "https://media.example.com/stainich-stream",
+			signPath: "/stainich-stream/",
+			wantBase: "https://media.example.com/stainich-stream",
 		},
 		{
 			name:     "base without trailing slash is completed",

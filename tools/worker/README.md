@@ -1,10 +1,10 @@
-# PicLite worker
+# Stainich worker
 
 Model work runs on another machine. The server owns the library, the search
 index and the queue; it does not run models, because it runs under a 192 MB cap
 on a two-core box and a CLIP model alone is 350 MB.
 
-`piclite_worker.py` drains that queue from anywhere with network access:
+`stainich_worker.py` drains that queue from anywhere with network access:
 
 | job type | what the worker does | what the server keeps |
 |---|---|---|
@@ -18,20 +18,20 @@ script refuses those types rather than failing them silently.
 ## Setup
 
 ```bash
-uv venv -p 3.12 ~/.local/share/piclite-ocr
-uv pip install --python ~/.local/share/piclite-ocr/bin/python rapidocr-onnxruntime pillow
+uv venv -p 3.12 ~/.local/share/stainich-ocr
+uv pip install --python ~/.local/share/stainich-ocr/bin/python rapidocr-onnxruntime pillow
 ```
 
 That is the OCR half and it has no torch dependency. For the CLIP half:
 
 ```bash
-uv pip install --python ~/.local/share/piclite-ocr/bin/python open_clip_torch torch Pillow
+uv pip install --python ~/.local/share/stainich-ocr/bin/python open_clip_torch torch Pillow
 ```
 
 The worker needs an API key with the `worker.jobs` permission:
 
 ```bash
-piclite apikey create --label ocr-worker --permissions worker.jobs
+stainich apikey create --label ocr-worker --permissions worker.jobs
 ```
 
 ## Running
@@ -39,21 +39,21 @@ piclite apikey create --label ocr-worker --permissions worker.jobs
 Backfill every image that has no OCR result yet, then drain the queue:
 
 ```bash
-~/.local/share/piclite-ocr/bin/python tools/worker/piclite_worker.py \
-  --base http://piclite.example:2283 --key-file ~/piclite.key \
+~/.local/share/stainich-ocr/bin/python tools/worker/stainich_worker.py \
+  --base http://stainich.example:2283 --key-file ~/stainich.key \
   --types ocr --backfill ocr --concurrency 4 --until-empty
 ```
 
 Embeddings for smart search, after the images are fetched:
 
 ```bash
-piclite_worker.py ... --types clip --backfill clip --concurrency 4
+stainich_worker.py ... --types clip --backfill clip --concurrency 4
 ```
 
 Then build the index the queries actually use:
 
 ```bash
-sudo -u piclite /opt/piclite/bin/piclite clip-index
+sudo -u stainich /opt/stainich/bin/stainich clip-index
 ```
 
 Smart search scans the float32 vectors when no index exists, which is correct
@@ -68,13 +68,13 @@ moment the app asks for them.
 
 ```bash
 # 2x: images -> OCR text
-piclite_worker.py ... --types ocr --backfill ocr --concurrency 2
+stainich_worker.py ... --types ocr --backfill ocr --concurrency 2
 
 # 2x: images -> embeddings
-piclite_worker.py ... --types clip --backfill clip --concurrency 2
+stainich_worker.py ... --types clip --backfill clip --concurrency 2
 
 # 1x: search queries -> embeddings, so the first search of a new phrase is fast
-piclite_worker.py ... --types clip-text --watch
+stainich_worker.py ... --types clip-text --watch
 ```
 
 Without that watcher, a new query waits 900 ms and falls back to text search,

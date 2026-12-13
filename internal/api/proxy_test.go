@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/andreisugu/piclite/internal/config"
+	"github.com/andreisugu/stainich/internal/config"
 )
 
 // trustedTunnelHandler is a handler that trusts loopback, the peer a locally
@@ -165,7 +165,7 @@ func TestStreamBaseSelectionForProxiedVisitors(t *testing.T) {
 			TrustedProxies: []string{"127.0.0.1/32"},
 		}})
 	}
-	privateBase := "http://100.64.5.81:8080/piclite-stream"
+	privateBase := "http://100.64.5.81:8080/stainich-stream"
 
 	cases := []struct {
 		name    string
@@ -259,7 +259,7 @@ func TestIsPrivateOrTailnetIP(t *testing.T) {
 func TestAutoStreamModeProxiesPublicVisitor(t *testing.T) {
 	fx := newHardeningServer(t)
 	assetID := w5UploadAsset(t, fx.srv.URL, fx.token, "split-horizon.jpg", 41)
-	fx.cfg.StreamBaseURL = "http://100.64.5.81:8080/piclite-stream"
+	fx.cfg.StreamBaseURL = "http://100.64.5.81:8080/stainich-stream"
 
 	resp, body := originalAs(t, fx, assetID, "203.0.113.5")
 	w5RequireStatus(t, "public original", resp, http.StatusOK)
@@ -274,7 +274,7 @@ func TestAutoStreamModeProxiesPublicVisitor(t *testing.T) {
 	if resp.StatusCode != http.StatusFound {
 		t.Fatalf("tailnet visitor status = %d, want 302 to the private stream base", resp.StatusCode)
 	}
-	if location := resp.Header.Get("Location"); !strings.HasPrefix(location, "http://100.64.5.81:8080/piclite-stream") {
+	if location := resp.Header.Get("Location"); !strings.HasPrefix(location, "http://100.64.5.81:8080/stainich-stream") {
 		t.Fatalf("tailnet redirect = %q, want the private stream base", location)
 	}
 }

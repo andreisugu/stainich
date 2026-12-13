@@ -11,7 +11,7 @@ package store
 // A graph does not care about the global geometry: it walks from neighbour to
 // neighbour, so a query reads a few hundred rows instead of a few megabytes.
 // The layout here is a single-layer navigable small world over the same int8
-// vectors the bucket index already holds, built once by `piclite clip-graph`
+// vectors the bucket index already holds, built once by `stainich clip-graph`
 // and stored in clip_graph. The bucket index stays in place and remains the
 // fallback until a graph for the owner exists.
 

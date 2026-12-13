@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PicLite offloaded worker: OCR and CLIP jobs on a machine that is not the server.
+"""Stainich offloaded worker: OCR and CLIP jobs on a machine that is not the server.
 
 The server owns the library and the search index but refuses to run models: it
 lives under a 192M memory cap. This script drains the job queue from anywhere
@@ -7,7 +7,7 @@ that has network access to the server, does the model work, and posts the
 results back. Nothing here talks to storage; the server hands out previews.
 
     # backfill: queue every image that has no OCR result yet, then drain it
-    piclite_worker.py --base http://piclite.example:2283 --key-file ~/piclite.key \\
+    stainich_worker.py --base http://stainich.example:2283 --key-file ~/stainich.key \\
         --types ocr --backfill ocr --concurrency 6 --until-empty
 
 Types implemented here: ocr, clip, clip-text. Face detection lives elsewhere;
@@ -454,10 +454,10 @@ class Worker:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--base", default=os.environ.get("PICLITE_BASE", "http://localhost:2283"))
-    parser.add_argument("--key-file", default=os.environ.get("PICLITE_KEY_FILE"))
-    parser.add_argument("--key", default=os.environ.get("PICLITE_API_KEY"))
-    parser.add_argument("--worker-id", default=os.environ.get("PICLITE_WORKER_ID", "piclite-worker"))
+    parser.add_argument("--base", default=os.environ.get("STAINICH_BASE", "http://localhost:2283"))
+    parser.add_argument("--key-file", default=os.environ.get("STAINICH_KEY_FILE") or os.environ.get("PICLITE_KEY_FILE"))
+    parser.add_argument("--key", default=os.environ.get("STAINICH_API_KEY") or os.environ.get("PICLITE_API_KEY"))
+    parser.add_argument("--worker-id", default=os.environ.get("STAINICH_WORKER_ID", "stainich-worker"))
     parser.add_argument("--types", default="ocr",
                         help="comma separated: ocr, clip, clip-text")
     parser.add_argument("--backfill", metavar="TYPE",
@@ -473,10 +473,10 @@ def main() -> int:
                         help="keep polling an empty queue instead of exiting; use for clip-text")
     parser.add_argument("--idle-sleep", type=float, default=3.0)
     parser.add_argument("--min-confidence", type=float, default=0.3)
-    parser.add_argument("--storage-base", default=os.environ.get("PICLITE_STORAGE_BASE"),
+    parser.add_argument("--storage-base", default=os.environ.get("STAINICH_STORAGE_BASE"),
                         help="WebDAV base URL reachable from this machine, e.g. http://192.0.2.10:8080")
-    parser.add_argument("--storage-user", default=os.environ.get("PICLITE_STORAGE_USER"))
-    parser.add_argument("--storage-pass", default=os.environ.get("PICLITE_STORAGE_PASS"))
+    parser.add_argument("--storage-user", default=os.environ.get("STAINICH_STORAGE_USER"))
+    parser.add_argument("--storage-pass", default=os.environ.get("STAINICH_STORAGE_PASS"))
     parser.add_argument("--max-image-bytes", type=int, default=64 << 20)
     parser.add_argument("--image-max-side", type=int, default=1600)
     parser.add_argument("--clip-model", default="ViT-B-32")
@@ -493,7 +493,7 @@ def main() -> int:
         with open(os.path.expanduser(args.key_file), encoding="utf-8") as handle:
             key = handle.read().strip()
     if not key:
-        parser.error("--key, --key-file or PICLITE_API_KEY is required")
+        parser.error("--key, --key-file or STAINICH_API_KEY is required")
 
     signal.signal(signal.SIGINT, lambda *_: STOP.set())
     signal.signal(signal.SIGTERM, lambda *_: STOP.set())

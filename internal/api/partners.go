@@ -4,7 +4,7 @@ import (
 	"errors"
 	"net/http"
 
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 func partnerToDTO(p *store.Partner) map[string]any {

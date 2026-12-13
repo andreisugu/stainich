@@ -1,4 +1,4 @@
-// Command piclite runs the ultra-light Immich v3.4.2-compatible photo server.
+// Command stainich runs the ultra-light Immich v3.4.2-compatible photo server.
 package main
 
 import (
@@ -23,19 +23,19 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/andreisugu/piclite/internal/api"
-	"github.com/andreisugu/piclite/internal/config"
-	"github.com/andreisugu/piclite/internal/importer"
-	"github.com/andreisugu/piclite/internal/media"
-	"github.com/andreisugu/piclite/internal/scanner"
-	"github.com/andreisugu/piclite/internal/storage"
-	"github.com/andreisugu/piclite/internal/store"
-	"github.com/andreisugu/piclite/internal/web"
+	"github.com/andreisugu/stainich/internal/api"
+	"github.com/andreisugu/stainich/internal/config"
+	"github.com/andreisugu/stainich/internal/importer"
+	"github.com/andreisugu/stainich/internal/media"
+	"github.com/andreisugu/stainich/internal/scanner"
+	"github.com/andreisugu/stainich/internal/storage"
+	"github.com/andreisugu/stainich/internal/store"
+	"github.com/andreisugu/stainich/internal/web"
 )
 
 // version is stamped at build time with -X main.version=<value>; it falls back
 // to the release the binary was compiled from.
-var version = api.PicLiteVersion
+var version = api.StainichVersion
 
 func main() {
 	log.SetFlags(log.LstdFlags)
@@ -75,18 +75,18 @@ func main() {
 	case "help", "-h", "--help":
 		usage(os.Stdout)
 	default:
-		fmt.Fprintf(os.Stderr, "piclite: unknown command %q\n\n", os.Args[1])
+		fmt.Fprintf(os.Stderr, "stainich: unknown command %q\n\n", os.Args[1])
 		usage(os.Stderr)
 		os.Exit(2)
 	}
 	if err != nil {
-		log.Printf("piclite: %v", err)
+		log.Printf("stainich: %v", err)
 		os.Exit(1)
 	}
 }
 
 func versionLine() string {
-	return fmt.Sprintf("PicLite %s (Immich API v%d.%d.%d compatible)",
+	return fmt.Sprintf("Stainich %s (Immich API v%d.%d.%d compatible)",
 		version, api.ImmichMajor, api.ImmichMinor, api.ImmichPatch)
 }
 
@@ -94,22 +94,22 @@ func usage(w io.Writer) {
 	fmt.Fprintf(w, `%s
 
 Usage:
-  piclite serve          --config /etc/piclite/config.yml [--secrets /etc/piclite/secrets.yml]
-  piclite scan           --config ... [--secrets ...] [--force]
-  piclite import-immich  --config ... --file /path/to/dump.sql.gz [--database immich] [--dry-run]
-  piclite import-immich  --config ... --file -          # stream .sql/.sql.gz from stdin
-  piclite user add       --config ... --email ... --name ... --password ... [--admin] [--storage-label ...]
-  piclite user passwd    --config ... --email ... --password ...
-  piclite user list      --config ...
-  piclite apikey add     --config ... --email ... --name ...
-  piclite import-ml      --config ... --kind clip --file /path/to/smart_search.csv.gz [--replace]
-  piclite clip-index     --config ... [--buckets N] [--quiet]
-  piclite clip-graph     --config ... [--m N] [--ef-construction N] [--quiet]
-  piclite backup         --config ... [--secrets ...] [--out /path/or/webdav/path]
-  piclite migrate        --config ...
-  piclite restore        [--config ... | --data-dir ...] [--file /path/to/backup[.gz]]
-  piclite apply-staged-restore [--data-dir ... | --config ...]
-  piclite version
+  stainich serve          --config /etc/stainich/config.yml [--secrets /etc/stainich/secrets.yml]
+  stainich scan           --config ... [--secrets ...] [--force]
+  stainich import-immich  --config ... --file /path/to/dump.sql.gz [--database immich] [--dry-run]
+  stainich import-immich  --config ... --file -          # stream .sql/.sql.gz from stdin
+  stainich user add       --config ... --email ... --name ... --password ... [--admin] [--storage-label ...]
+  stainich user passwd    --config ... --email ... --password ...
+  stainich user list      --config ...
+  stainich apikey add     --config ... --email ... --name ...
+  stainich import-ml      --config ... --kind clip --file /path/to/smart_search.csv.gz [--replace]
+  stainich clip-index     --config ... [--buckets N] [--quiet]
+  stainich clip-graph     --config ... [--m N] [--ef-construction N] [--quiet]
+  stainich backup         --config ... [--secrets ...] [--out /path/or/webdav/path]
+  stainich migrate        --config ...
+  stainich restore        [--config ... | --data-dir ...] [--file /path/to/backup[.gz]]
+  stainich apply-staged-restore [--data-dir ... | --config ...]
+  stainich version
 
 Notes:
   --file accepts both a plain pg_dump of one database and a pg_dumpall cluster
@@ -117,7 +117,7 @@ Notes:
   public, override with --database) and fails if the section is missing.
   --out /absolute/path, ./relative or ~/path writes a local file.
   Any other --out value (or an omitted --out) uploads to the WebDAV backup
-  path from config.yml (default: backups/piclite.db.gz).
+  path from config.yml (default: backups/stainich.db.gz).
   restore and apply-staged-restore replace the database file, so the service
   must be stopped. apply-staged-restore applies restore-pending.json, which the
   admin API writes; the unit runs it before ExecStart. --file defaults to the
@@ -189,7 +189,7 @@ func openDAV(cfg *config.Config, sec *config.Secrets) (*storage.Client, error) {
 
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	configPath := fs.String("config", "/etc/piclite/config.yml", "path to config.yml")
+	configPath := fs.String("config", "/etc/stainich/config.yml", "path to config.yml")
 	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
 	fs.Parse(args)
 
@@ -253,7 +253,7 @@ func runServe(args []string) error {
 			return fmt.Errorf("http server: %w", err)
 		}
 	case <-ctx.Done():
-		log.Printf("piclite: shutting down")
+		log.Printf("stainich: shutting down")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		shutdownErr := srv.Shutdown(shutdownCtx)
 		cancel()
@@ -300,7 +300,7 @@ func periodicScans(ctx context.Context, sc *scanner.Scanner, every time.Duration
 			return
 		case <-ticker.C:
 			if !sc.TriggerAsync(false) {
-				log.Printf("piclite: scan skipped, previous scan still running")
+				log.Printf("stainich: scan skipped, previous scan still running")
 			}
 		}
 	}
@@ -310,7 +310,7 @@ func periodicScans(ctx context.Context, sc *scanner.Scanner, every time.Duration
 
 func runScan(args []string) error {
 	fs := flag.NewFlagSet("scan", flag.ExitOnError)
-	configPath := fs.String("config", "/etc/piclite/config.yml", "path to config.yml")
+	configPath := fs.String("config", "/etc/stainich/config.yml", "path to config.yml")
 	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
 	force := fs.Bool("force", false, "re-read every file instead of skipping unchanged paths")
 	fs.Parse(args)
@@ -344,7 +344,7 @@ func runScan(args []string) error {
 
 func runImport(args []string) error {
 	fs := flag.NewFlagSet("import-immich", flag.ExitOnError)
-	configPath := fs.String("config", "/etc/piclite/config.yml", "path to config.yml")
+	configPath := fs.String("config", "/etc/stainich/config.yml", "path to config.yml")
 	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
 	file := fs.String("file", "", "path to an Immich pg_dump/pg_dumpall (.sql/.sql.gz), or - to read stdin")
 	database := fs.String("database", "", "database section to import from a pg_dumpall cluster dump (default: immich, then public)")
@@ -433,7 +433,7 @@ func importPathPrefixes(cfg *config.Config) map[string]string {
 
 func runUser(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: piclite user <add|passwd|list> [flags]")
+		return errors.New("usage: stainich user <add|passwd|list> [flags]")
 	}
 	switch args[0] {
 	case "add":
@@ -449,7 +449,7 @@ func runUser(args []string) error {
 
 func runUserAdd(args []string) error {
 	fs := flag.NewFlagSet("user add", flag.ExitOnError)
-	configPath := fs.String("config", "/etc/piclite/config.yml", "path to config.yml")
+	configPath := fs.String("config", "/etc/stainich/config.yml", "path to config.yml")
 	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
 	email := fs.String("email", "", "account email")
 	name := fs.String("name", "", "display name (defaults to the email local part)")
@@ -486,7 +486,7 @@ func runUserAdd(args []string) error {
 
 func runUserPasswd(args []string) error {
 	fs := flag.NewFlagSet("user passwd", flag.ExitOnError)
-	configPath := fs.String("config", "/etc/piclite/config.yml", "path to config.yml")
+	configPath := fs.String("config", "/etc/stainich/config.yml", "path to config.yml")
 	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
 	email := fs.String("email", "", "account email")
 	password := fs.String("password", "", "new password")
@@ -518,7 +518,7 @@ func runUserPasswd(args []string) error {
 
 func runUserList(args []string) error {
 	fs := flag.NewFlagSet("user list", flag.ExitOnError)
-	configPath := fs.String("config", "/etc/piclite/config.yml", "path to config.yml")
+	configPath := fs.String("config", "/etc/stainich/config.yml", "path to config.yml")
 	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
 	fs.Parse(args)
 
@@ -556,10 +556,10 @@ func runUserList(args []string) error {
 
 func runAPIKey(args []string) error {
 	if len(args) == 0 || args[0] != "add" {
-		return errors.New("usage: piclite apikey add --config ... --email ... --name ...")
+		return errors.New("usage: stainich apikey add --config ... --email ... --name ...")
 	}
 	fs := flag.NewFlagSet("apikey add", flag.ExitOnError)
-	configPath := fs.String("config", "/etc/piclite/config.yml", "path to config.yml")
+	configPath := fs.String("config", "/etc/stainich/config.yml", "path to config.yml")
 	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
 	email := fs.String("email", "", "account email")
 	name := fs.String("name", "", "key name")
@@ -610,7 +610,7 @@ func runAPIKey(args []string) error {
 
 func runBackup(args []string) error {
 	fs := flag.NewFlagSet("backup", flag.ExitOnError)
-	configPath := fs.String("config", "/etc/piclite/config.yml", "path to config.yml")
+	configPath := fs.String("config", "/etc/stainich/config.yml", "path to config.yml")
 	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
 	out := fs.String("out", "", "local path, WebDAV path, or empty for the configured backup path")
 	fs.Parse(args)
@@ -644,7 +644,7 @@ func runBackup(args []string) error {
 				return fmt.Errorf("create backup dir: %w", err)
 			}
 		}
-		tmp, err := os.CreateTemp(dir, ".piclite-backup-*.db.gz")
+		tmp, err := os.CreateTemp(dir, ".stainich-backup-*.db.gz")
 		if err != nil {
 			return fmt.Errorf("create backup file: %w", err)
 		}
@@ -676,7 +676,7 @@ func runBackup(args []string) error {
 	}
 	defer dav.CloseIdleConnections()
 
-	tmp, err := os.CreateTemp("", ".piclite-backup-*.db.gz")
+	tmp, err := os.CreateTemp("", ".stainich-backup-*.db.gz")
 	if err != nil {
 		return fmt.Errorf("create backup file: %w", err)
 	}

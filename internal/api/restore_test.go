@@ -63,7 +63,7 @@ func TestStartRestore(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		t.Fatalf("prepare backup dir: %v", err)
 	}
-	w5MakeBackupFixture(t, dir, "piclite-db-backup-fixture.sql.gz")
+	w5MakeBackupFixture(t, dir, "stainich-db-backup-fixture.sql.gz")
 
 	// Maintenance mode is the gate, exactly as Immich requires it.
 	resp, _ := w5DoJSON(t, http.MethodPost, srv.URL+"/api/admin/database-backups/start-restore", token, nil, nil)
@@ -79,7 +79,7 @@ func TestStartRestore(t *testing.T) {
 	if result["restartRequired"] != true {
 		t.Fatalf("restore answer = %#v, want restartRequired", result)
 	}
-	if got := w5StringField(t, result, "backup"); got != "piclite-db-backup-fixture.sql.gz" {
+	if got := w5StringField(t, result, "backup"); got != "stainich-db-backup-fixture.sql.gz" {
 		t.Fatalf("chose backup %q", got)
 	}
 

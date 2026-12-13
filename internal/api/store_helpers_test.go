@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/andreisugu/piclite/internal/store"
+	"github.com/andreisugu/stainich/internal/store"
 )
 
 func countStatements(queries []string, substr string) int {

@@ -1,4 +1,4 @@
-BINARY := piclite
+BINARY := stainich
 VERSION := 1.0.0
 GOENV := GOTOOLCHAIN=local CGO_ENABLED=0
 
@@ -7,7 +7,7 @@ GOENV := GOTOOLCHAIN=local CGO_ENABLED=0
 all: vet test build
 
 build:
-	$(GOENV) go build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o $(BINARY) ./cmd/piclite
+	$(GOENV) go build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o $(BINARY) ./cmd/stainich
 
 test:
 	$(GOENV) go test -v ./...

@@ -26,7 +26,7 @@ still stand; this file is the record for what the waves changed on top of them.
 | Service `MemoryCurrent`, steady state | ~218 MiB | 56.8 MiB |
 | `VmRSS` / `RssAnon`, steady state | — | 51.7 MiB / 45.0 MiB |
 
-The memory figure is `systemctl show piclite -p MemoryCurrent` after the restart
+The memory figure is `systemctl show stainich -p MemoryCurrent` after the restart
 that installed Wave 2, settled. `RssAnon` is the part the process itself owns;
 the gap to `VmRSS` is the file-backed clip matrix, which is why moving that
 matrix out of the Go heap mattered more than trimming a cache would have.
@@ -227,7 +227,7 @@ throttling. Shared-link password comparison moved to
 
 ### Backups and archives stream
 
-`handlePicLiteBackup` and the CLI `piclite backup` write through
+`handleStainichBackup` and the CLI `stainich backup` write through
 `SnapshotGzipTo(io.Writer)` instead of building the archive in memory, which is
 what keeps a backup from being the largest allocation the process ever makes.
 `handleDownloadArchive` uses the narrow reads above (`ListPeoplePage`,
@@ -343,15 +343,15 @@ improve on their own once the cache is warm.
 ## Re-measuring
 
 ```sh
-# endpoint latency with the deployment's API key; PICLITE_URL is its base
-K=$(cat ~/.config/piclite/face-worker.key)
+# endpoint latency with the deployment's API key; STAINICH_URL is its base
+K=$(cat ~/.config/stainich/face-worker.key)
 for ep in "/api/people?size=1" "/api/people/$PERSON/statistics"; do
   curl -s -o /dev/null -w "$ep %{http_code} %{time_total}\n" \
-    -H "x-api-key: $K" "${PICLITE_URL:?}$ep"
+    -H "x-api-key: $K" "${STAINICH_URL:?}$ep"
 done
 
 # steady-state memory, after the restart has settled
-systemctl show piclite -p MemoryCurrent -p MemoryPeak -p MemoryMax
+systemctl show stainich -p MemoryCurrent -p MemoryPeak -p MemoryMax
 
 # the thumbnail fast path, and that every orientation stays bit-identical
 go test ./internal/media -run TestThumbOrientation -bench Thumb -benchmem
@@ -364,7 +364,7 @@ go test ./internal/api -run 'TestCORS|TestAuthRateLimit|TestProxyStream'
 
 ## Related records
 
-- [`freevm-db-recovery.md`](freevm-db-recovery.md): the corruption that made the
+- [`db-recovery-2026-12.md`](db-recovery-2026-12.md): the corruption that made the
   reclaim in the store section necessary, and the durability hardening that
   preceded these waves.
 - [`performance.md`](performance.md): the `/api/jobs` and `/api/queues` scan

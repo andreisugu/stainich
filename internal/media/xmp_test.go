@@ -101,7 +101,7 @@ func TestParseSidecarXMPToleratesTruncatedPacket(t *testing.T) {
 	}
 }
 
-// The packet PicLite writes must be one it can read back, or write-back would
+// The packet Stainich writes must be one it can read back, or write-back would
 // replace a curated .xmp with a file the parser silently drops. Every case here
 // is already in the parser's canonical form (single spaces, no leading or
 // trailing blank), which is the form a parsed packet hands to the encoder.

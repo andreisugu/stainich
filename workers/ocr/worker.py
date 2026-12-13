@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PicLite OCR worker (Immich's "ocr" task, offloaded).
+"""Stainich OCR worker (Immich's "ocr" task, offloaded).
 
 Claims `ocr` jobs, pulls a preview through the existing job-image endpoint, runs
 RapidOCR (ONNX, CPU, ~15 MB of models) and posts the recognized lines back. The
@@ -7,8 +7,8 @@ server folds the text into its search index, so text inside photos becomes
 findable with metadata search.
 
 Config (env or --flags):
-  PICLITE_URL       server base URL        (default http://piclite.example:2283)
-  PICLITE_KEY       scoped worker API key  (or PICLITE_KEY_FILE)
+  STAINICH_URL       server base URL        (default http://stainich.example:2283)
+  STAINICH_KEY       scoped worker API key  (or STAINICH_KEY_FILE)
   WORKER_ID         stable worker name     (default hostname-pid)
   BATCH             jobs per claim         (default 2)
   THUMB_SIZE        preview | thumbnail    (default preview)
@@ -41,13 +41,13 @@ def _ensure_runtime():
         return
     except ImportError:
         pass
-    if os.getenv("PICLITE_OCR_BOOTSTRAPPED"):
+    if os.getenv("STAINICH_OCR_BOOTSTRAPPED"):
         raise SystemExit("rapidocr-onnxruntime missing even after bootstrap")
     # log() is defined further down; this runs before it exists.
     print("[ocr-worker] installing rapidocr-onnxruntime", file=sys.stderr, flush=True)
     subprocess.check_call([sys.executable, "-m", "pip", "install", "-q",
                            "rapidocr-onnxruntime"])
-    os.environ["PICLITE_OCR_BOOTSTRAPPED"] = "1"
+    os.environ["STAINICH_OCR_BOOTSTRAPPED"] = "1"
     os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
 
 
@@ -83,7 +83,7 @@ _RECONNECT_ON = (
 
 
 class KeepAliveClient:
-    """One persistent HTTP/1.1 connection per calling thread to the PicLite API.
+    """One persistent HTTP/1.1 connection per calling thread to the Stainich API.
 
     urllib.request dials a new TCP connection (and, for https, a new TLS
     handshake) for every call, and this worker makes three per job -- image
@@ -235,8 +235,9 @@ class Engine:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--url", default=os.getenv("PICLITE_URL", "http://piclite.example:2283"))
-    ap.add_argument("--key-file", default=os.getenv("PICLITE_KEY_FILE", ""))
+    ap.add_argument("--url", default=os.getenv("STAINICH_URL")
+                                     or os.getenv("PICLITE_URL") or "http://stainich.example:2283")
+    ap.add_argument("--key-file", default=os.getenv("STAINICH_KEY_FILE") or os.getenv("PICLITE_KEY_FILE") or "")
     default_id = os.getenv("WORKER_ID") or f"{socket.gethostname()}-{os.getpid()}"
     ap.add_argument("--worker-id", default=default_id)
     ap.add_argument("--batch", type=int, default=int(os.getenv("BATCH", "2")))
@@ -249,12 +250,12 @@ def main():
                     help="exit once the queue stays empty (for on-demand/Colab sessions)")
     args = ap.parse_args()
 
-    key = os.getenv("PICLITE_KEY", "")
+    key = os.getenv("STAINICH_KEY") or os.getenv("PICLITE_KEY") or ""
     if args.key_file:
         with open(args.key_file, encoding="utf-8") as f:
             key = f.read().strip()
     if not key:
-        log("no API key: set PICLITE_KEY or PICLITE_KEY_FILE")
+        log("no API key: set STAINICH_KEY or STAINICH_KEY_FILE")
         return 2
 
     engine = Engine(args.min_score)
