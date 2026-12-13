@@ -7,13 +7,14 @@ diff or a live request, not from reading feature lists.
 Measured on 2026-12-10 against the v3.4.2 OpenAPI document (the same version
 `/api/server/version` reports).
 
-**Current state: 265 routes registered, covering 248 of the 287 operations in
-the spec; 39 are missing.** The 42 this line used to report was wrong: three
+**Current state: 273 routes registered, covering 256 of the 287 operations in
+the spec; 31 are missing.** The 42 this line used to report was wrong: three
 operations in the appendix are served by one route with a suffix switch
 (`GET /assets/{id}/original`, `/thumbnail` and `/video/playback`), and a
 pattern-level diff cannot see inside a switch. All three answer 302/200/302 on
 the running server, so the appendix was corrected on 2026-12-11 rather than the
-implementation.
+implementation. The eight `passkeys` operations closed on 2026-12-13, which is
+what moved the remainder from 39 to 31.
 When this document was first written the numbers were 126 and 186. Every
 operation closed since then is listed under "Closed since the first measurement";
 the per-area remainder is the appendix below.
@@ -24,7 +25,7 @@ latency of the endpoints the app polls is measured and recorded separately in
 
 ## How this was measured
 
-1. Stainich's routes, straight from the mux: 263 patterns. Four metadata
+1. Stainich's routes, straight from the mux: 271 patterns. Four metadata
    operations are served through two dispatcher patterns, so the pattern count
    is two lower than the operation count.
 2. Baseline: 287 operations in the v3.4.2 spec (`open-api/immich-openapi-specs.json`
@@ -98,6 +99,7 @@ Each item was implemented, tested and then probed live against a scratch library
 | Backups and asset files | 8 | Lists, deletes and downloads the nightly `.sql.gz` backups from the directory the timer already writes, and exposes an asset's files on storage through the same streaming helper the original route uses. Backup names are validated against traversal before any filesystem call; restore, upload and file delete stay unbuilt. File delete is trash-only: a live asset answers 409 and keeps its bytes. Restore stages a validated copy and hands the swap to an ExecStartPre hook, since SQLite cannot replace its own file. |
 | State and refusals | 8 | The two `/system-metadata` state answers, admin user restore, install detection, and three admin writes that refuse instead of accepting what they would drop. The reverse geocode route lives in the row above: it refuses only when no geodata file is loaded. |
 | Download archive | 1 | `POST /download/archive` streams the originals as a store-only zip, one entry per asset named after `originalFileName` and disambiguated rather than overwritten. Ids are filtered exactly as `/download/info` filters them (unknown, foreign and trashed dropped), and more than 1000 in one request is refused before the first storage read. |
+| Passkeys | 8 | WebAuthn Level 2 with no dependency: a bomb-safe CBOR decoder, COSE key parsing, ES256/RS256/EdDSA verification and a bounded in-memory challenge store (256 entries, two minutes, single use). Credentials live in `user_passkeys` with the COSE key stored verbatim; the relying party is the host name the server is served on, and the allowed origins are this request's own origin, `public_url` and `allowed_origins` — never a wildcard. The two unauthenticated ceremony routes share the `/auth/login` per-IP limiter, an unknown email answers the same empty `allowCredentials` a passkey-less account does, and a cross-user read, rename or delete answers 404 rather than 403. `featureLevel` is now `ServerFeatureLevel.Passkeys` (2), which the capability guard holds to the registered routes. |
 
 Asset metadata and memories now stream: `AssetMetadataV1`, `MemoriesV1`/`V2`
 and `MemoryToAssetsV1` are emitted in checkpoint order, and removals leave
@@ -182,8 +184,6 @@ declined there; the appendix is a ledger, not a queue.
   worker). This is the only remaining item that needs a new pipeline, an
   encoded-video store and CPU time per video. It is the opposite of frugal for a
   single-user server that plays what the client can already decode.
-- **Passkeys** (8): WebAuthn needs a challenge store, credential storage and a
-  second authentication path. The password flow works.
 - **Admin surface** (28): database backups, integrity reports, maintenance mode,
   notification templates, external libraries, plugins, workflows, cluster groups.
   None of it is reachable from a phone session, and this deployment is one user.
@@ -197,7 +197,6 @@ declined there; the appendix is a ledger, not a queue.
 | `admin` | 7 | `GET /admin/integrity/report`<br>`DELETE /admin/integrity/report/{id}`<br>`GET /admin/integrity/report/{id}/file`<br>`GET /admin/integrity/report/{type}/csv`<br>`GET /admin/integrity/summary`<br>`POST /admin/notifications/test-email` |
 | `assets` | 4 | `GET /assets/{id}/video/stream/main.m3u8`<br>`DELETE /assets/{id}/video/stream/{sessionId}`<br>`GET /assets/{id}/video/stream/{sessionId}/{variantIndex}/playlist.m3u8`<br>`GET /assets/{id}/video/stream/{sessionId}/{variantIndex}/{filename}` |
 | `cluster-groups` | 8 | `GET /cluster-groups/requests`<br>`DELETE /cluster-groups/requests/{id}`<br>`POST /cluster-groups/requests/{id}/accept`<br>`POST /cluster-groups/{id}/leave`<br>`POST /cluster-groups/{id}/regenerate-people`<br>`GET /cluster-groups/{id}/requests`<br>`PUT /cluster-groups/{id}/requests`<br>`GET /cluster-groups/{id}/users` |
-| `passkeys` | 8 | `GET /passkeys`<br>`POST /passkeys/authentication/finish`<br>`POST /passkeys/authentication/start`<br>`POST /passkeys/registration/finish`<br>`POST /passkeys/registration/start`<br>`DELETE /passkeys/{id}`<br>`GET /passkeys/{id}`<br>`PATCH /passkeys/{id}` |
 | `workflows` | 8 | `GET /workflows`<br>`POST /workflows`<br>`GET /workflows/triggers`<br>`DELETE /workflows/{id}`<br>`GET /workflows/{id}`<br>`PUT /workflows/{id}`<br>`GET /workflows/{id}/logs`<br>`GET /workflows/{id}/share` |
 | `plugins` | 4 | `GET /plugins`<br>`GET /plugins/methods`<br>`GET /plugins/templates`<br>`GET /plugins/{id}` |
 
@@ -210,4 +209,4 @@ Probe before you add a row.
 One count here is still unverified: the `admin` row reports 7 operations but names
 six. The reference dump vendored no admin controller, so the seventh could not
 be re-derived from it, and the row keeps the count it came with. Treat the
-remainder as 38 or 39, not as a measurement to four significant figures.
+remainder as 30 or 31, not as a measurement to four significant figures.

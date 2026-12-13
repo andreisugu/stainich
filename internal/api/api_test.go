@@ -539,8 +539,8 @@ func TestImmichV342MobileConformance(t *testing.T) {
 		if version["major"] != float64(3) || version["minor"] != float64(4) || version["patch"] != float64(2) {
 			t.Fatalf("version = %#v", version)
 		}
-		if version["featureLevel"] != float64(ServerFeatureLevelPassword) {
-			t.Fatalf("featureLevel = %#v, want %d (no passkey routes)", version["featureLevel"], ServerFeatureLevelPassword)
+		if version["featureLevel"] != float64(ServerFeatureLevelPasskeys) {
+			t.Fatalf("featureLevel = %#v, want %d (passkey routes are registered)", version["featureLevel"], ServerFeatureLevelPasskeys)
 		}
 		resp, _ = w5Do(t, http.MethodGet, server.URL+"/api/server/features", "", nil, nil)
 		w5RequireStatus(t, "features", resp, http.StatusOK)

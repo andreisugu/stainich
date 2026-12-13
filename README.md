@@ -86,10 +86,18 @@ and no external assets.
   of the whole index. Groups are stored, so the list is a small table read rather
   than a library scan per request, and a group the user kept stays dismissed.
   `stainich find-duplicates` backfills the hashes from cached thumbnails.
-- **Password login only.** The version endpoint advertises feature level 1
-  (`ServerFeatureLevel.Password` in Immich's terms). Passkeys are not
-  implemented, so level 2 is never claimed; a regression test fails the build if
-  the level and the registered passkey routes disagree.
+- **Password and passkey login.** The version endpoint advertises feature level 2
+  (`ServerFeatureLevel.Passkeys` in Immich's terms), and all eight `passkeys`
+  operations answer: registration, authentication, list, read, rename and delete.
+  The verifier is stdlib only — a bomb-safe CBOR decoder, COSE key parsing and
+  ES256/RS256/EdDSA signature checks — with the challenge kept in a bounded
+  in-memory store (256 entries, two minutes) rather than a table. Registration
+  binds a credential to the host name the server is served on, so a passkey
+  registered at one address does not work at another; the two unauthenticated
+  ceremony routes share the password login rate limiter, and an unknown email
+  answers an empty credential list, exactly as an account with no passkeys does.
+  A regression test fails the build if the advertised level and the registered
+  passkey routes ever disagree.
 - **No transcoding.** There is no ffmpeg and no HLS. Videos play as stored; a
   separate pre-encoded tree (`encoded_video_prefix`) is served when present.
   Nothing is converted on demand. A build with `-tags vthumb` additionally

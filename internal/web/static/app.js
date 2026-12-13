@@ -2941,6 +2941,219 @@
     return { field: field, input: input };
   }
 
+  /* ---------------- passkeys (WebAuthn) ---------------- */
+
+  // A passkey ceremony hands binary members to the browser and back, so these two
+  // helpers are the whole of the base64url <-> ArrayBuffer conversion the API and
+  // navigator.credentials need.
+  function pkBytesFrom(value) {
+    var b64 = String(value === undefined || value === null ? '' : value).replace(/-/g, '+').replace(/_/g, '/');
+    while (b64.length % 4) b64 += '=';
+    var binary = atob(b64);
+    var bytes = new Uint8Array(binary.length);
+    for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  }
+
+  function pkB64From(buffer) {
+    var bytes = new Uint8Array(buffer || new ArrayBuffer(0));
+    var binary = '';
+    for (var i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  function passkeysSupported() {
+    return !!(window.PublicKeyCredential && navigator.credentials);
+  }
+
+  function credentialDescriptors(entries) {
+    return (entries || []).map(function (entry) {
+      var descriptor = { type: 'public-key', id: pkBytesFrom(entry.id) };
+      if (entry.transports && entry.transports.length) descriptor.transports = entry.transports;
+      return descriptor;
+    });
+  }
+
+  // passkeySignIn is the whole discoverable-credential login: ask for a challenge,
+  // let the browser pick a passkey, post the signed assertion. No account name is
+  // needed, so the button works for a device holding a synced passkey.
+  async function passkeySignIn() {
+    if (!passkeysSupported()) throw new Error('This browser does not support passkeys.');
+    var options = await api('/passkeys/authentication/start', { method: 'POST', skipAuth: true, json: {} });
+    var publicKey = {
+      challenge: pkBytesFrom(options.challenge),
+      rpId: options.rpId,
+      timeout: options.timeout || 120000,
+      userVerification: options.userVerification || 'preferred'
+    };
+    var allowCredentials = credentialDescriptors(options.allowCredentials);
+    if (allowCredentials.length) publicKey.allowCredentials = allowCredentials;
+
+    var credential;
+    try {
+      credential = await navigator.credentials.get({ publicKey: publicKey });
+    } catch (err) {
+      throw new Error(err && err.name === 'NotAllowedError'
+        ? 'No passkey was used. Try again or sign in with your password.'
+        : 'This browser could not use a passkey.');
+    }
+    var res = await api('/passkeys/authentication/finish', {
+      method: 'POST',
+      skipAuth: true,
+      json: {
+        id: credential.id,
+        rawId: pkB64From(credential.rawId),
+        type: credential.type,
+        response: {
+          clientDataJSON: pkB64From(credential.response.clientDataJSON),
+          authenticatorData: pkB64From(credential.response.authenticatorData),
+          signature: pkB64From(credential.response.signature),
+          userHandle: credential.response.userHandle ? pkB64From(credential.response.userHandle) : ''
+        }
+      }
+    });
+    await completeAuth(res);
+  }
+
+  // passkeyRegister runs the create() ceremony for the signed-in user.
+  async function passkeyRegister(name) {
+    if (!passkeysSupported()) throw new Error('This browser does not support passkeys.');
+    var options = await api('/passkeys/registration/start', { method: 'POST', json: {} });
+    var publicKey = {
+      challenge: pkBytesFrom(options.challenge),
+      rp: { id: options.rp.id, name: options.rp.name },
+      user: {
+        id: pkBytesFrom(options.user.id),
+        name: options.user.name,
+        displayName: options.user.displayName
+      },
+      pubKeyCredParams: options.pubKeyCredParams,
+      authenticatorSelection: options.authenticatorSelection,
+      attestation: options.attestation || 'none',
+      timeout: options.timeout || 120000
+    };
+    var excludeCredentials = credentialDescriptors(options.excludeCredentials);
+    if (excludeCredentials.length) publicKey.excludeCredentials = excludeCredentials;
+
+    var credential;
+    try {
+      credential = await navigator.credentials.create({ publicKey: publicKey });
+    } catch (err) {
+      if (err && err.name === 'InvalidStateError') throw new Error('This device already has a passkey for your account.');
+      if (err && err.name === 'NotAllowedError') throw new Error('The passkey was not created.');
+      throw new Error('The passkey could not be created.');
+    }
+    var transports = [];
+    if (credential.response.getTransports) {
+      try { transports = credential.response.getTransports() || []; } catch (e) { transports = []; }
+    }
+    return api('/passkeys/registration/finish', {
+      method: 'POST',
+      json: {
+        name: name,
+        id: credential.id,
+        rawId: pkB64From(credential.rawId),
+        type: credential.type,
+        response: {
+          clientDataJSON: pkB64From(credential.response.clientDataJSON),
+          attestationObject: pkB64From(credential.response.attestationObject),
+          transports: transports
+        }
+      }
+    });
+  }
+
+  // openPasskeysModal is the account panel: list, add, rename and remove the
+  // signed-in user's passkeys. It is reachable from the sidebar for every account,
+  // not only admins, because a passkey belongs to the person who registered it.
+  function openPasskeysModal() {
+    var m = openModal('Passkeys');
+    m.body.appendChild(el('p', 'panel-note',
+      'A passkey signs you in with this device instead of a password. It is bound to the address this server is served on.'));
+
+    var list = el('div', 'passkey-list');
+    m.body.appendChild(list);
+
+    var addBtn = actionButton('Add a passkey', 'key', async function () {
+      if (!passkeysSupported()) { toast('This browser does not support passkeys', 'error'); return; }
+      addBtn.disabled = true;
+      try {
+        var name = await promptDialog('Name this passkey', 'Name', defaultPasskeyName(), 'Add');
+        if (!name) return;
+        await passkeyRegister(name);
+        toast('Passkey added', 'success');
+        await refresh();
+      } catch (err) {
+        toast(err.message || 'The passkey could not be added', 'error');
+      } finally {
+        addBtn.disabled = false;
+      }
+    }, 'primary');
+    m.body.appendChild(addBtn);
+    m.foot.appendChild(actionButton('Done', null, m.close, 'ghost'));
+
+    function defaultPasskeyName() {
+      var ua = navigator.userAgent || '';
+      if (/iPhone|iPad|iOS/.test(ua)) return 'This iPhone';
+      if (/Android/.test(ua)) return 'This phone';
+      if (/Macintosh/.test(ua)) return 'This Mac';
+      if (/Windows/.test(ua)) return 'This PC';
+      return 'This device';
+    }
+
+    async function refresh() {
+      list.replaceChildren();
+      var keys;
+      try {
+        keys = await api('/passkeys');
+      } catch (err) {
+        list.appendChild(el('p', 'panel-note', err.message || 'Could not read your passkeys.'));
+        return;
+      }
+      if (!keys || !keys.length) {
+        list.appendChild(el('p', 'panel-note', 'No passkeys yet. Add one from a device you sign in with.'));
+        return;
+      }
+      keys.forEach(function (key) {
+        var row = el('div', 'key-row');
+        var meta = el('div', 'key-name');
+        meta.appendChild(el('strong', '', key.name || 'Passkey'));
+        meta.appendChild(el('span', '', 'Added ' + formatDateTime(key.createdAt)));
+        row.appendChild(meta);
+
+        var rename = actionButton('Rename', null, async function () {
+          var name = await promptDialog('Rename passkey', 'Name', key.name || '', 'Save');
+          if (!name) return;
+          try {
+            await api('/passkeys/' + encodeURIComponent(key.id), { method: 'PATCH', json: { name: name } });
+            toast('Passkey renamed', 'success');
+            await refresh();
+          } catch (err) {
+            toast(err.message || 'Could not rename the passkey', 'error');
+          }
+        }, 'ghost btn-sm');
+        row.appendChild(rename);
+
+        var remove = iconButton('trash', 'Remove this passkey', async function () {
+          var ok = await confirmDialog('Remove passkey?',
+            'Remove “' + (key.name || 'this passkey') + '”? You can register this device again later.', 'Remove', true);
+          if (!ok) return;
+          try {
+            await api('/passkeys/' + encodeURIComponent(key.id), { method: 'DELETE' });
+            toast('Passkey removed', 'success');
+            await refresh();
+          } catch (err) {
+            toast(err.message || 'Could not remove the passkey', 'error');
+          }
+        });
+        row.appendChild(remove);
+        list.appendChild(row);
+      });
+    }
+
+    refresh();
+  }
+
   function renderAuth(mode, message) {
     cleanupView();
     closeLightbox();
@@ -2991,6 +3204,27 @@
     submit.appendChild(el('span', 'btn-label', setup ? 'Create library' : 'Sign in'));
     form.appendChild(submit);
     card.appendChild(form);
+
+    // Only offer a passkey where the browser can actually run the ceremony, and
+    // never during setup: there is no account to hold one yet.
+    if (!setup && passkeysSupported()) {
+      var passkeyBtn = el('button', 'btn btn-ghost');
+      passkeyBtn.type = 'button';
+      passkeyBtn.appendChild(icon('key'));
+      passkeyBtn.appendChild(el('span', 'btn-label', 'Sign in with a passkey'));
+      passkeyBtn.addEventListener('click', async function () {
+        error.classList.remove('show');
+        passkeyBtn.disabled = true;
+        try {
+          await passkeySignIn();
+        } catch (err) {
+          showError(err.message || 'Sign in with a passkey failed.');
+        } finally {
+          passkeyBtn.disabled = false;
+        }
+      });
+      card.appendChild(passkeyBtn);
+    }
 
     card.appendChild(el('p', 'auth-hint', setup
       ? 'The same account works in the official Immich v3.4.2 mobile app.'
@@ -3154,6 +3388,8 @@
     meta.appendChild(el('div', 'user-name', (state.user && state.user.name) || 'User'));
     meta.appendChild(el('div', 'user-mail', (state.user && state.user.email) || ''));
     userChip.appendChild(meta);
+    var passkeyBtn = iconButton('key', 'Passkeys', openPasskeysModal);
+    userChip.appendChild(passkeyBtn);
     var logout = iconButton('logout', 'Sign out', signOut, 'logout-btn');
     userChip.appendChild(logout);
     foot.appendChild(userChip);

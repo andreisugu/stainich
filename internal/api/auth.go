@@ -232,7 +232,13 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	h.setAuthCookies(w, r, token, "password")
 
-	writeJSON(w, http.StatusCreated, map[string]any{
+	writeJSON(w, http.StatusCreated, loginResponseBody(user, token))
+}
+
+// loginResponseBody is LoginResponseDto, shared by password login and passkey
+// login so the two paths cannot drift into returning different session shapes.
+func loginResponseBody(user *store.User, token string) map[string]any {
+	return map[string]any{
 		"accessToken":          token,
 		"userId":               user.ID,
 		"userEmail":            user.Email,
@@ -241,7 +247,7 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		"isAdmin":              user.IsAdmin,
 		"shouldChangePassword": user.ShouldChangePassword,
 		"isOnboarded":          true,
-	})
+	}
 }
 
 func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {

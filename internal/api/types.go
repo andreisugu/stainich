@@ -16,6 +16,7 @@ import (
 	"github.com/andreisugu/stainich/internal/config"
 	"github.com/andreisugu/stainich/internal/geodata"
 	"github.com/andreisugu/stainich/internal/media"
+	"github.com/andreisugu/stainich/internal/passkey"
 	"github.com/andreisugu/stainich/internal/scanner"
 	"github.com/andreisugu/stainich/internal/storage"
 	"github.com/andreisugu/stainich/internal/store"
@@ -28,12 +29,10 @@ const (
 	ImmichPatch = 2
 	// ImmichFeatureLevel is what /server/version advertises. It is not the
 	// release version: clients use it to decide which optional endpoint
-	// families exist. Stainich has no passkey/WebAuthn routes, so the honest
-	// value is the password-login level. Raising it to
-	// ServerFeatureLevelPasskeys without registering those routes makes the
-	// app offer a login method the server cannot answer; the guard in
-	// capabilities_test.go fails in that case.
-	ImmichFeatureLevel = ServerFeatureLevelPassword
+	// families exist. Passkeys are implemented, so the level says so; the guard
+	// in capabilities_test.go fails the build if the level and the registered
+	// passkey routes ever disagree.
+	ImmichFeatureLevel = ServerFeatureLevelPasskeys
 	StainichVersion    = "1.0.0"
 )
 
@@ -68,20 +67,24 @@ type Handler struct {
 	// Access-Control-Allow-Origin at all.
 	allowedOrigins map[string]struct{}
 	authLimiter    *authRateLimiter
-	maintMode      atomic.Int32
-	maintLoaded    atomic.Int32
-	cfg            *config.Config
-	secrets        *config.Secrets
-	st             *store.Store
-	dav            *storage.Client
-	thumbs         *media.ThumbCache
-	scan           *scanner.Scanner
-	geo            *geodata.Index
-	webUI          http.Handler
-	mux            *routeMux
-	usageCache     usageCacheMap
-	authCache      authCacheMap
-	videoFailures  videoFailureCache
+	// passkeyChallenges holds the WebAuthn challenges this process issued. It is
+	// in memory on purpose: bounded in size and lifetime, and a restart cancels
+	// every outstanding ceremony.
+	passkeyChallenges *passkey.ChallengeStore
+	maintMode         atomic.Int32
+	maintLoaded       atomic.Int32
+	cfg               *config.Config
+	secrets           *config.Secrets
+	st                *store.Store
+	dav               *storage.Client
+	thumbs            *media.ThumbCache
+	scan              *scanner.Scanner
+	geo               *geodata.Index
+	webUI             http.Handler
+	mux               *routeMux
+	usageCache        usageCacheMap
+	authCache         authCacheMap
+	videoFailures     videoFailureCache
 }
 
 // AuthContext represents an authenticated caller (session, API key, or shared link).

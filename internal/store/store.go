@@ -490,6 +490,23 @@ var schemaStatements = []string{
 	)`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash)`,
 	`CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id)`,
+	// user_passkeys holds the WebAuthn credentials a user registered. public_key
+	// is the COSE key exactly as the authenticator encoded it, so verification
+	// re-parses the same bytes registration accepted instead of a re-encoding.
+	`CREATE TABLE IF NOT EXISTS user_passkeys (
+		id              TEXT PRIMARY KEY,
+		user_id         TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		name            TEXT NOT NULL DEFAULT '',
+		credential_id   TEXT NOT NULL UNIQUE,
+		public_key      BLOB NOT NULL,
+		sign_count      INTEGER NOT NULL DEFAULT 0,
+		transports      TEXT NOT NULL DEFAULT '[]',
+		backup_eligible INTEGER NOT NULL DEFAULT 0,
+		backup_state    INTEGER NOT NULL DEFAULT 0,
+		created_at      TEXT NOT NULL,
+		updated_at      TEXT NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_user_passkeys_user ON user_passkeys(user_id)`,
 	`CREATE TABLE IF NOT EXISTS assets (
 		id                  TEXT PRIMARY KEY,
 		owner_id            TEXT NOT NULL,

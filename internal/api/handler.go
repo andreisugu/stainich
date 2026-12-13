@@ -6,6 +6,17 @@ import (
 	"net/url"
 	"runtime/debug"
 	"strings"
+	"time"
+
+	"github.com/andreisugu/stainich/internal/passkey"
+)
+
+// The challenge store is the only server-side state a ceremony needs, so it gets
+// a hard cap and a short life: 256 outstanding ceremonies is far more than one
+// household can start, and two minutes is the timeout the options advertise.
+const (
+	passkeyChallengeMaxEntries = 256
+	passkeyChallengeTTL        = 2 * time.Minute
 )
 
 // routeMux records every pattern registered on the API mux. The capability
@@ -69,18 +80,22 @@ func (h *Handler) reloadMaintenance() {
 }
 
 func New(deps Deps) *Handler {
+	challenges := passkey.NewChallengeStore()
+	challenges.MaxEntries = passkeyChallengeMaxEntries
+	challenges.TTL = passkeyChallengeTTL
 	h := &Handler{
-		cfg:            deps.Config,
-		secrets:        deps.Secrets,
-		st:             deps.Store,
-		dav:            deps.Storage,
-		thumbs:         deps.Thumbs,
-		scan:           deps.Scanner,
-		geo:            deps.Geo,
-		webUI:          deps.WebUI,
-		mux:            newRouteMux(),
-		allowedOrigins: map[string]struct{}{},
-		authLimiter:    newAuthRateLimiter(),
+		cfg:               deps.Config,
+		secrets:           deps.Secrets,
+		st:                deps.Store,
+		dav:               deps.Storage,
+		thumbs:            deps.Thumbs,
+		scan:              deps.Scanner,
+		geo:               deps.Geo,
+		webUI:             deps.WebUI,
+		mux:               newRouteMux(),
+		allowedOrigins:    map[string]struct{}{},
+		authLimiter:       newAuthRateLimiter(),
+		passkeyChallenges: challenges,
 	}
 	if deps.Config != nil {
 		h.trustedProxies = parseTrustedProxies(deps.Config.TrustedProxies)
@@ -195,6 +210,19 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("POST /api/oauth/link", h.handleOAuthNotEnabled)
 	mux.HandleFunc("POST /api/oauth/unlink", h.handleOAuthUnlink)
 	mux.HandleFunc("POST /api/oauth/backchannel-logout", h.handleOAuthBackchannelLogout)
+
+	// ---- Passkeys (WebAuthn Level 2) ----
+	// The two authentication routes are unauthenticated by definition, so they
+	// are rate limited like /auth/login; registration and management require a
+	// session.
+	mux.HandleFunc("GET /api/passkeys", h.handleListPasskeys)
+	mux.HandleFunc("GET /api/passkeys/{id}", h.handleGetPasskey)
+	mux.HandleFunc("PATCH /api/passkeys/{id}", h.handleUpdatePasskey)
+	mux.HandleFunc("DELETE /api/passkeys/{id}", h.handleDeletePasskey)
+	mux.HandleFunc("POST /api/passkeys/registration/start", h.handlePasskeyRegistrationStart)
+	mux.HandleFunc("POST /api/passkeys/registration/finish", h.handlePasskeyRegistrationFinish)
+	mux.HandleFunc("POST /api/passkeys/authentication/start", h.handlePasskeyAuthenticationStart)
+	mux.HandleFunc("POST /api/passkeys/authentication/finish", h.handlePasskeyAuthenticationFinish)
 
 	// ---- Sessions & API keys ----
 	mux.HandleFunc("GET /api/sessions", h.handleListSessions)
