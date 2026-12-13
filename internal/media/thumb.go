@@ -110,12 +110,26 @@ func (c *ThumbCache) Exists(assetID, size string) (string, bool) {
 // present, so a 250px tile does not pay for a full-resolution decode. Anything
 // that would still need more than DecodePixelBudget pixels fails with
 // ErrImageTooLarge before allocating a pixel buffer.
+//
+// A RAW container is rendered from the JPEG preview it carries, through
+// ExtractRAWPreview, because no decoder for the sensor data exists here.
 func (c *ThumbCache) GenerateFromReader(r io.Reader, assetID, size, orientation string) (path string, thumbhashB64 string, origW, origH int, err error) {
 	if r == nil {
 		return "", "", 0, 0, fmt.Errorf("media: nil reader")
 	}
 	br := bufio.NewReaderSize(r, thumbHeadBytes)
 	head, _ := br.Peek(thumbHeadBytes)
+	// A RAW container has no registered decoder, so it is routed to its embedded
+	// JPEG preview before any decode is attempted. The check never fires for a
+	// JPEG, PNG or WebP, and a TIFF shares the magic but falls through whenever
+	// its directories name no JPEG preview.
+	if looksLikeRAW(head) {
+		if ra, fileSize, ok := rawSource(r, head); ok {
+			if path, hash, origW, origH, rawErr := c.GenerateFromReaderAt(ra, fileSize, assetID, size, orientation); rawErr == nil {
+				return path, hash, origW, origH, nil
+			}
+		}
+	}
 	isJPEG := len(head) >= 4 && head[0] == 0xFF && head[1] == 0xD8
 	if strings.TrimSpace(orientation) == "" && isJPEG {
 		var meta Meta

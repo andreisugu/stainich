@@ -194,9 +194,17 @@ func parseEXIF(data []byte, m *Meta) {
 	if !ok {
 		return
 	}
+	parseTIFFDir(t, int(ifd0), m)
+}
+
+// parseTIFFDir folds the EXIF directories reachable from ifd0 into m. It is the
+// body of parseEXIF split out of it so a RAW container, whose header magic is
+// Olympus' 0x4F52 or Panasonic's 0x0055 rather than 42, can reuse the same tag
+// handling.
+func parseTIFFDir(t *tiff, ifd0 int, m *Meta) {
 	var exifOff, gpsOff uint32
 	var legacyDate *time.Time
-	t.walkIFD(int(ifd0), func(e tiffEntry) {
+	t.walkIFD(ifd0, func(e tiffEntry) {
 		switch e.tag {
 		case 0x0112:
 			if v, ok := t.intVal(e); ok && v >= 1 && v <= 8 {

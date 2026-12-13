@@ -29,7 +29,7 @@ Stainich stores more than it can render. That is the whole gap.
 | AVIF | `.avif` | yes | yes | **no** | no decoder |
 | JPEG XL | `.jxl` | yes | yes | **no** | no decoder |
 | SVG | `.svg` | yes | yes | **no** | needs a rasteriser |
-| DNG / RAW | `.dng` `.raw` | yes | dng only | **no** | needs libraw-class decoding (cgo) |
+| DNG / RAW | `.dng` `.raw` | yes | dng only | **no** | sensor data needs libraw-class decoding (cgo); the embedded-JPEG preview reader is in tree but not wired, see [RAW previews and motion photos](#raw-previews-and-motion-photos-engine-in-tree-not-yet-wired) |
 | RW2 | `.rw2` | yes | no | **no** | Panasonic raw |
 | JPEG 2000 | `.jp2` | yes | no | **no** | no decoder |
 | PSD | `.psd` | yes | no | **no** | needs a PSD reader |
@@ -67,7 +67,7 @@ Matroska and FLV rotations are not read at all.
 | --- | --- | --- |
 | Transcoding / HLS | H.264/VP9 renditions, adaptive playback | none, by decision; originals served as stored |
 | Video thumbnails | ffmpeg, every supported container | one H.264 keyframe, mp4/mkv/flv only |
-| Motion photos (Live Photos) | split into still + video, `livePhotoVideoId` set | not split; the pair is imported as two assets |
+| Motion photos (Live Photos) | split into still + video, `livePhotoVideoId` set | not split; the pair is imported as two assets. The pure-Go detector and MP4 slicer are in tree but not wired, see below |
 | XMP sidecars | read and written | `.xmp` read on upload; written back on edit, deleted with the asset, behind `sidecar_write_back` (off) |
 | HEIC in a browser | converted to JPEG on the fly | original served as-is; browsers cannot render it |
 | Undecodable image | thumbnail failure shown per asset | thumbnail request answers 500, no placeholder |
@@ -389,3 +389,43 @@ had been decoded — the fixture above was thumbnailed two minutes later — so 
 part of it can be this change's extra buffer, and the peak is the post-restart
 reset the FLV measurement already saw. 4 KB of matrix parsing does not move the
 cgroup headroom.
+
+## RAW previews and motion photos (engine in tree, not yet wired)
+
+Two readers landed in `internal/media` without touching `go.mod`:
+
+| Reader | Entry points | What it reads |
+| --- | --- | --- |
+| RAW embedded-JPEG preview and metadata | `ExtractRAWPreview`, `ExtractMeta`, `IsRAWExtension`, `ThumbCache.GenerateFromReaderAt` | `.dng` `.cr2` `.cr3` `.nef` `.arw` `.rw2` `.orf` `.raf` `.pef` `.srw`: TIFF IFD0/IFD1/SubIFD walks with `JPEGInterchangeFormat`, single-strip JPEG `Compression` 6/7 and Panasonic `JpgFromRaw` (0x002E); Fujifilm RAF's header fields at 0x54/0x58; Canon CR3's `moov` -> `uuid` -> `PRVW`/`THMB`/`CMT1` |
+| Motion photo detector and slicer | `DetectMotionPhoto`, `OpenMotionPhotoVideo` | Google Camera v1 `GCamera:MicroVideoOffset`, Pixel and Ultra HDR `Container:Directory` with `Item:Semantic="MotionPhoto"`, Samsung's `MotionPhoto_Data` marker |
+
+Both read attacker-supplied offsets, so every read is bounded:
+
+| Bound | Value |
+| --- | --- |
+| Preview blob | 20 MiB; anything larger is refused before a read |
+| TIFF header window | 1 MiB; an IFD or value outside it is skipped, not followed |
+| IFD walk | 32 directories, 256 entries each, visited-offset map against cycles |
+| ISO-BMFF walk (CR3) | 256 boxes, `mdat` skipped by its size field, never read |
+| Motion-photo head / tail | 128 KiB JPEG head, 256 KiB Samsung tail search |
+| Video candidate | `0 < offset < fileSize`, length >= 24, `ftyp` at the offset with box size 16..4096 |
+
+The preview chooser is what makes the two call sites cheap: it probes each
+candidate's SOF with a 128 KiB read and picks the smallest JPEG that covers the
+requested bound (250px for `thumbnail`, 1440px for `preview`), falling back to
+the largest valid one. A grid tile therefore renders from the camera's ~30 KB
+preview, and the full decode budget check still applies to the chosen preview
+before any pixel memory is allocated.
+
+Neither reader decodes anything the tree could not already decode: the RAW path
+extracts a JPEG the camera wrote, and the motion-photo path reads an XMP length
+and validates the box at the computed offset. Both are `CGO_ENABLED=0` and add
+no dependency.
+
+They are **not reachable from the API or the scanner yet**. This commit carries
+the engine and its tests only; the follow-up wires `IsRAWExtension` into
+`ClassifyExt`/`ProbeHeader`, `GenerateFromReaderAt` into the upload and grid
+paths, and `DetectMotionPhoto` into the importer. Until that lands the Images
+table above is still the accurate answer for what renders, and a motion photo is
+still imported as two assets.
+
