@@ -5,12 +5,16 @@ Stainich runs the same three as **offloaded workers**: the VM only stores a job
 queue and applies results, while the inference runs on your PC, laptop or a
 Colab GPU session. Nothing model-sized lands on the 1 vCPU / 128 MiB server.
 
+The fourth worker is not ML at all: `thumb/` renders the thumbnails the server
+cannot decode itself.
+
 | Worker | Directory | Job types | Model (on the worker) | Result |
 |---|---|---|---|---|
 | Face detection | `face/` | `face` | YuNet ONNX, 228 KB | boxes + 5 landmarks → `asset_faces` |
 | Face recognition | `face/` | `face-embed` | ArcFace `w600k_r50` (~166 MB) | 512-d embeddings → people clustering |
 | OCR | `ocr/` | `ocr` | RapidOCR (ONNX, ~15 MB) | text → search index |
-| CLIP | `clip/` | `clip`, `clip-text` | CLIP ViT-B/32 (visual + textual) | smart search |
+| CLIP | `clip/` | `clip`, `clip-text` | `ViT-B-32__openai` (visual + textual) | smart search |
+| Media thumbnails | `thumb/` | `media-thumb` | none (ffmpeg, optional Pillow) | two JPEGs per asset |
 
 ## Queue contract
 
@@ -24,6 +28,33 @@ Colab GPU session. Nothing model-sized lands on the 1 vCPU / 128 MiB server.
 - `GET /api/jobs/{id}` returns type/payload (clip-text carries its query),
   `GET /api/jobs/{id}/image?size=preview` serves the pixels,
   `GET /api/jobs/{id}/faces` serves detected faces for embedding.
+
+The media-thumb worker uses the same protocol under the `stainich` group, because
+it feeds server state rather than producing an ML result:
+
+| Call | Purpose |
+|---|---|
+| `POST /api/stainich/jobs/claim` | claim `media-thumb` jobs (`limit: 1`) |
+| `GET /api/assets/{assetId}/original` | the bytes, streamed to a temp file |
+| `POST /api/stainich/jobs/{id}/thumbnail?size=thumbnail` \| `?size=preview` | one raw JPEG each |
+| `POST /api/stainich/jobs/{id}/complete` | `{"result": {"sizes": [...]}}` |
+| `POST /api/stainich/jobs/{id}/fail` | `{"error": ...}` when nothing rendered |
+
+### What `thumb/worker.py` does per job
+
+1. Claims one `media-thumb` job and streams `GET /api/assets/{assetId}/original`
+   into a temp file — never into RAM, and never past `--max-bytes`.
+2. Picks the path from the payload (`{"type": "VIDEO"|"IMAGE", "originalFileName"}`),
+   falling back to the extension when the server did not type the asset.
+3. Renders two auto-oriented JPEGs at quality 82: `thumbnail` ≤ 250 px and
+   `preview` ≤ 1440 px on the long edge, never upscaled.
+   - Videos: one frame via `ffmpeg -frames:v 1 -vf scale=… -q:v 3`.
+   - Stills: Pillow first (`pillow-heif` registers HEIC/AVIF when installed) and
+     ffmpeg as the fallback for whatever Pillow cannot open.
+4. Uploads each rendition, then marks the job complete with the sizes it managed;
+   if nothing rendered it reports `/fail` with the decoder's message.
+5. Deletes the whole spool directory in a `finally`, so a decode error, a lost
+   claim or a Ctrl-C leaves nothing behind.
 
 ## Backfilling the existing library
 
@@ -51,13 +82,17 @@ uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python rapidocr
 .venv/bin/python ocr/worker.py
 
 # CLIP (on Colab the models are fetched automatically; locally point it at files)
-.venv/bin/python clip/worker.py --model-dir /content/models   # downloads the default export
+.venv/bin/python clip/worker.py --model-dir /content/models   # downloads the Immich export
 .venv/bin/python clip/worker.py --image-model ~/models/visual.onnx \
   --text-model ~/models/textual.onnx --vocab ~/models/vocab.json --merges ~/models/merges.txt
+
+# media thumbnails (stdlib + ffmpeg; Pillow is optional but faster for stills)
+python3 thumb/worker.py --ffmpeg /usr/bin/ffmpeg          # or a systemd timer with --once
 ```
 
-Every worker takes `STAINICH_URL`, `STAINICH_KEY`/`STAINICH_KEY_FILE`, `--lease`,
-`--batch`, `--poll` and `--once`.
+Every worker takes `STAINICH_URL`, `STAINICH_KEY`/`STAINICH_KEY_FILE`, `--lease`
+and `--once`; the ML workers add `--batch`/`--poll`, the thumb worker
+`--poll-min`/`--poll-max`.
 
 ### Cost knobs (RSS, CPU and idle writes)
 
@@ -67,10 +102,13 @@ reconnected once and retried, so an idle keep-alive timeout is invisible.
 
 | Knob | Worker | Default | Why |
 |---|---|---|---|
-| `--types` (`JOB_TYPES`) | clip | `clip,clip-text` | Fetches and loads only the half this worker serves; a text-only worker never holds the visual encoder (~half the RSS) and never downloads its 75 MiB |
+| `--types` (`JOB_TYPES`) | clip | `clip,clip-text` | Fetches and loads only the half this worker serves; a text-only worker never holds the visual encoder (~half the RSS) and never downloads its 335 MiB |
 | `--threads` (`ORT_THREADS`) | clip | `min(4, cpus)` | onnxruntime intra-op threads, with one inter-op thread: a batch of 2 must not claim every core |
 | `--size` (`THUMB_SIZE`) | clip | `thumbnail` | CLIP resizes to 224×224 anyway; `thumbnail` is Stainich's EXIF-embedded preview (no full-res decode) |
 | `--poll` / `--max-poll` | clip | `0.5 s` → `2 s` (`clip-text`), `10 s` (images only) | An idle claim is a SQLite write on the server; the poll backs off ×1.5 while empty and snaps back to `--poll` on the first claim |
+| `--poll-min` / `--poll-max` | thumb | `1 s` → `15 s` | Same reasoning, with no deadline to serve: a thumb job may wait, so an idle worker costs 4 claims a minute instead of 60 |
+| `--max-bytes` | thumb | 512 MiB | One original is spooled per job; the cap keeps a hostile or simply huge file from filling the disk |
+| `--lease` | thumb | `600 s` | A 512 MiB download plus a video decode is minutes; the heartbeat renews at lease/3 (the server clamps to 900 s) |
 
 The CLIP worker keeps a short 2 s ceiling whenever it answers `clip-text`, so a
 smart search is still served inside the API's ~0.9 s budget; the server caches
@@ -260,37 +298,64 @@ itself: missing `onnxruntime`/OpenCV are pip-installed (CUDA build first, CPU as
 fallback) and the script re-execs, then it downloads the CLIP encoders into
 `--model-dir` (default `/content/models`).
 
-The `--*-url` defaults point at the public quantized Xenova ViT-B/32 export
-(~150 MiB total), so `colab run --gpu T4 workers/clip/worker.py` works with no
-model flags at all:
+The `--*-url` defaults point at **Immich's own** `ViT-B-32__openai` ONNX export,
+so `colab run --gpu T4 workers/clip/worker.py` works with no model flags at all:
 
-| Flag | Default source |
-|---|---|
-| `--image-model-url` | `Xenova/clip-vit-base-patch32/onnx/vision_model_quantized.onnx` |
-| `--text-model-url` | `Xenova/clip-vit-base-patch32/onnx/text_model_quantized.onnx` |
-| `--vocab-url` | `Xenova/clip-vit-base-patch32/vocab.json` |
-| `--merges-url` | `Xenova/clip-vit-base-patch32/merges.txt` |
+| Flag | Default source | Size |
+|---|---|---|
+| `--image-model-url` | `immich-app/ViT-B-32__openai/visual/model.onnx` | 351 MB |
+| `--text-model-url` | `immich-app/ViT-B-32__openai/textual/model.onnx` | 254 MB |
+| `--vocab-url` | `immich-app/ViT-B-32__openai/textual/vocab.json` | 862 KB |
+| `--merges-url` | `immich-app/ViT-B-32__openai/textual/merges.txt` | 525 KB |
+
+**Why this export and no other.** The embedding space has to be the one Immich's
+ML container produces, or the vectors are unrelated to the library's and smart
+search ranks noise. The previous default was `Xenova/clip-vit-base-patch32`
+**quantised**, which is a different checkpoint with different preprocessing: the
+same photo scored cosine **−0.01** against Immich's vector for it, where this one
+scores **0.999**. Both towers must come from the one checkpoint — a visual encoder
+from one export and a textual encoder from another match nothing at all.
+
+The export's own `visual/preprocess_cfg.json` is what the image path implements:
+`{"size": [224, 224], "interpolation": "bicubic", "resize_mode": "shortest",
+mean/std = CLIP's}`, so the resize is **bicubic** (not `INTER_AREA`), then a
+centre crop, then CLIP mean/std. The textual tower there declares a single
+`int32` input, which is why the worker reads the dtypes and any extra inputs
+(`attention_mask`) off the model instead of assuming `int64`.
+
+Staged files carry the model key (`vit-b-32-openai-visual.onnx`,
+`vit-b-32-openai-textual.onnx`, `…-vocab.json`, `…-merges.txt`) so a
+`--model-dir` left over from the Xenova export is never silently reused, and an
+explicit `--image-model`/`--text-model`/`--vocab`/`--merges` is used verbatim.
+The repo also ships `fp16/` and `rknpu/` variants; the worker casts the image
+blob to whatever dtype the loaded graph declares, so pointing a flag at
+`visual/fp16/model.onnx` halves the download without touching the code.
 
 Inference runs on **onnxruntime**, not OpenCV DNN: `cv2.dnn` cannot import a real
 CLIP export (the dynamic `Shape` nodes fail with "parse error") and its blobs are
-float-only while the text encoder wants int64 token ids. OpenCV is still used to
+float-only while the text encoder wants integer token ids. OpenCV is still used to
 decode and resize images.
 
-Only 512-d floats reach the server, so any ViT-B/32 export works; override the
-URLs (or `CLIP_IMAGE_MODEL_URL` etc.) to use a different one.
+Only 512-d floats reach the server, but not just any ViT-B/32 export will do: the
+vectors have to be in Immich's space, so override the URLs (or
+`CLIP_IMAGE_MODEL_URL` etc.) only with another export of the *same* checkpoint.
 
 ### The other workers on Colab
 
-All three workers self-bootstrap (pip install, then re-exec, guarded against a
+The three ML workers self-bootstrap (pip install, then re-exec, guarded against a
 loop), so a fresh VM needs nothing staged:
 
 | Type | Script | Needs | Flags that matter |
 |---|---|---|---|
-| `clip` | `workers/clip/worker.py` | 150 MiB encoders (default URLs) | `--drain`, `--poll 2` |
-| `clip-text` only | same script | ~75 MiB textual encoder | `--types clip-text --drain --poll 1` |
+| `clip` | `workers/clip/worker.py` | 351 + 254 MiB encoders (default URLs) | `--drain`, `--poll 2` |
+| `clip-text` only | same script | the 254 MiB textual encoder | `--types clip-text --drain --poll 1` |
 | `ocr` | `workers/ocr/worker.py` | `rapidocr-onnxruntime` only (bundles ~15 MB of models) | `--drain` |
 | `face` | `workers/face/worker.py` | YuNet (default URL, ~230 KB) | `--mode detect --drain` |
 | `face-embed` | same script | ArcFace 512-d ONNX (**no default** in code; pass a URL) | `--mode embed --embed-model-url <url> --drain` |
+
+The thumb worker is not one of them: it needs no model and no Python packages, so
+it belongs on whichever machine has `ffmpeg` — a laptop, or the always-on host
+under a systemd timer with `--once`.
 
 Measured on real Colab runtimes: OCR installed in ~8 s and read an invoice image
 correctly; face detect fetched YuNet and found 3 faces in 3 s. A face-embed session installed onnxruntime,

@@ -18,13 +18,22 @@ Covered:
   * The CLIP worker's CLI: --types selects which half is required (never the
     visual encoder for clip-text), --size defaults to thumbnail, --threads and
     the --poll/--max-poll ceiling follow the documented defaults.
+  * The CLIP worker's defaults are Immich's `ViT-B-32__openai` export, are staged
+    under model-keyed filenames (so a --model-dir left over from the Xenova
+    export is never reused), and the encoders read the declared ONNX input dtypes
+    and the optional attention_mask instead of assuming int64/float32.
   * The clip worker's claim loop finishes a job whose assetId is empty, and its
     tokenizer re-encodes a piece missing from the vocab instead of raising or
     emitting the characters of "</w>".
+  * The media-thumb worker: claim -> streamed original -> rendered sizes ->
+    `thumbnail?size=`/`preview?size=` upload -> complete, all over one reused
+    connection; a decode error reports /fail and leaves no spool file behind; an
+    original over --max-bytes is refused the same way; ffmpeg/Pillow argv and the
+    Pillow-to-ffmpeg fallback.
   * Encoders/Embedder hand onnxruntime a session bounded to one inter-op thread
     and a small intra-op pool; the unused half of CLIP is never loaded.
   * Detector letterboxes into one reused canvas instead of allocating per photo.
-  * All three worker scripts byte-compile.
+  * All four worker scripts byte-compile.
 """
 
 import contextlib
@@ -34,6 +43,7 @@ import inspect
 import io
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -64,7 +74,9 @@ class _NumpyStub(_StubModule):
 
     uint8 = "uint8"
     uint16 = "uint16"
+    float16 = "float16"
     float32 = "float32"
+    int32 = "int32"
     int64 = "int64"
 
     def array(self, obj, dtype=None):
@@ -86,7 +98,9 @@ def _install_stubs():
             stub = _StubModule(name)
             if name == "cv2":
                 stub.IMREAD_COLOR = 1
+                stub.INTER_CUBIC = 2
                 stub.INTER_AREA = 3
+                stub.COLOR_BGR2RGB = 4
             sys.modules[name] = stub
     if "numpy" not in sys.modules:
         sys.modules["numpy"] = _NumpyStub("numpy")
@@ -108,7 +122,8 @@ _install_stubs()
 CLIP = _load("clip")
 FACE = _load("face")
 OCR = _load("ocr")
-WORKER_MODULES = {"clip": CLIP, "face": FACE, "ocr": OCR}
+THUMB = _load("thumb")
+WORKER_MODULES = {"clip": CLIP, "face": FACE, "ocr": OCR, "thumb": THUMB}
 
 
 # --------------------------------------------------------------------------
@@ -340,16 +355,20 @@ class OcrKeepAliveTest(KeepAliveClientTestMixin, unittest.TestCase):
     worker = OCR
 
 
+class ThumbKeepAliveTest(KeepAliveClientTestMixin, unittest.TestCase):
+    worker = THUMB
+
+
 class KeepAliveCopiesTest(unittest.TestCase):
     """The client is duplicated on purpose; the copies must not drift."""
 
     METHODS = ("_open", "_connection", "close", "_send", "call", "json", "bytes", "_check")
 
     # The per-call default deadline is the one thing allowed to differ: the face
-    # worker keeps its historical 30 s, clip and ocr their 60 s.
+    # worker keeps its historical 30 s, clip, ocr and thumb their 60 s.
     DEFAULTS = (("timeout=30", "timeout=60"),)
 
-    def test_the_three_copies_are_identical(self):
+    def test_the_four_copies_are_identical(self):
         for method in self.METHODS:
             sources = {}
             for name, module in WORKER_MODULES.items():
@@ -360,9 +379,15 @@ class KeepAliveCopiesTest(unittest.TestCase):
             self.assertEqual(len(set(sources.values())), 1,
                              f"KeepAliveClient.{method} differs between workers: {sources}")
 
-    def test_the_three_retry_sets_are_identical(self):
+    def test_the_four_retry_sets_are_identical(self):
         retry_sets = {name: module._RECONNECT_ON for name, module in WORKER_MODULES.items()}
         self.assertEqual(len(set(retry_sets.values())), 1, retry_sets)
+
+    def test_the_four_error_types_are_identical(self):
+        """HTTPStatusError carries code/body/str; a drifted copy breaks callers."""
+        sources = {name: inspect.getsource(module.HTTPStatusError)
+                   for name, module in WORKER_MODULES.items()}
+        self.assertEqual(len(set(sources.values())), 1, sources)
 
     def test_each_worker_still_ships_a_standalone_file(self):
         """No shared helper module: `colab run .../worker.py` copies one file."""
@@ -386,23 +411,35 @@ class _FakeSessionOptions:
         self.enable_cpu_mem_arena = False
 
 
+# Input names the real exports use; the first is always the ids/pixels.
+_INPUT_NAMES = ("input", "attention_mask", "extra")
+
+
 class _FakeSession:
-    def __init__(self, path, sess_options=None, providers=None):
+    def __init__(self, path, sess_options=None, providers=None, input_types=("tensor(float32)",)):
         self.path = path
         self.options = sess_options
         self.providers = providers
+        self.input_types = input_types
+        self.feeds = []
 
     def get_inputs(self):
-        return [types.SimpleNamespace(name="input")]
+        return [types.SimpleNamespace(name=name, type=declared)
+                for name, declared in zip(_INPUT_NAMES, self.input_types)]
+
+    def run(self, outputs, feed):
+        self.feeds.append(feed)
+        return [[0.0]]
 
 
 class _FakeOnnxRuntime(types.ModuleType):
     """Records the sessions (and their SessionOptions) a worker creates."""
 
-    def __init__(self):
+    def __init__(self, input_types=("tensor(float32)",)):
         super().__init__("onnxruntime")
         self.__version__ = "0.0-test"
         self.sessions = []
+        self.input_types = input_types
 
     def get_available_providers(self):
         return ["CPUExecutionProvider"]
@@ -411,7 +448,7 @@ class _FakeOnnxRuntime(types.ModuleType):
         return _FakeSessionOptions()
 
     def InferenceSession(self, path, sess_options=None, providers=None):
-        session = _FakeSession(path, sess_options, providers)
+        session = _FakeSession(path, sess_options, providers, self.input_types)
         self.sessions.append(session)
         return session
 
@@ -518,6 +555,283 @@ class ClipEncoderTest(unittest.TestCase):
     def test_a_textual_encoder_without_a_tokenizer_is_refused(self):
         with self.assertRaises(RuntimeError):
             CLIP.Encoders(text_model="textual.onnx", threads=1)
+
+
+# --------------------------------------------------------------------------
+# CLIP worker: Immich's ViT-B-32__openai export and the declared input dtypes
+# --------------------------------------------------------------------------
+
+
+_IMMICH_CLIP = "https://huggingface.co/immich-app/ViT-B-32__openai/resolve/main/"
+
+
+class ClipModelDefaultsTest(unittest.TestCase):
+    """The default export has to be Immich's, or the vectors match nothing."""
+
+    def setUp(self):
+        env = mock.patch.dict(os.environ, {}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
+        for key in list(os.environ):
+            if key.startswith(("STAINICH_", "PICLITE_", "CLIP_")) or key in _ENV_KEYS:
+                del os.environ[key]
+
+    def parse(self, *argv):
+        return CLIP.build_arg_parser().parse_args([str(a) for a in argv])
+
+    def test_defaults_point_at_immichs_openai_export(self):
+        urls = {"image": CLIP.DEFAULT_IMAGE_MODEL_URL, "text": CLIP.DEFAULT_TEXT_MODEL_URL,
+                "vocab": CLIP.DEFAULT_VOCAB_URL, "merges": CLIP.DEFAULT_MERGES_URL}
+        for label, url in urls.items():
+            self.assertTrue(url.startswith(_IMMICH_CLIP), f"{label}: {url}")
+            # The old default: a different checkpoint, quantised, different space.
+            self.assertNotIn("Xenova", url)
+            self.assertNotIn("quantized", url)
+        self.assertTrue(urls["image"].endswith("/visual/model.onnx"))
+        self.assertTrue(urls["text"].endswith("/textual/model.onnx"))
+        self.assertTrue(urls["vocab"].endswith("/textual/vocab.json"))
+        self.assertTrue(urls["merges"].endswith("/textual/merges.txt"))
+        # Both towers must come from the one checkpoint: a mixed pair matches
+        # nothing at all.
+        self.assertIn("ViT-B-32__openai", urls["image"])
+        self.assertIn("ViT-B-32__openai", urls["text"])
+
+    def stage(self, *argv, legacy=()):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        for name in legacy:
+            Path(directory.name, name).write_bytes(b"xenova weights")
+        args = self.parse("--model-dir", directory.name, *argv)
+        fetched = {}
+
+        def fake_fetch(url, dest):
+            fetched[os.path.basename(dest)] = url
+            Path(dest).parent.mkdir(parents=True, exist_ok=True)
+            Path(dest).write_bytes(b"onnx")
+            return dest
+
+        with mock.patch.object(CLIP, "_fetch", fake_fetch):
+            CLIP.stage_models(args, args.types)
+        return args, fetched
+
+    def test_staging_uses_model_keyed_filenames(self):
+        args, fetched = self.stage()
+        self.assertEqual(sorted(fetched), sorted(CLIP.MODEL_FILES.values()))
+        self.assertEqual(os.path.basename(args.image_model), "vit-b-32-openai-visual.onnx")
+        self.assertEqual(os.path.basename(args.text_model), "vit-b-32-openai-textual.onnx")
+        self.assertEqual(os.path.basename(args.vocab), "vit-b-32-openai-vocab.json")
+        self.assertEqual(os.path.basename(args.merges), "vit-b-32-openai-merges.txt")
+
+    def test_legacy_files_in_the_model_dir_are_never_reused(self):
+        args, fetched = self.stage(legacy=("visual.onnx", "textual.onnx"))
+        for legacy in ("visual.onnx", "textual.onnx"):
+            self.assertNotIn(legacy, fetched)
+        self.assertTrue(args.image_model.endswith("vit-b-32-openai-visual.onnx"))
+        self.assertTrue(args.text_model.endswith("vit-b-32-openai-textual.onnx"))
+        self.assertIn("immich-app/ViT-B-32__openai", fetched["vit-b-32-openai-visual.onnx"])
+
+    def test_a_text_only_worker_stages_only_the_textual_half(self):
+        _, fetched = self.stage("--types", "clip-text")
+        self.assertEqual(sorted(fetched), ["vit-b-32-openai-merges.txt",
+                                           "vit-b-32-openai-textual.onnx",
+                                           "vit-b-32-openai-vocab.json"])
+
+    def test_explicit_model_flags_are_used_verbatim(self):
+        args, fetched = self.stage("--types", "clip", "--image-model", "/models/mine.onnx")
+        self.assertEqual(args.image_model, "/models/mine.onnx")
+        self.assertEqual(fetched, {})
+
+    def test_no_model_dir_fetches_nothing(self):
+        args = self.parse("--model-dir", "")
+        with mock.patch.object(CLIP, "_fetch", side_effect=AssertionError("must not fetch")):
+            CLIP.stage_models(args, args.types)
+        self.assertEqual(args.image_model, "")
+
+
+class _RecordedArray:
+    """numpy.zeros stand-in: a real 2-D array of zeros that keeps its dtype."""
+
+    def __init__(self, shape, dtype=None):
+        self.shape = shape
+        self.dtype = dtype
+        rows, cols = shape if isinstance(shape, tuple) and len(shape) > 1 else (1, shape)
+        self.data = [[0] * cols for _ in range(rows)]
+
+    def __setitem__(self, key, value):
+        row, col = key
+        if not isinstance(col, slice):
+            self.data[row][col] = value
+            return
+        start = col.start or 0
+        stop = col.stop if col.stop is not None else len(self.data[row])
+        # numpy writes a sequence position by position and broadcasts a scalar.
+        values = value if isinstance(value, (list, tuple)) else [value] * (stop - start)
+        for offset, item in enumerate(values):
+            self.data[row][start + offset] = item
+
+    def astype(self, dtype):
+        clone = _RecordedArray(self.shape, dtype)
+        clone.data = [list(row) for row in self.data]
+        return clone
+
+    def row(self, index=0):
+        return list(self.data[index])
+
+
+class _ZeroNumpy(types.ModuleType):
+    """numpy with real dtype names and a zeros() that can be inspected after."""
+
+    def __init__(self):
+        super().__init__("numpy")
+        for name in ("float16", "float32", "int32", "int64"):
+            setattr(self, name, name)
+
+    def zeros(self, shape, dtype=None):
+        return _RecordedArray(shape, dtype)
+
+
+class ClipTextInputsTest(unittest.TestCase):
+    """The id dtype and the optional attention_mask are read off the model."""
+
+    IDS = (1, 20, 21, 2)
+
+    def embed(self, input_types, context=8):
+        ort = _FakeOnnxRuntime(input_types)
+        tokenizer = types.SimpleNamespace(context=context, encode=lambda query: list(self.IDS))
+        with mock.patch.dict(sys.modules, {"onnxruntime": ort}), \
+                mock.patch.object(CLIP, "np", _ZeroNumpy()), \
+                mock.patch.object(CLIP.Encoders, "_normalize",
+                                  staticmethod(lambda vec: [1.0])):
+            encoders = CLIP.Encoders(text_model="textual.onnx", tokenizer=tokenizer, threads=1)
+            encoders.text_embedding("a dog")
+        return ort.sessions[0].feeds[0]
+
+    def test_ids_are_fed_as_int32_when_the_model_declares_int32(self):
+        tokens = self.embed(("tensor(int32)",))["input"]
+        self.assertEqual(tokens.dtype, "int32")
+        self.assertEqual(tokens.row(), [1, 20, 21, 2, 0, 0, 0, 0])
+
+    def test_ids_are_fed_as_int64_when_the_model_declares_int64(self):
+        self.assertEqual(self.embed(("tensor(int64)",))["input"].dtype, "int64")
+
+    def test_ids_default_to_int64_when_the_input_type_is_not_declared(self):
+        self.assertEqual(self.embed(("",))["input"].dtype, "int64")
+
+    def test_a_declared_attention_mask_marks_the_real_tokens(self):
+        feed = self.embed(("tensor(int32)", "tensor(int32)"))
+        self.assertEqual(sorted(feed), ["attention_mask", "input"])
+        mask = feed["attention_mask"]
+        self.assertEqual(mask.dtype, "int32")
+        # 1 for SOT, the tokens and EOT; 0 for the padding up to the context.
+        self.assertEqual(mask.row(), [1, 1, 1, 1, 0, 0, 0, 0])
+
+    def test_the_mask_takes_the_dtype_of_its_own_input(self):
+        feed = self.embed(("tensor(int64)", "tensor(int32)"))
+        self.assertEqual(feed["input"].dtype, "int64")
+        self.assertEqual(feed["attention_mask"].dtype, "int32")
+
+    def test_a_single_input_model_is_fed_exactly_one_array(self):
+        self.assertEqual(list(self.embed(("tensor(int64)",))), ["input"])
+
+
+class _ChainArray:
+    """Opaque numpy array: chained ops carry the dtype last cast to."""
+
+    def __init__(self, dtype=None):
+        self.dtype = dtype
+
+    def astype(self, dtype):
+        return _ChainArray(dtype)
+
+    def transpose(self, *axes):
+        return _ChainArray(self.dtype)
+
+    def __getitem__(self, key):
+        return _ChainArray(self.dtype)
+
+    def __truediv__(self, other):
+        return _ChainArray(self.dtype)
+
+    def __rtruediv__(self, other):
+        return _ChainArray(self.dtype)
+
+    def __sub__(self, other):
+        return _ChainArray(self.dtype)
+
+    def __rsub__(self, other):
+        return _ChainArray(self.dtype)
+
+
+class _PrepNumpy(types.ModuleType):
+    def __init__(self):
+        super().__init__("numpy")
+        self.uint8 = "uint8"
+        self.float16 = "float16"
+        self.float32 = "float32"
+
+    def frombuffer(self, buf, dtype=None):
+        return _ChainArray(dtype)
+
+    def array(self, obj, dtype=None):
+        return _ChainArray(dtype)
+
+
+class _PrepImage:
+    def __init__(self, shape):
+        self.shape = shape
+
+    def __getitem__(self, key):
+        return _PrepImage((224, 224, 3))
+
+
+class _PrepCv2(types.ModuleType):
+    """Pins the preprocess steps without needing OpenCV."""
+
+    def __init__(self):
+        super().__init__("cv2")
+        self.IMREAD_COLOR = 1
+        self.INTER_CUBIC = 2
+        self.INTER_AREA = 3
+        self.COLOR_BGR2RGB = 4
+        self.resizes = []
+
+    def imdecode(self, buf, flag=None):
+        return _PrepImage((600, 800, 3))   # 4:3 landscape
+
+    def resize(self, img, size, interpolation=None):
+        self.resizes.append((size, interpolation))
+        return _PrepImage((size[1], size[0], 3))
+
+    def cvtColor(self, img, code=None):
+        return _ChainArray("uint8")
+
+
+class ClipImageInputsTest(unittest.TestCase):
+    def embed(self, declared):
+        cv2 = _PrepCv2()
+        ort = _FakeOnnxRuntime((declared,))
+        with mock.patch.dict(sys.modules, {"onnxruntime": ort}), \
+                mock.patch.object(CLIP, "cv2", cv2), \
+                mock.patch.object(CLIP, "np", _PrepNumpy()), \
+                mock.patch.object(CLIP.Encoders, "_normalize",
+                                  staticmethod(lambda vec: [1.0])):
+            encoders = CLIP.Encoders(image_model="visual.onnx", threads=1)
+            encoders.image_embedding(b"\xff\xd8\xff\xe0")
+        return cv2, encoders, ort.sessions[0].feeds[0]["input"]
+
+    def test_the_blob_is_cast_to_the_declared_image_dtype(self):
+        _, encoders, blob = self.embed("tensor(float16)")
+        self.assertEqual(encoders.image_dtype, "float16")
+        self.assertEqual(blob.dtype, "float16")
+
+    def test_an_undeclared_image_dtype_defaults_to_float32(self):
+        _, encoders, blob = self.embed("")
+        self.assertEqual(blob.dtype, "float32")
+
+    def test_the_shortest_side_is_resized_bicubically_as_open_clip_does(self):
+        cv2, _, _ = self.embed("tensor(float32)")
+        # 800x600 -> shortest side 224 keeps the aspect: 299x224, INTER_CUBIC.
+        self.assertEqual(cv2.resizes, [((299, 224), cv2.INTER_CUBIC)])
 
 
 # --------------------------------------------------------------------------
@@ -721,13 +1035,310 @@ class ClipJobLoopTest(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------
+# The media-thumb worker: spool, render, upload, complete/fail
+# --------------------------------------------------------------------------
+
+
+_JOB = {"id": "job-1", "type": "media-thumb", "assetId": "asset-1", "claimToken": "tok",
+        "payload": {"type": "IMAGE", "originalFileName": "IMG_0001.HEIC"}}
+_ORIGINAL = b"\xff\xd8\xff\xe0original-bytes-of-a-heic"
+
+
+class _ThumbHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def setup(self):
+        super().setup()
+        self.server.connections += 1
+
+    def log_message(self, *args):
+        pass
+
+    def _reply(self, status, payload, content_type="application/json"):
+        body = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.server.requests.append(("GET", self.path, None))
+        if self.path.startswith("/api/assets/") and self.path.endswith("/original"):
+            self._reply(200, self.server.original, content_type="application/octet-stream")
+        else:
+            self._reply(200, b"", content_type="application/json")
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length)
+        self.server.requests.append(("POST", self.path, self.headers.get("Content-Type")))
+        self.server.bodies[self.path] = body
+        if self.path.endswith("/claim"):
+            self._reply(200, {"jobs": self.server.jobs})
+        else:
+            self._reply(200, b"", content_type="application/json")
+
+
+class _ThumbServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, jobs, original=_ORIGINAL):
+        super().__init__(("127.0.0.1", 0), _ThumbHandler)
+        self.jobs = jobs
+        self.original = original
+        self.connections = 0
+        self.requests = []
+        self.bodies = {}
+
+    @property
+    def base(self):
+        return f"http://127.0.0.1:{self.server_address[1]}"
+
+    def paths(self):
+        return [(method, path) for method, path, _ in self.requests]
+
+
+class ThumbJobLoopTest(unittest.TestCase):
+    def setUp(self):
+        self.spool = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.spool, True)
+
+    def start_server(self, jobs=None, original=_ORIGINAL):
+        server = _ThumbServer(jobs if jobs is not None else [dict(_JOB)], original)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01},
+                         daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def run_worker(self, server, *argv):
+        env = {"STAINICH_KEY": "test-key", "STAINICH_KEY_FILE": ""}
+        with mock.patch.dict(os.environ, env):
+            return THUMB.main(["--url", server.base, "--once", "--tmp-dir", self.spool,
+                               "--worker-id", "thumb-test", *[str(a) for a in argv]])
+
+    def rendered(self, sizes=("thumbnail", "preview")):
+        """Stand-in for the real renderer that writes one marker JPEG per size."""
+        calls = []
+
+        def render(src, kind, out_dir, sizes_arg=SIZES_FOR_TEST, quality=None, binary=""):
+            calls.append({"size": os.path.getsize(src), "kind": kind, "dir": out_dir,
+                          "sizes": tuple(name for name, _edge in sizes_arg)})
+            written = {}
+            for name, _edge in sizes_arg:
+                if name not in sizes:
+                    continue
+                path = os.path.join(out_dir, f"{name}.jpg")
+                Path(path).write_bytes(b"\xff\xd8\xff\xe0" + name.encode())
+                written[name] = path
+            return written
+
+        return calls, render
+
+    def test_one_job_drains_over_a_single_connection(self):
+        server = self.start_server()
+        calls, render = self.rendered()
+        with mock.patch.object(THUMB, "render_job", render):
+            self.assertEqual(self.run_worker(server), 0)
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["kind"], "IMAGE")
+        self.assertGreater(calls[0]["size"], 0)  # the original really was spooled
+        self.assertEqual(calls[0]["sizes"], ("thumbnail", "preview"))
+
+        self.assertEqual(server.paths(), [
+            ("POST", "/api/stainich/jobs/claim"),
+            ("GET", "/api/assets/asset-1/original"),
+            ("POST", "/api/stainich/jobs/job-1/thumbnail?size=thumbnail"),
+            ("POST", "/api/stainich/jobs/job-1/thumbnail?size=preview"),
+            ("POST", "/api/stainich/jobs/job-1/complete"),
+        ])
+        self.assertEqual(server.connections, 1)  # one pooled socket for all five
+
+        thumbnail = server.bodies["/api/stainich/jobs/job-1/thumbnail?size=thumbnail"]
+        self.assertEqual(thumbnail, b"\xff\xd8\xff\xe0thumbnail")
+        content_types = {path: kind for method, path, kind in server.requests
+                         if "thumbnail?size=" in path}
+        self.assertEqual(set(content_types.values()), {"image/jpeg"})
+
+        complete = json.loads(server.bodies["/api/stainich/jobs/job-1/complete"])
+        self.assertEqual(complete["result"], {"sizes": ["thumbnail", "preview"]})
+        self.assertEqual(complete["claimToken"], "tok")
+
+        self.assertEqual(os.listdir(self.spool), [])  # spool directory is cleaned up
+
+    def test_a_decode_error_reports_failure_and_leaves_no_spool_file(self):
+        server = self.start_server()
+
+        def render(*args, **kwargs):
+            raise RuntimeError("ffmpeg wrote no frame for original")
+
+        with mock.patch.object(THUMB, "render_job", render):
+            self.assertEqual(self.run_worker(server), 0)
+
+        self.assertIn(("POST", "/api/stainich/jobs/job-1/fail"), server.paths())
+        self.assertNotIn(("POST", "/api/stainich/jobs/job-1/complete"), server.paths())
+        self.assertFalse([path for _m, path in server.paths() if "thumbnail?size=" in path])
+        failure = json.loads(server.bodies["/api/stainich/jobs/job-1/fail"])
+        self.assertIn("ffmpeg wrote no frame", failure["error"])
+        self.assertEqual(os.listdir(self.spool), [])
+
+    def test_an_original_over_max_bytes_is_refused_and_cleaned_up(self):
+        server = self.start_server(original=b"x" * 8192)
+
+        def render(*args, **kwargs):
+            raise AssertionError("an oversized original must never be rendered")
+
+        with mock.patch.object(THUMB, "render_job", render):
+            self.assertEqual(self.run_worker(server, "--max-bytes", 64), 0)
+
+        self.assertIn(("POST", "/api/stainich/jobs/job-1/fail"), server.paths())
+        failure = json.loads(server.bodies["/api/stainich/jobs/job-1/fail"])
+        self.assertIn("max-bytes", failure["error"])
+        self.assertEqual(os.listdir(self.spool), [])
+
+    def test_a_payload_sent_as_json_text_still_types_the_job(self):
+        jobs = [dict(_JOB, payload=json.dumps({"type": "VIDEO", "originalFileName": "a.mp4"}))]
+        server = self.start_server(jobs=jobs)
+        calls, render = self.rendered()
+        with mock.patch.object(THUMB, "render_job", render):
+            self.assertEqual(self.run_worker(server), 0)
+        self.assertEqual([call["kind"] for call in calls], ["VIDEO"])
+
+    def test_an_empty_queue_exits_without_a_failure(self):
+        server = self.start_server(jobs=[])
+        self.assertEqual(self.run_worker(server), 0)
+        self.assertEqual(server.paths(), [("POST", "/api/stainich/jobs/claim")])
+
+
+# Default sizes, spelled out here so the test does not read them off the module.
+SIZES_FOR_TEST = (("thumbnail", 250), ("preview", 1440))
+
+
+class ThumbRenderTest(unittest.TestCase):
+    def test_the_two_renditions_are_the_documented_edges(self):
+        self.assertEqual(THUMB.SIZES, SIZES_FOR_TEST)
+        self.assertEqual(THUMB.JPEG_QUALITY, 82)
+
+    def test_video_detection_prefers_the_declared_type(self):
+        self.assertEqual(THUMB.job_kind({"type": "VIDEO"}), "VIDEO")
+        self.assertEqual(THUMB.job_kind({"type": "image"}), "IMAGE")
+        # A still the server did not type goes down the still path...
+        self.assertEqual(THUMB.job_kind({"originalFileName": "IMG_0001.HEIC"}), "IMAGE")
+        # ...while a video container is decisive even without a type.
+        for name in ("clip.MTS", "movie.mkv", "x.avi", "y.hevc", "raw.3gp"):
+            self.assertEqual(THUMB.job_kind({"originalFileName": name}), "VIDEO", name)
+        self.assertEqual(THUMB.job_kind({}), "IMAGE")
+
+    def test_the_scale_filter_never_upscales(self):
+        scale = THUMB.scale_filter(1440)
+        self.assertIn("min(iw,1440)", scale)
+        self.assertIn("min(ih,1440)", scale)
+        self.assertIn("force_original_aspect_ratio=decrease", scale)
+
+    def test_ffmpeg_takes_one_frame_at_the_requested_quality(self):
+        recorded = []
+
+        def run(argv, **kwargs):
+            recorded.append((argv, kwargs))
+
+        with tempfile.TemporaryDirectory() as directory:
+            out = os.path.join(directory, "out.jpg")
+            Path(out).write_bytes(b"jpeg")
+            with mock.patch.object(THUMB.shutil, "which", lambda name: "/usr/bin/ffmpeg"), \
+                    mock.patch.object(THUMB.subprocess, "run", run):
+                THUMB.render_ffmpeg(os.path.join(directory, "orig"), out, 250)
+
+        argv, kwargs = recorded[0]
+        self.assertEqual(argv[0], "/usr/bin/ffmpeg")
+        self.assertEqual(argv[argv.index("-i") + 1], os.path.join(directory, "orig"))
+        self.assertEqual(argv[argv.index("-frames:v") + 1], "1")
+        self.assertEqual(argv[argv.index("-vf") + 1], THUMB.scale_filter(250))
+        self.assertEqual(argv[argv.index("-q:v") + 1], "3")
+        self.assertEqual(argv[-1], out)
+        self.assertTrue(kwargs["check"])  # a decode failure must raise, not be ignored
+
+    def test_a_missing_ffmpeg_says_so_instead_of_dying_dark(self):
+        with mock.patch.object(THUMB.shutil, "which", lambda name: None):
+            with self.assertRaises(RuntimeError) as caught:
+                THUMB.ffmpeg_binary("")
+        self.assertIn("ffmpeg", str(caught.exception))
+        # An explicit --ffmpeg is trusted, which a minimal systemd PATH needs.
+        self.assertEqual(THUMB.ffmpeg_binary("/opt/bin/ffmpeg"), "/opt/bin/ffmpeg")
+
+    def test_a_still_pillow_cannot_open_falls_back_to_ffmpeg(self):
+        def pillow(*args, **kwargs):
+            raise RuntimeError("cannot identify image file")
+
+        def ffmpeg(src, out, edge, binary="", quality=3, timeout=0):
+            return out
+
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(THUMB, "render_pillow", pillow), \
+                mock.patch.object(THUMB, "render_ffmpeg", ffmpeg):
+            rendered = THUMB.render_job("orig", "IMAGE", directory)
+        self.assertEqual(sorted(rendered), ["preview", "thumbnail"])
+
+    def test_a_video_never_tries_the_still_path(self):
+        attempts = []
+
+        def pillow(*args, **kwargs):
+            attempts.append("pillow")
+            raise AssertionError("Pillow has no video decoder")
+
+        def ffmpeg(src, out, edge, binary="", quality=3, timeout=0):
+            return out
+
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(THUMB, "render_pillow", pillow), \
+                mock.patch.object(THUMB, "render_ffmpeg", ffmpeg):
+            THUMB.render_job("orig", "VIDEO", directory)
+        self.assertEqual(attempts, [])
+
+    def test_nothing_rendered_is_reported_not_swallowed(self):
+        def boom(*args, **kwargs):
+            raise RuntimeError("cannot decode")
+
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(THUMB, "render_pillow", boom), \
+                mock.patch.object(THUMB, "render_ffmpeg", boom):
+            with self.assertRaises(RuntimeError) as caught:
+                THUMB.render_job("orig", "VIDEO", directory)
+        self.assertIn("cannot decode", str(caught.exception))
+
+
+class ThumbCliTest(unittest.TestCase):
+    def setUp(self):
+        env = mock.patch.dict(os.environ, {}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
+        for key in list(os.environ):
+            if key.startswith(("STAINICH_", "PICLITE_")) or key in (
+                    "POLL_MIN", "POLL_MAX", "LEASE", "MAX_BYTES", "TMP_DIR", "FFMPEG",
+                    "JPEG_QUALITY", "WORKER_ID"):
+                del os.environ[key]
+
+    def parse(self, *argv):
+        return THUMB.build_arg_parser().parse_args([str(a) for a in argv])
+
+    def test_polite_backoff_and_a_bounded_download(self):
+        args = self.parse()
+        self.assertEqual((args.poll_min, args.poll_max), (1.0, 15.0))
+        self.assertEqual(args.max_bytes, 512 * 1024 * 1024)
+        self.assertEqual(args.lease, 600)
+        self.assertEqual(args.quality, 82)
+        self.assertFalse(args.once)
+
+
+# --------------------------------------------------------------------------
 # Every worker script still compiles on its own
 # --------------------------------------------------------------------------
 
 
 class CompileTest(unittest.TestCase):
     def test_every_worker_compiles(self):
-        for name in ("clip", "face", "ocr"):
+        for name in ("clip", "face", "ocr", "thumb"):
             with self.subTest(worker=name):
                 result = subprocess.run(
                     [sys.executable, "-m", "py_compile", str(WORKERS / name / "worker.py")],

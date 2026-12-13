@@ -96,7 +96,7 @@ class KeepAliveClient:
     by retrying once on a dead pooled socket; a *fresh* socket that fails is a
     real network failure and propagates.
 
-    Duplicated in the three workers on purpose: `colab run .../worker.py` copies
+    Duplicated in the four workers on purpose: `colab run .../worker.py` copies
     a single file to the VM, so a shared module would not be there.
     """
 

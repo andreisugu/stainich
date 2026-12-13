@@ -16,16 +16,23 @@ worker can answer inside the API's ~0.9 s budget, and the server caches the
 embedding so later searches are instant.
 
 Models (not bundled, fetch on the worker / Colab):
-  --image-model  visual.onnx   (e.g. clip-vit-b32 visual, 224x224, 512-d out)
-  --text-model   textual.onnx
-  --vocab        vocab.json    (CLIP BPE vocab)
-  --merges       merges.txt    (CLIP BPE merges)
+  --image-model  vit-b-32-openai-visual.onnx   (224x224, 512-d out)
+  --text-model   vit-b-32-openai-textual.onnx
+  --vocab        vit-b-32-openai-vocab.json    (CLIP BPE vocab)
+  --merges       vit-b-32-openai-merges.txt    (CLIP BPE merges)
 
-On Colab pass --image-model-url/--text-model-url/--vocab-url/--merges-url (they
-default to the public quantized Xenova ViT-B/32 export, ~150 MiB) and the worker
-downloads them into --model-dir before claiming jobs. Inference runs on
-onnxruntime (CUDA build when it installs); OpenCV is only used to decode and
-preprocess images.
+The defaults are Immich's own `ViT-B-32__openai` ONNX export, because the
+embedding space has to match the one Immich's ML container produces: the older
+default (`Xenova/clip-vit-base-patch32`, quantised) embedded into a *different*
+space, and a photo scored cosine -0.01 against Immich's vector for the same
+image instead of 0.999. Both towers must come from this one checkpoint -- a
+visual encoder from one export and a textual encoder from another match nothing.
+
+On Colab pass --image-model-url/--text-model-url/--vocab-url/--merges-url and the
+worker downloads them into --model-dir before claiming jobs, under filenames
+keyed by the model, so a --model-dir left over from the Xenova export is never
+silently reused. Inference runs on onnxruntime (CUDA build when it installs);
+OpenCV is only used to decode and preprocess images.
 
 Config (env or --flags): STAINICH_URL / STAINICH_KEY(_FILE) / WORKER_ID / LEASE.
 """
@@ -87,14 +94,35 @@ import numpy as np
 CLIP_MEAN = (0.48145466, 0.4578275, 0.40821073)
 CLIP_STD = (0.26862954, 0.26130258, 0.27577711)
 
-# Public quantized ViT-B/32 encoders, so a fresh Colab VM needs no flags. Override
-# with --image-model-url/--text-model-url (or the CLIP_*_URL env vars) to use a
-# different export; the server only stores 512-d floats, so any B/32 export works.
-_HF_CLIP = "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main"
-DEFAULT_IMAGE_MODEL_URL = f"{_HF_CLIP}/onnx/vision_model_quantized.onnx"
-DEFAULT_TEXT_MODEL_URL = f"{_HF_CLIP}/onnx/text_model_quantized.onnx"
-DEFAULT_VOCAB_URL = f"{_HF_CLIP}/vocab.json"
-DEFAULT_MERGES_URL = f"{_HF_CLIP}/merges.txt"
+# Immich's official CLIP export: same weights, same preprocessing and the same
+# 512-d space as Immich's own ML container, so a vector written here is comparable
+# with the vectors the server already holds. Override with
+# --image-model-url/--text-model-url (or the CLIP_*_URL env vars) to use another
+# export, but keep both towers from the same checkpoint.
+_HF_CLIP = "https://huggingface.co/immich-app/ViT-B-32__openai/resolve/main"
+DEFAULT_IMAGE_MODEL_URL = f"{_HF_CLIP}/visual/model.onnx"
+DEFAULT_TEXT_MODEL_URL = f"{_HF_CLIP}/textual/model.onnx"
+DEFAULT_VOCAB_URL = f"{_HF_CLIP}/textual/vocab.json"
+DEFAULT_MERGES_URL = f"{_HF_CLIP}/textual/merges.txt"
+
+# Staged filenames carry the model key. A --model-dir that still holds the old
+# Xenova `visual.onnx` / `textual.onnx` must never be reused as if it were this
+# export: that silently produced vectors in another embedding space, which is the
+# whole bug this default fixes (docs/release-todo.md 5).
+MODEL_FILES = {
+    "image_model": "vit-b-32-openai-visual.onnx",
+    "text_model": "vit-b-32-openai-textual.onnx",
+    "vocab": "vit-b-32-openai-vocab.json",
+    "merges": "vit-b-32-openai-merges.txt",
+}
+
+# ONNX Runtime input declarations, mapped to the numpy dtype to feed them.
+_INPUT_DTYPES = {
+    "float16": np.float16,
+    "float32": np.float32,
+    "int32": np.int32,
+    "int64": np.int64,
+}
 
 # CLIP's pre-tokenizer is a Unicode pattern; this covers search-query text.
 TOKEN_RE = re.compile(r"<\|startoftext\|>|<\|endoftext\|>|[\w]+|['\".,!?;:()\[\]-]", re.UNICODE)
@@ -140,7 +168,7 @@ class KeepAliveClient:
     by retrying once on a dead pooled socket; a *fresh* socket that fails is a
     real network failure and propagates.
 
-    Duplicated in the three workers on purpose: `colab run .../worker.py` copies
+    Duplicated in the four workers on purpose: `colab run .../worker.py` copies
     a single file to the VM, so a shared module would not be there.
     """
 
@@ -348,6 +376,14 @@ def _fetch(url, dest):
     return dest
 
 
+def input_dtype(inp, default):
+    """numpy dtype to feed one ONNX input, from its `tensor(float16)` type."""
+    declared = (getattr(inp, "type", "") or "").strip()
+    if declared.startswith("tensor(") and declared.endswith(")"):
+        declared = declared[len("tensor("):-1]
+    return _INPUT_DTYPES.get(declared, default)
+
+
 class Encoders:
     """ONNX Runtime front end for the two CLIP encoders.
 
@@ -376,14 +412,23 @@ class Encoders:
             self.image_sess = ort.InferenceSession(
                 image_model, sess_options=self._options(ort), providers=self.providers
             )
-            self.image_input = self.image_sess.get_inputs()[0].name
+            image_in = self.image_sess.get_inputs()[0]
+            self.image_input = image_in.name
+            self.image_dtype = input_dtype(image_in, np.float32)
         if text_model:
             if tokenizer is None:
                 raise RuntimeError("the textual encoder needs a tokenizer (--vocab/--merges)")
             self.text_sess = ort.InferenceSession(
                 text_model, sess_options=self._options(ort), providers=self.providers
             )
-            self.text_input = self.text_sess.get_inputs()[0].name
+            inputs = self.text_sess.get_inputs()
+            self.text_input = inputs[0].name
+            # Immich's own export feeds one int32 input named `text`, and a hard
+            # coded int64 there is rejected outright ("expected tensor(int32)").
+            # Other exports declare int64 ids plus an attention_mask, so the dtype
+            # and every extra input are read off the model instead of assumed.
+            self.text_dtype = input_dtype(inputs[0], np.int64)
+            self.text_masks = [(inp.name, input_dtype(inp, np.int64)) for inp in inputs[1:]]
 
     def _options(self, ort):
         """Cap the CPU appetite.
@@ -409,17 +454,23 @@ class Encoders:
         img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if img is None:
             raise RuntimeError("could not decode image")
-        # Shortest-side resize then center crop, as CLIP preprocessing does.
+        # open_clip's preprocess_cfg: resize the shortest side to 224 with bicubic
+        # interpolation, center-crop 224x224, then CLIP's per-channel mean/std.
+        # That is what visual/preprocess_cfg.json in the export declares
+        # ("interpolation": "bicubic", "resize_mode": "shortest"), and INTER_AREA
+        # here produced visibly different vectors from Immich's for the same photo.
         h, w = img.shape[:2]
         scale = 224 / min(h, w)
         resized = cv2.resize(img, (max(224, int(round(w * scale))), max(224, int(round(h * scale)))),
-                             interpolation=cv2.INTER_AREA)
+                             interpolation=cv2.INTER_CUBIC)
         ch, cw = resized.shape[:2]
         top, left = (ch - 224) // 2, (cw - 224) // 2
         crop = resized[top : top + 224, left : left + 224]
         rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
         normed = (rgb - np.array(CLIP_MEAN, dtype=np.float32)) / np.array(CLIP_STD, dtype=np.float32)
-        blob = normed.transpose(2, 0, 1)[None, ...].astype(np.float32)
+        # The repo ships an fp16 visual encoder too (visual/fp16/model.onnx), and it
+        # rejects a float32 blob: "Unexpected input data type".
+        blob = normed.transpose(2, 0, 1)[None, ...].astype(self.image_dtype)
         out = self.image_sess.run(None, {self.image_input: blob})[0]
         return self._normalize(out)
 
@@ -427,9 +478,17 @@ class Encoders:
         if self.text_sess is None:
             raise RuntimeError("no textual encoder loaded (start with --types clip-text)")
         ids = self.tokenizer.encode(query)
-        tokens = np.zeros((1, self.tokenizer.context), dtype=np.int64)
+        tokens = np.zeros((1, self.tokenizer.context), dtype=self.text_dtype)
         tokens[0, : len(ids)] = ids
-        out = self.text_sess.run(None, {self.text_input: tokens})[0]
+        feed = {self.text_input: tokens}
+        if self.text_masks:
+            # 1 for every real token (SOT and EOT included), 0 for the padding, in
+            # whatever dtype that input declares.
+            mask = np.zeros((1, self.tokenizer.context), dtype=self.text_dtype)
+            mask[0, : len(ids)] = 1
+            for name, dtype in self.text_masks:
+                feed[name] = mask.astype(dtype)
+        out = self.text_sess.run(None, feed)[0]
         return self._normalize(out)
 
     @staticmethod
@@ -537,22 +596,38 @@ def missing_models(args, types):
     return [(label, path) for label, path in wanted if not path or not os.path.isfile(path)]
 
 
+def stage_models(args, types):
+    """Download what this worker serves into --model-dir.
+
+    Only the half in `types` is fetched: a text-only worker that also downloads
+    the visual encoder spends ~335 MiB of VM disk on weights it will never load
+    (the fp32 visual export is 351 MB, the textual one 254 MB). The destination
+    names come from MODEL_FILES, so stale files from another export in the same
+    directory are neither reused nor overwritten. An explicit
+    --image-model/--text-model/--vocab/--merges wins verbatim.
+    """
+    if not args.model_dir:
+        return
+    sources = []
+    if "clip" in types:
+        sources.append(("image_model", args.image_model_url))
+    if "clip-text" in types:
+        sources.extend((("text_model", args.text_model_url), ("vocab", args.vocab_url),
+                        ("merges", args.merges_url)))
+    for attr, url in sources:
+        if getattr(args, attr):
+            continue
+        dest = os.path.join(args.model_dir, MODEL_FILES[attr])
+        setattr(args, attr, _fetch(url, dest))
+
+
 def main(argv=None):
     args = build_arg_parser().parse_args(argv)
     types = args.types
     need_image = "clip" in types
     need_text = "clip-text" in types
 
-    if args.model_dir:
-        # Fetch only the half this worker serves: a text-only worker that also
-        # downloads vision_model_quantized.onnx spends 75 MiB of VM disk on
-        # weights it will never load.
-        if need_image:
-            args.image_model = args.image_model or _fetch(args.image_model_url, os.path.join(args.model_dir, "visual.onnx"))
-        if need_text:
-            args.text_model = args.text_model or _fetch(args.text_model_url, os.path.join(args.model_dir, "textual.onnx"))
-            args.vocab = args.vocab or _fetch(args.vocab_url, os.path.join(args.model_dir, "vocab.json"))
-            args.merges = args.merges or _fetch(args.merges_url, os.path.join(args.model_dir, "merges.txt"))
+    stage_models(args, types)
 
     missing = missing_models(args, types)
     for label, path in missing:
