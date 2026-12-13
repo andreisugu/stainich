@@ -1,4 +1,4 @@
-# Wave 1, Wave 2, Wave 3 and Phase 2: performance, memory and security hardening
+# Wave 1, Wave 2, Wave 3, Phase 2 and Phase 3: performance, memory and security hardening
 
 Between `8fc9cc3` and `760bfb7` the service went from answering a person search
 with HTTP 500 while holding roughly 218 MiB resident, to answering the same
@@ -453,6 +453,124 @@ cap. The after numbers are `systemctl show`, settled.
   origin and 0.154 s at the edge.
 - `/archive` answers `200` instead of `404`.
 
+## Phase 3 (2026-12-13): full feature parity and live verification
+
+Commits `54dfb44`, `c126e58`, `e2b0183`, `eb6d3af`, `99ba914`, `fe4c153`,
+`c21aad3`, `f26ff82`, `d1b95e3`, `8911c8f`, `cffe673`, `db013fc`, `9610c5e`,
+`eb30afa`, `23dfc0e`, `b826fdf`, `9c4b614`, `d650c68`, `32458f5`.
+
+Phase 3 closed the feature surface rather than tuning what was already there.
+All twelve items landed with **zero new Go dependencies** — `go.mod` and
+`go.sum` are untouched across the whole phase — and the API moved from 265
+route patterns covering 248 of the 287 v3.4.2 operations to **280 patterns
+covering 262**, which the parity ledger reads as 25 missing, one of them
+unverified (`docs/api-parity.md`). `featureLevel` is now
+`ServerFeatureLevel.Passkeys` (2), so the capability guard holds every passkey
+route to the number the version endpoint reports, and the six named `admin`
+operations that were missing all answer.
+
+### What landed
+
+- **Storage.** A local filesystem backend beside WebDAV (`c126e58`).
+- **Formats.** Pure-Go RAW embedded-JPEG previews and Motion Photo playback
+  (`e2b0183`, `eb6d3af`).
+- **Workers.** An offloaded media-thumb worker and a CLIP worker aligned to
+  `ViT-B-32__openai` (`99ba914`, `fe4c153`).
+- **Geodata.** An offline reverse geocoder over a grid-bucket SQLite schema,
+  zero idle RSS, wired into the API, upload and scanner (`c21aad3`, `f26ff82`,
+  `d1b95e3`).
+- **Dedup.** Perceptual dHash with MIH and CLIP-bucket near-duplicate detection
+  (`8911c8f`, `cffe673`).
+- **Passkeys.** WebAuthn Level 2 with a stdlib CBOR and COSE verifier, and the
+  `featureLevel` bump that goes with it (`db013fc`, `9610c5e`).
+- **Identity.** Stdlib OIDC/OAuth2 with PKCE and a JWKS verifier, plus account
+  linking (`eb30afa`, `23dfc0e`).
+- **Live surface.** A bounded in-memory event hub for Socket.IO and a stdlib
+  SMTP mailer (`b826fdf`), wired with runtime settings and the admin integrity
+  reports (`9c4b614`).
+- **Web UI.** Smart Search, Memories, multi-select ZIP and bulk actions, People
+  merge and hide (`54dfb44`); shared-link download info and ZIP archives
+  (`b8e404e`), and the remaining Sync v2 entities (`0e4a6c3`).
+- **The measured pair.** `/api/duplicates` and explore's per-city lookups now
+  read the small maintained tables instead of the library (`d650c68`,
+  `32458f5`).
+
+### The binary after all twelve
+
+Same flags as every earlier figure — `-trimpath -ldflags="-s -w"`, Go 1.25.5,
+`CGO_ENABLED=0`:
+
+| Build | Phase 2 | Phase 3 | Delta | MiB |
+| --- | ---: | ---: | ---: | ---: |
+| `linux/amd64`, `-tags vthumb` | 14,704,824 | 15,556,792 | +851,968 (+5.8%) | 14.84 |
+| `linux/amd64`, untagged | 13,951,160 | 14,819,512 | +868,352 (+6.2%) | 14.13 |
+| `linux/arm64`, `-tags vthumb` | 13,697,208 | 14,483,640 | +786,432 (+5.7%) | 13.81 |
+
+Twelve features — WebAuthn, OIDC, perceptual dedup, reverse geocoding, SMTP,
+the event hub, a second storage backend and RAW/Motion Photo decoding — cost
+5.8% on the tagged `amd64` build, and the untagged `amd64` build carries almost
+the same absolute growth because the decoders are behind the tag while the
+routes are not. The largest of the three is 15,556,792 bytes, still inside the
+16 MiB design budget in `ARCHITECTURE.md`, and each figure was measured here on
+the current tree rather than carried forward.
+
+### The live verification run
+
+Measured on the same deployment host as every earlier section — 2 visible cores
+under `CPUQuota=15%`, `MemoryMax` 402,653,184 — over the public HTTPS listener,
+so HTTP/2 and gzip are in every number and each includes the round trip. The
+library at the time of the run: 221,315 assets, 494.36 GB. A cold request is
+the first one after a restart.
+
+| Measurement | Original | Before the small-table fix | After |
+| --- | ---: | ---: | ---: |
+| `GET /api/search/explore`, 12 cities | 42 s | 5.53 s | 0.121–0.270 s |
+| `GET /api/duplicates` | 23.4 s (11.2–38.0 s) | — | 0.095–0.124 s |
+| `GET /api/search/cities`, 97 cities | 9.5 s | — | 0.092–0.131 s |
+| `GET /api/search/suggestions?query=a` | — | 2.61 s | 0.20–0.70 s |
+| `GET /api/view/folder/unique-paths`, 916 folders | empty stub | — | 0.094–0.135 s |
+
+`/api/search/suggestions` is the one row that is still hundreds of
+milliseconds. It reads every distinct city name out of `asset_city_counts` and
+orders them by count to suggest the largest places first, so its cost tracks the
+number of place names rather than the size of the library; only when no city
+matches the prefix does it fall back to a 500-row camera scan joining `assets`
+to `asset_exif`. Everything else on that table is a primary-key or narrow-index
+read.
+
+The routes Phase 3 added answer at the same scale, which is the point of
+measuring them live rather than asserting parity from a route table:
+
+| Measurement | Result |
+| --- | ---: |
+| `GET /api/users/me` | 0.085 s |
+| `GET /api/passkeys` | 0.091 s |
+| `GET /api/admin/integrity/summary` | 0.109 s |
+| `GET /api/socket.io/?EIO=4` | 0.118 s |
+| `/app.js` | 32,709 B gzipped, `304` in 0.102 s |
+
+The static bundle grew from 25,562 B to 32,709 B on the wire with the new UI,
+and a conditional request still costs 0.102 s through the edge because the
+strong `ETag` answers before any body is built.
+
+A warm restart on that host was ready in 2.625 s, reported `NRestarts=0`, left
+zero failed units, and settled at `VmRSS` 25.0 MiB with `MemoryCurrent`
+15.4 MiB once the scanner went idle. That is the graceful-shutdown repair from
+`performance.md` holding on a real unit: the stop takes under a second and the
+start does not inherit a wedged long-poll.
+
+### The one-time cost, stated honestly
+
+Phase 3's guards needed a schema migration on the live 221,315-row database:
+backfilling `assets.folder_path`, the `asset_folder_counts` and
+`asset_city_counts` aggregates, and `idx_assets_owner_folder`. Under
+`CPUQuota=15%` that took 19m16s — 1,156 s wall, 116 s of CPU, peak cgroup
+memory 320.2 MiB against the 384 MiB cap — with zero OOM kills, zero errors and
+zero WAL loss. It runs once per database, not per start, and it is the reason
+`/api/view/folder/unique-paths` and the city endpoints can answer in
+milliseconds afterwards. A host with less headroom should expect the same wall
+time or run the backfill before pointing traffic at the new binary.
+
 ## Still slow, on purpose
 
 After three waves, no search path is unindexed. What remains slow is
@@ -491,7 +609,8 @@ go test ./internal/api -run 'TestCORS|TestAuthRateLimit|TestProxyStream'
   reclaim in the store section necessary, and the durability hardening that
   preceded these waves.
 - [`performance.md`](performance.md): the `/api/jobs` and `/api/queues` scan
-  measurement, and the explore endpoint that was deliberately left alone.
+  measurement, and the explore and duplicates endpoints that now read the
+  maintained small tables instead of the library.
 - [`format-parity.md`](format-parity.md): the video rotation and XMP numbers the
   thumbnail fast path builds on.
 - [`ml-parity.md`](ml-parity.md): the CLIP and face pipelines whose worker

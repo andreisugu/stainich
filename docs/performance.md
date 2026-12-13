@@ -199,8 +199,8 @@ walked all 221,315 entries of the index to prove it.
 `/api/search/explore`'s twelve per-city lookups were the N+1 left open when the
 city counts landed. `QueryAssets` applies `City` as a set membership test —
 `a.id IN (SELECT e.asset_id FROM asset_exif e WHERE e.city = ?)` — so each city
-materialised every asset id it holds (Slatina and Bucharest are tens of thousands),
-joined `assets`, sorted the lot by date and kept one row.
+materialised every asset id it holds (the largest home cities hold tens of
+thousands of assets), joined `assets`, sorted the lot by date and kept one row.
 
 Both measured against the live deployment, one run each before the restart and
 three after:
@@ -277,7 +277,12 @@ go test ./internal/store -run TestQueueCounts -bench 'QueueCounts|StatisticsPerT
 - No cache, no background refresh, no eager precompute, no new dependency, no
   goroutine: the place counts are trigger-maintained rows and the duplicate
   groups are stored rows, read per request.
-- The 20-second graceful shutdown on restart (`stainich: graceful shutdown:
-  context deadline exceeded`, systemd then reports the unit as failed before
-  starting the new binary). Noticed while deploying, unrelated to this change,
-  and left for its own item.
+
+One bullet that used to sit here has been fixed since: the 20-second graceful
+shutdown that made a restart look like a failure
+(`stainich: graceful shutdown: context deadline exceeded`, systemd then
+reporting the unit as failed before starting the new binary). The server now
+derives every request context from `BaseContext` and closes the listener
+through `Handler.Close()`, so live restarts stop in under a second and the new
+process answers `{"res":"pong"}` in 2.6 s, with `NRestarts=0` and no failed
+units.

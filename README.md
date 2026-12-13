@@ -21,13 +21,13 @@ database. No Postgres, no Redis, no ML container, no ffmpeg.
   scanner. The only runtime dependency is a WebDAV host you already run.
 - An Immich-compatible front door: login, API keys, timeline, albums, people,
   shared links, search, trash, upload and the v2 sync stream.
-- A frugal server: one binary of about 13.3 MiB stripped (14.0 MiB with the
+- A frugal server: one binary of about 14.1 MiB stripped (14.8 MiB with the
   opt-in video-thumbnail decoder), a self-imposed memory ceiling, and SQLite in
   WAL mode as the only database.
 
 ## Features
 
-**API surface.** 279 `/api` routes covering the Immich v3.4.2 mobile contract —
+**API surface.** 280 `/api` routes covering the Immich v3.4.2 mobile contract —
 262 of the 287 operations in the v3.4.2 OpenAPI document, as measured in
 `docs/api-parity.md`:
 server info and version endpoints, password login, bearer/API-key/cookie auth,
@@ -334,18 +334,19 @@ substitute for trying your app version against your deployment.
 
 **One binary, no sidecars.** `CGO_ENABLED=0 go build` produces a static binary.
 The optional video-thumbnail decoder is opt-in: `go build -tags vthumb` adds
-about 0.7 MiB (753,664 bytes measured) and the `gen2brain/h264` + `demux`
+about 0.7 MiB (737,280 bytes measured) and the `gen2brain/h264` + `demux`
 modules. It carries an H.264 patent caveat, which is why it is not in the
 default build; run `go mod tidy` with `GOFLAGS=-tags=vthumb` or the modules are
 pruned again. The Makefile adds `-trimpath -ldflags="-s -w"`. With those flags
-the build measures 13,951,160 bytes without the tag (`linux/amd64`, 13.30 MiB),
-and 14,704,824 bytes (14.02 MiB, `linux/amd64`) or 13,697,208 bytes (13.06 MiB,
+the build measures 14,819,512 bytes without the tag (`linux/amd64`, 14.13 MiB),
+and 15,556,792 bytes (14.84 MiB, `linux/amd64`) or 14,483,640 bytes (13.81 MiB,
 `linux/arm64`) with it, against the 16 MiB design budget in `ARCHITECTURE.md`.
 All three figures are `go build -trimpath -ldflags="-s -w"` on Go 1.25.5,
-re-measured on the tree `v0.1.0` was cut from: the two `amd64` builds grew
-53,248 and 61,440 bytes over the pre-release ones while the `arm64` build did
-not move, the section padding absorbing it exactly as it absorbed the rename to
-Stainich.
+re-measured after the full-parity phase. Against the tree `v0.1.0` was cut from
+they grew 851,968, 868,352 and 786,432 bytes — 5 to 6 percent each — which is
+the cost of WebAuthn, OIDC, perceptual dedup, reverse geocoding, SMTP, the live
+event hub, a second storage backend and RAW and Motion Photo decoding. None of
+those added a dependency: `go.mod` and `go.sum` are unchanged across the phase.
 
 **Multi-arch releases.** Pushing a `v*` tag runs
 `.github/workflows/release.yml`, which tests and then packages every target as
