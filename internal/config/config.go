@@ -67,7 +67,13 @@ type Config struct {
 	// TrustedProxies lists the addresses (an IP or a CIDR) allowed to speak for
 	// the visitor through X-Forwarded-For. Empty means nothing is trusted and
 	// the header is ignored, which is right when clients reach PicLite directly.
-	TrustedProxies    []string        `yaml:"trusted_proxies"`
+	TrustedProxies []string `yaml:"trusted_proxies"`
+	// AllowedOrigins lists the browser origins allowed to make credentialed
+	// cross-origin calls. Any other Origin is refused instead of reflected:
+	// echoing an attacker's origin back with Allow-Credentials lets their page
+	// read authenticated responses. The origin of public_url is always allowed,
+	// and same-origin requests need no entry here.
+	AllowedOrigins    []string        `yaml:"allowed_origins"`
 	SecretsFile       string          `yaml:"secrets_file"`
 	WebDAVBaseURL     string          `yaml:"webdav_base_url"`      // e.g. "https://nas.example.com"
 	StreamBaseURL     string          `yaml:"stream_base_url"`      // e.g. "https://media.example.com/stream"
@@ -139,6 +145,9 @@ func Load(path string) (*Config, error) {
 	cfg.StreamSignPath = normalizeStreamSignPath(cfg.StreamSignPath)
 	cfg.UploadPrefix = strings.Trim(cfg.UploadPrefix, "/")
 	cfg.EncodedPrefix = strings.Trim(cfg.EncodedPrefix, "/")
+	for i := range cfg.AllowedOrigins {
+		cfg.AllowedOrigins[i] = strings.TrimRight(strings.TrimSpace(cfg.AllowedOrigins[i]), "/")
+	}
 	for from, to := range cfg.PathPrefixes {
 		cfg.PathPrefixes[from] = strings.TrimSpace(strings.Trim(to, "/"))
 	}

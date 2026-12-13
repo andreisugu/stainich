@@ -660,26 +660,12 @@ func (h *Handler) handleGetDeviceAssets(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, ids)
 }
 
-// w5DeviceAssetIDs maps the store's internal asset ids back to the ids the
-// phone knows (deviceAssetId), falling back to the internal id when empty.
+// w5DeviceAssetIDs returns the ids the phone knows for a device: its own
+// deviceAssetId where it recorded one, else the internal id. The store answers
+// that in one query; reading each asset afterwards cost a row query per uploaded
+// asset on a route the app calls on every sync.
 func (h *Handler) w5DeviceAssetIDs(ownerID, deviceID string) ([]string, error) {
-	internal, err := h.st.GetDeviceAssetIDs(ownerID, deviceID)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]string, 0, len(internal))
-	for _, id := range internal {
-		asset, err := h.st.GetAsset(id)
-		if err != nil {
-			continue
-		}
-		if asset.DeviceAssetID != "" {
-			out = append(out, asset.DeviceAssetID)
-		} else {
-			out = append(out, asset.ID)
-		}
-	}
-	return out, nil
+	return h.st.GetDeviceAssetExternalIDs(ownerID, deviceID)
 }
 
 // ---------------------------------------------------------------------------
@@ -1043,7 +1029,9 @@ func (h *Handler) handleAssetThumbnail(w http.ResponseWriter, r *http.Request) {
 	if id == "" {
 		id = w5LastPathSegment(r)
 	}
-	asset, err := h.st.GetAsset(id)
+	// Thumbnail access checks the asset row only: a cache hit then serves from
+	// disk without ever touching asset_exif.
+	asset, err := h.st.GetAssetForThumb(id)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "asset not found")
 		return
@@ -1316,6 +1304,11 @@ func (h *Handler) w5ServeThumbnail(w http.ResponseWriter, r *http.Request, asset
 	orientation := ""
 	if asset.Exif != nil {
 		orientation = asset.Exif.Orientation
+	} else if full, err := h.st.GetAsset(asset.ID); err == nil && full.Exif != nil {
+		// The thumbnail path loads the asset row alone, so a cache hit pays no
+		// exif query. Orientation still matters on a miss, where it is the
+		// difference between a correctly rotated tile and a sideways one.
+		orientation = full.Exif.Orientation
 	}
 	file, thumbhash, width, height, err := h.thumbs.GenerateFromReader(stream, asset.ID, size, orientation)
 	_ = stream.Close()

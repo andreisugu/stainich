@@ -181,21 +181,30 @@ func (h *Handler) handleDownloadArchive(w http.ResponseWriter, r *http.Request) 
 	// Resolve before the first byte goes out: a bad id has to fail as a JSON
 	// error, not as half a zip. Unknown, foreign and trashed ids are dropped the
 	// way AssetSizes drops them; locked-folder assets stay behind the session.
-	assets := make([]*store.Asset, 0, len(req.AssetIDs))
+	//
+	// One batched read, not one GetAsset per id: a two-hundred asset download used
+	// to issue two statements per id. AssetsByIDs already filters owner and
+	// deleted_at, keeps the requested order, and loads the exif rows in one more.
+	uniqueIDs := make([]string, 0, len(req.AssetIDs))
 	seen := make(map[string]struct{}, len(req.AssetIDs))
 	for _, id := range req.AssetIDs {
 		if _, dup := seen[id]; dup {
 			continue
 		}
 		seen[id] = struct{}{}
-		asset, err := h.st.GetAsset(id)
-		if err != nil {
+		uniqueIDs = append(uniqueIDs, id)
+	}
+	rows, err := h.st.AssetsByIDs(auth.User.ID, uniqueIDs)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not resolve assets")
+		return
+	}
+	assets := make([]*store.Asset, 0, len(rows))
+	for i := range rows {
+		if rows[i].OriginalPath == "" || !h.w5CanReadAsset(auth, &rows[i]) {
 			continue
 		}
-		if asset.OriginalPath == "" || asset.DeletedAt != nil || !h.w5CanReadAsset(auth, asset) {
-			continue
-		}
-		assets = append(assets, asset)
+		assets = append(assets, &rows[i])
 	}
 	if len(assets) == 0 {
 		writeError(w, http.StatusNotFound, "no downloadable assets")

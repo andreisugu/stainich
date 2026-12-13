@@ -135,7 +135,7 @@ func (h *Handler) handleGetMySharedLink(w http.ResponseWriter, r *http.Request) 
 				if supplied == "" {
 					supplied = strings.TrimSpace(r.Header.Get("x-immich-share-password"))
 				}
-				if found.Password == "" || found.Password == supplied {
+				if found.Password == "" || subtle.ConstantTimeCompare([]byte(found.Password), []byte(supplied)) == 1 {
 					link = found
 				}
 			}
@@ -368,6 +368,9 @@ func (h *Handler) w5SharedLinkAssetEdit(w http.ResponseWriter, r *http.Request, 
 // caller proves possession of the link key alone; the password is what is being
 // checked, so this route cannot require it up front.
 func (h *Handler) handleSharedLinkLogin(w http.ResponseWriter, r *http.Request) {
+	if h.throttleAuth(w, r) {
+		return
+	}
 	key := strings.TrimSpace(r.Header.Get("x-immich-share-key"))
 	if key == "" {
 		key = strings.TrimSpace(r.URL.Query().Get("key"))

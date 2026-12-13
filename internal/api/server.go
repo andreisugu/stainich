@@ -1,9 +1,10 @@
 package api
 
 import (
-	"bytes"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
 	"runtime"
 	"syscall"
 	"time"
@@ -329,6 +330,11 @@ func (h *Handler) handlePicLiteScanTrigger(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]any{"started": started, "force": force})
 }
 
+// handlePicLiteBackup snapshots the database to WebDAV. The gzip stream goes
+// through a temp file rather than a buffer: the library is hundreds of
+// megabytes, and holding even the compressed copy cost this 1 GiB host around
+// 900 MiB of RSS before the kernel killed it. The file is also what gives the
+// upload its Content-Length, so the PUT is sized instead of chunked.
 func (h *Handler) handlePicLiteBackup(w http.ResponseWriter, r *http.Request) {
 	if auth := h.requireAuth(w, r); auth == nil {
 		return
@@ -337,23 +343,47 @@ func (h *Handler) handlePicLiteBackup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "WebDAV storage is not configured")
 		return
 	}
-	snapshot, err := h.st.SnapshotGzipBytes()
+	dir := os.TempDir()
+	if h.cfg != nil && h.cfg.DataDir != "" {
+		dir = h.cfg.DataDir
+	}
+	tmp, err := os.CreateTemp(dir, ".piclite-backup-*.db.gz")
 	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Could not create backup file")
+		return
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := h.st.SnapshotGzipTo(tmp); err != nil {
+		tmp.Close()
 		writeError(w, http.StatusInternalServerError, "Could not snapshot database")
+		return
+	}
+	info, err := tmp.Stat()
+	if err != nil {
+		tmp.Close()
+		writeError(w, http.StatusInternalServerError, "Could not stat backup file")
+		return
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		tmp.Close()
+		writeError(w, http.StatusInternalServerError, "Could not rewind backup file")
 		return
 	}
 	path := config.DefaultBackupPath
 	if h.cfg != nil && h.cfg.BackupNASPath != "" {
 		path = h.cfg.BackupNASPath
 	}
-	if err := h.dav.PutStream(r.Context(), path, bytes.NewReader(snapshot), int64(len(snapshot)), "application/gzip"); err != nil {
+	err = h.dav.PutStream(r.Context(), path, tmp, info.Size(), "application/gzip")
+	tmp.Close()
+	if err != nil {
 		writeError(w, http.StatusBadGateway, "Backup upload failed: "+err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"successful": true,
 		"path":       path,
-		"bytes":      len(snapshot),
+		"bytes":      info.Size(),
 	})
 }
 

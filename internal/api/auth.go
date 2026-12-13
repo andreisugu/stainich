@@ -196,6 +196,9 @@ func (h *Handler) requireAdmin(w http.ResponseWriter, r *http.Request) *AuthCont
 // ---- Login / logout ----
 
 func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if h.throttleAuth(w, r) {
+		return
+	}
 	var body struct {
 		Email      string `json:"email"`
 		Password   string `json:"password"`
@@ -227,7 +230,7 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "Could not create session")
 		return
 	}
-	setAuthCookies(w, r, token, "password")
+	h.setAuthCookies(w, r, token, "password")
 
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"accessToken":          token,
@@ -250,7 +253,7 @@ func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	h.authCache.clear()
-	clearAuthCookies(w, r)
+	h.clearAuthCookies(w, r)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"successful":  true,
 		"redirectUri": "/auth/login",
@@ -374,6 +377,9 @@ func (h *Handler) handlePinSetup(w http.ResponseWriter, r *http.Request) {
 
 // handlePinChange implements PUT /api/auth/pin-code (PinCodeChangeDto).
 func (h *Handler) handlePinChange(w http.ResponseWriter, r *http.Request) {
+	if h.throttleAuth(w, r) {
+		return
+	}
 	auth := h.requireUser(w, r)
 	if auth == nil {
 		return
@@ -410,6 +416,9 @@ func (h *Handler) handlePinChange(w http.ResponseWriter, r *http.Request) {
 // account password (or current PIN) is required; pinCode optionally sets a
 // new PIN, otherwise the PIN is cleared.
 func (h *Handler) handlePinReset(w http.ResponseWriter, r *http.Request) {
+	if h.throttleAuth(w, r) {
+		return
+	}
 	auth := h.requireUser(w, r)
 	if auth == nil {
 		return
@@ -450,6 +459,9 @@ func (h *Handler) handlePinReset(w http.ResponseWriter, r *http.Request) {
 // (SessionUnlockDto): a correct PIN (or the account password) elevates the
 // session so it can access locked assets.
 func (h *Handler) handleSessionUnlock(w http.ResponseWriter, r *http.Request) {
+	if h.throttleAuth(w, r) {
+		return
+	}
 	auth := h.requireUser(w, r)
 	if auth == nil {
 		return
@@ -842,8 +854,8 @@ func apiKeyToDTO(k *store.APIKey) map[string]any {
 
 // ---- cookies ----
 
-func setAuthCookies(w http.ResponseWriter, r *http.Request, token, authType string) {
-	secure := r.TLS != nil
+func (h *Handler) setAuthCookies(w http.ResponseWriter, r *http.Request, token, authType string) {
+	secure := h.isHTTPS(r)
 	http.SetCookie(w, &http.Cookie{
 		Name:     cookieAccessToken,
 		Value:    token,
@@ -871,8 +883,8 @@ func setAuthCookies(w http.ResponseWriter, r *http.Request, token, authType stri
 	})
 }
 
-func clearAuthCookies(w http.ResponseWriter, r *http.Request) {
-	secure := r.TLS != nil
+func (h *Handler) clearAuthCookies(w http.ResponseWriter, r *http.Request) {
+	secure := h.isHTTPS(r)
 	for _, name := range []string{cookieAccessToken, cookieAuthenticated, cookieAuthType} {
 		http.SetCookie(w, &http.Cookie{
 			Name:     name,

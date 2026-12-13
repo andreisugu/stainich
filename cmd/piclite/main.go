@@ -3,7 +3,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -623,10 +622,6 @@ func runBackup(args []string) error {
 	}
 	defer st.Close()
 
-	snapshot, err := st.SnapshotGzipBytes()
-	if err != nil {
-		return err
-	}
 	dest := strings.TrimSpace(*out)
 	if dest == "" {
 		dest = cfg.BackupNASPath
@@ -635,17 +630,39 @@ func runBackup(args []string) error {
 		}
 	}
 
+	// The snapshot is spooled to disk and streamed from there. Holding the
+	// gzipped copy in memory was what pushed a 1 GiB host to ~900 MiB RSS and
+	// got the backup killed; the file also gives the upload its Content-Length.
 	if isLocalPath(dest) {
 		local := expandHome(dest)
-		if dir := filepath.Dir(local); dir != "" && dir != "." {
+		dir := filepath.Dir(local)
+		if dir != "" && dir != "." {
 			if err := os.MkdirAll(dir, 0o755); err != nil {
 				return fmt.Errorf("create backup dir: %w", err)
 			}
 		}
-		if err := os.WriteFile(local, snapshot, 0o600); err != nil {
+		tmp, err := os.CreateTemp(dir, ".piclite-backup-*.db.gz")
+		if err != nil {
+			return fmt.Errorf("create backup file: %w", err)
+		}
+		tmpName := tmp.Name()
+		defer os.Remove(tmpName)
+		if err := st.SnapshotGzipTo(tmp); err != nil {
+			tmp.Close()
+			return err
+		}
+		info, err := tmp.Stat()
+		if err != nil {
+			tmp.Close()
+			return fmt.Errorf("stat backup file: %w", err)
+		}
+		if err := tmp.Close(); err != nil {
+			return fmt.Errorf("close backup file: %w", err)
+		}
+		if err := os.Rename(tmpName, local); err != nil {
 			return fmt.Errorf("write snapshot: %w", err)
 		}
-		fmt.Printf("wrote %s (%s)\n", local, humanSize(int64(len(snapshot))))
+		fmt.Printf("wrote %s (%s)\n", local, humanSize(info.Size()))
 		return nil
 	}
 
@@ -656,12 +673,34 @@ func runBackup(args []string) error {
 	}
 	defer dav.CloseIdleConnections()
 
+	tmp, err := os.CreateTemp("", ".piclite-backup-*.db.gz")
+	if err != nil {
+		return fmt.Errorf("create backup file: %w", err)
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := st.SnapshotGzipTo(tmp); err != nil {
+		tmp.Close()
+		return err
+	}
+	info, err := tmp.Stat()
+	if err != nil {
+		tmp.Close()
+		return fmt.Errorf("stat backup file: %w", err)
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		tmp.Close()
+		return fmt.Errorf("rewind backup file: %w", err)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := dav.PutStream(ctx, rel, bytes.NewReader(snapshot), int64(len(snapshot)), "application/gzip"); err != nil {
+	err = dav.PutStream(ctx, rel, tmp, info.Size(), "application/gzip")
+	tmp.Close()
+	if err != nil {
 		return fmt.Errorf("upload backup: %w", err)
 	}
-	fmt.Printf("uploaded %s (%s)\n", rel, humanSize(int64(len(snapshot))))
+	fmt.Printf("uploaded %s (%s)\n", rel, humanSize(info.Size()))
 	return nil
 }
 

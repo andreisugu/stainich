@@ -505,10 +505,12 @@ func (h *Handler) handlePersonStatistics(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusNotFound, "person not found")
 		return
 	}
-	assets, err := h.st.GetPersonAssets(auth.User.ID, id)
+	// One indexed count, not the person's whole asset list with its exif rows
+	// just to call len() on it.
+	count, err := h.st.CountPersonAssets(auth.User.ID, id)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not count person assets")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"assets": len(assets)})
+	writeJSON(w, http.StatusOK, map[string]any{"assets": count})
 }

@@ -59,6 +59,13 @@ func (h *Handler) clientIP(r *http.Request) net.IP {
 	if !h.trustedProxy(peer) {
 		return peer
 	}
+	// cloudflared overwrites CF-Connecting-IP with the address it saw, so it is
+	// the single hop value when a tunnel is in front. It is checked first
+	// because X-Forwarded-For through a tunnel carries the same address plus
+	// whatever the visitor chose to prepend.
+	if cf := net.ParseIP(strings.TrimSpace(r.Header.Get("CF-Connecting-IP"))); cf != nil {
+		return cf
+	}
 	if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
 		parts := strings.Split(forwarded, ",")
 		for i := len(parts) - 1; i >= 0; i-- {
@@ -77,6 +84,58 @@ func (h *Handler) clientIP(r *http.Request) net.IP {
 		return real
 	}
 	return peer
+}
+
+// isHTTPS reports whether the visitor reached PicLite over TLS, either on the
+// socket itself or through a trusted proxy that terminated it — which is what a
+// cloudflared tunnel in front of a plain-HTTP listener looks like.
+//
+// X-Forwarded-Proto is only read from a trusted peer: an untrusted one could
+// otherwise claim https and get Secure cookies issued over a channel that is not.
+func (h *Handler) isHTTPS(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	if !h.trustedProxy(hostIP(r.RemoteAddr)) {
+		return false
+	}
+	proto := r.Header.Get("X-Forwarded-Proto")
+	if i := strings.IndexByte(proto, ','); i >= 0 {
+		proto = proto[:i]
+	}
+	return strings.EqualFold(strings.TrimSpace(proto), "https")
+}
+
+// isPrivateOrTailnetIP reports whether ip is unusable from the public internet:
+// RFC1918, the carrier-grade NAT range a mesh VPN hands out, loopback, or an IPv6
+// unique-local address.
+func isPrivateOrTailnetIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		switch {
+		case ip4[0] == 10: // 10.0.0.0/8
+			return true
+		case ip4[0] == 172 && ip4[1] >= 16 && ip4[1] <= 31: // 172.16.0.0/12
+			return true
+		case ip4[0] == 192 && ip4[1] == 168: // 192.168.0.0/16
+			return true
+		case ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127: // 100.64.0.0/10 (CGNAT)
+			return true
+		case ip4[0] == 127: // 127.0.0.0/8
+			return true
+		}
+		return false
+	}
+	if ip.Equal(net.IPv6loopback) {
+		return true
+	}
+	// fc00::/7
+	return len(ip) == net.IPv6len && ip[0]&0xfe == 0xfc
 }
 
 // hostIP parses a RemoteAddr-style value, with or without a port.

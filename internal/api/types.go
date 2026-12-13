@@ -8,6 +8,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -55,6 +57,12 @@ type Deps struct {
 // to the embedded Web UI.
 type Handler struct {
 	trustedProxies []*net.IPNet
+	// allowedOrigins is the normalised set of browser origins allowed to make
+	// credentialed cross-origin calls: the configured allowed_origins plus the
+	// origin of public_url. A request whose Origin is not in it gets no
+	// Access-Control-Allow-Origin at all.
+	allowedOrigins map[string]struct{}
+	authLimiter    *authRateLimiter
 	maintMode      atomic.Int32
 	maintLoaded    atomic.Int32
 	cfg            *config.Config
@@ -149,14 +157,43 @@ func avatarColorOrDefault(c string) string {
 
 // streamBaseForRequest picks the split-horizon LAN stream URL when the client
 // connects from a private RFC1918 LAN IP, otherwise the public/default base.
+//
+// A base whose host is a private or tailnet address only works for clients that
+// are themselves on that network. Handing it to a public visitor — the normal
+// case once a tunnel fronts the server — sends their phone to an unreachable
+// 100.64/10 address over a mixed-content redirect, so the answer is the empty
+// base and w5ServeStream falls back to the proxy path.
 func (h *Handler) streamBaseForRequest(r *http.Request) string {
-	if h.cfg != nil && h.cfg.LANStreamBaseURL != "" && h.isLANRequest(r) {
+	if h.cfg == nil {
+		return ""
+	}
+	if h.cfg.LANStreamBaseURL != "" && h.isLANRequest(r) {
 		return h.cfg.LANStreamBaseURL
 	}
-	if h.cfg != nil {
-		return h.cfg.StreamBaseURL
+	base := h.cfg.StreamBaseURL
+	if base == "" || !streamBaseIsPrivate(base) {
+		return base
 	}
-	return ""
+	if client := h.clientIP(r); client != nil && !isPrivateOrTailnetIP(client) {
+		return ""
+	}
+	return base
+}
+
+// streamBaseIsPrivate reports whether the base URL points at a private
+// IP literal, as opposed to a domain name or a public address. Only IP literals
+// are judged: a domain may well resolve to a private address (and a tailnet DNS
+// name resolves into 100.64/10 on purpose), so it is left alone.
+func streamBaseIsPrivate(base string) bool {
+	u, err := url.Parse(strings.TrimSpace(base))
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(u.Hostname())
+	if ip == nil {
+		return false
+	}
+	return isPrivateOrTailnetIP(ip)
 }
 
 // ---- Shared Immich v3.4.2 DTO converters ----

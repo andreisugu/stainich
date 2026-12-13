@@ -3,6 +3,7 @@ package api
 import (
 	"log"
 	"net/http"
+	"net/url"
 	"runtime/debug"
 	"strings"
 )
@@ -69,20 +70,69 @@ func (h *Handler) reloadMaintenance() {
 
 func New(deps Deps) *Handler {
 	h := &Handler{
-		cfg:     deps.Config,
-		secrets: deps.Secrets,
-		st:      deps.Store,
-		dav:     deps.Storage,
-		thumbs:  deps.Thumbs,
-		scan:    deps.Scanner,
-		webUI:   deps.WebUI,
-		mux:     newRouteMux(),
+		cfg:            deps.Config,
+		secrets:        deps.Secrets,
+		st:             deps.Store,
+		dav:            deps.Storage,
+		thumbs:         deps.Thumbs,
+		scan:           deps.Scanner,
+		webUI:          deps.WebUI,
+		mux:            newRouteMux(),
+		allowedOrigins: map[string]struct{}{},
+		authLimiter:    newAuthRateLimiter(),
 	}
 	if deps.Config != nil {
 		h.trustedProxies = parseTrustedProxies(deps.Config.TrustedProxies)
+		for _, origin := range deps.Config.AllowedOrigins {
+			if norm := normalizeOrigin(origin); norm != "" {
+				h.allowedOrigins[norm] = struct{}{}
+			}
+		}
+		// The canonical public address is a browser origin by definition: the
+		// Web UI is served from it, so its own API calls must stay allowed.
+		if u, err := url.Parse(strings.TrimSpace(deps.Config.PublicURL)); err == nil && u.Scheme != "" && u.Host != "" {
+			h.allowedOrigins[normalizeOrigin(u.Scheme+"://"+u.Host)] = struct{}{}
+		}
 	}
 	h.registerRoutes()
 	return h
+}
+
+// normalizeOrigin lowercases the scheme and host of a single origin and drops a
+// trailing slash, so "https://App.Example.com/" and "https://app.example.com"
+// compare equal. Anything without a scheme is compared as typed.
+func normalizeOrigin(raw string) string {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return ""
+	}
+	if i := strings.Index(value, "://"); i > 0 {
+		return strings.ToLower(value[:i]) + "://" + strings.ToLower(strings.TrimRight(value[i+3:], "/"))
+	}
+	return strings.ToLower(strings.TrimRight(value, "/"))
+}
+
+// isAllowedOrigin reports whether a browser Origin may receive credentialed
+// CORS headers: it is either this server's own origin for the request or an
+// entry in the allowlist. Reflection is deliberately not a fallback.
+func (h *Handler) isAllowedOrigin(origin string, r *http.Request) bool {
+	if origin == "" {
+		return false
+	}
+	if host := strings.TrimSpace(r.Host); host != "" {
+		scheme := "http"
+		if h.isHTTPS(r) {
+			scheme = "https"
+		}
+		if normalizeOrigin(origin) == normalizeOrigin(scheme+"://"+host) {
+			return true
+		}
+	}
+	if len(h.allowedOrigins) == 0 {
+		return false
+	}
+	_, ok := h.allowedOrigins[normalizeOrigin(origin)]
+	return ok
 }
 
 func (h *Handler) registerRoutes() {
@@ -422,12 +472,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	origin := r.Header.Get("Origin")
+	// Credentialed CORS is allowlist-only. Reflecting any Origin together with
+	// Allow-Credentials let a third-party page read authenticated responses
+	// with the visitor's cookies, which matters the moment the server is
+	// reachable from the public internet.
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin != "" {
-		w.Header().Set("Access-Control-Allow-Origin", origin)
-		w.Header().Set("Access-Control-Allow-Credentials", "true")
 		w.Header().Add("Vary", "Origin")
+		if h.isAllowedOrigin(origin, r) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+		}
 	} else {
+		// No browser origin: a mobile app, CLI or curl. The wildcard carries no
+		// credentials, so it cannot be abused the way a reflection can.
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 	}
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS")

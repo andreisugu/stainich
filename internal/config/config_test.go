@@ -280,3 +280,34 @@ path_prefixes:
 		t.Fatalf("path_prefixes[/mnt/photos] = %q, want %q", got, "external")
 	}
 }
+
+// TestLoadAllowedOrigins pins the browser allowlist normalisation: entries are
+// trimmed and lose a trailing slash, an empty entry is kept as it is (the API
+// drops it), and the list is not otherwise rewritten.
+func TestLoadAllowedOrigins(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "allowed_origins:\n"+
+		"  - \"  https://App.Example.com/  \"\n"+
+		"  - \"http://localhost:8080/\"\n"+
+		"  - \"\"\n"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := []string{"https://App.Example.com", "http://localhost:8080", ""}
+	if len(cfg.AllowedOrigins) != len(want) {
+		t.Fatalf("AllowedOrigins = %#v, want %d entries", cfg.AllowedOrigins, len(want))
+	}
+	for i := range want {
+		if cfg.AllowedOrigins[i] != want[i] {
+			t.Fatalf("AllowedOrigins[%d] = %q, want %q", i, cfg.AllowedOrigins[i], want[i])
+		}
+	}
+
+	// Unset stays nil, which the API treats as "only same-origin and public_url".
+	empty, err := Load(writeConfig(t, "listen_addr: 127.0.0.1:1\n"))
+	if err != nil {
+		t.Fatalf("Load empty: %v", err)
+	}
+	if len(empty.AllowedOrigins) != 0 {
+		t.Fatalf("AllowedOrigins = %#v, want none", empty.AllowedOrigins)
+	}
+}
