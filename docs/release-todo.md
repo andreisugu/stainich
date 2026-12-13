@@ -185,12 +185,16 @@ that drops the matrix and falls back to the bucket index (5.2 of 10) if the cap
 gets close. The graph index remains in the tree and off; the copy of this
 decision and its numbers are in `docs/ml-parity.md`.
 
-**Open: the cold start.** The first smart search after a restart takes 255 s,
-because the load reads 121 MB of `clip_index` at 1-5 MB/s and saturates the disk
-(more than one in flight makes every query slow, not just the loader). Warm the
-service with one search after a restart, or snapshot the matrix to a file at
-build time so the load becomes a single sequential read. That is the next item
-here, not a reason to back out the recall.
+**Resolved: the cold start.** The first smart search after a restart used to
+take 255 s, because the load read 121 MB of `clip_index` at 1-5 MB/s and
+saturated the disk (more than one in flight made every query slow, not just the
+loader). The matrix is now the mapped file `clip-matrix-<owner>.bin` beside the
+database, so the load is a single sequential map of page cache — measured ~1 ms
+on a warm file, and no rebuild of the matrix at all — and the file is dropped
+whenever `clip_index_state.built_at` moves. An owner that searched before the
+first index existed is enabled again by the rebuild instead of staying off for
+the life of the process. The layout, the lifecycle and the numbers are in
+[`performance-and-security-audit.md`](performance-and-security-audit.md).
 
 **Open: the worker's model** still writes new uploads into the wrong CLIP space
 (§5); the resident matrix fixes ranking, not what arrives after it.
