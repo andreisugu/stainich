@@ -220,6 +220,9 @@ func runServe(args []string) error {
 	}
 
 	thumbs := media.NewThumbCache(cfg.ThumbsDir())
+	if cfg.ThumbCacheMaxGB > 0 {
+		thumbs.SetMaxBytes(int64(cfg.ThumbCacheMaxGB) << 30)
+	}
 	sc := scanner.New(st, dav, cfg)
 	handler := api.New(api.Deps{
 		Config:  cfg,

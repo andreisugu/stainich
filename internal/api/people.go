@@ -24,67 +24,39 @@ func (h *Handler) handleListPeople(w http.ResponseWriter, r *http.Request) {
 	}
 	query := r.URL.Query()
 	withHidden, _ := strconv.ParseBool(query.Get("withHidden"))
-	people, err := h.st.ListPeople(auth.User.ID, withHidden)
+	// A nil filter is "no filter": w5BoolQuery drops anything it cannot parse,
+	// exactly as the in-Go filter did when it keyed off the same pair.
+	favoriteFilter, _ := w5BoolQuery(query.Get("isFavorite"))
+	hiddenFilter, _ := w5BoolQuery(query.Get("isHidden"))
+	page, _ := strconv.Atoi(query.Get("page"))
+	size, _ := strconv.Atoi(query.Get("size"))
+
+	// The filtering, the ordering, the visible/hidden counts and the slice all
+	// happen in SQL; the store clamps page and size the way this handler used
+	// to, so a page of zero or a size past the thousand cap stays valid.
+	res, err := h.st.ListPeoplePage(auth.User.ID, store.PeopleFilter{
+		WithHidden: withHidden,
+		IsFavorite: favoriteFilter,
+		IsHidden:   hiddenFilter,
+		Name:       strings.TrimSpace(query.Get("name")),
+		Page:       page,
+		Size:       size,
+	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not list people")
 		return
 	}
-	favoriteFilter, hasFavorite := w5BoolQuery(query.Get("isFavorite"))
-	hiddenFilter, hasHidden := w5BoolQuery(query.Get("isHidden"))
-	nameFilter := strings.ToLower(strings.TrimSpace(query.Get("name")))
 
-	filtered := make([]store.Person, 0, len(people))
-	for _, person := range people {
-		if hasFavorite && person.IsFavorite != *favoriteFilter {
-			continue
-		}
-		if hasHidden && person.IsHidden != *hiddenFilter {
-			continue
-		}
-		if nameFilter != "" && !strings.Contains(strings.ToLower(person.Name), nameFilter) {
-			continue
-		}
-		filtered = append(filtered, person)
-	}
-	visible, hidden := 0, 0
-	for _, person := range filtered {
-		if person.IsHidden {
-			hidden++
-		} else {
-			visible++
-		}
-	}
-
-	page, _ := strconv.Atoi(query.Get("page"))
-	if page < 1 {
-		page = 1
-	}
-	size, _ := strconv.Atoi(query.Get("size"))
-	if size <= 0 {
-		size = 500
-	}
-	if size > 1000 {
-		size = 1000
-	}
-	start := (page - 1) * size
-	if start > len(filtered) {
-		start = len(filtered)
-	}
-	end := start + size
-	if end > len(filtered) {
-		end = len(filtered)
-	}
-
-	dtos := make([]map[string]any, 0, end-start)
-	for i := start; i < end; i++ {
-		dtos = append(dtos, personToDTO(&filtered[i]))
+	dtos := make([]map[string]any, 0, len(res.People))
+	for i := range res.People {
+		dtos = append(dtos, personToDTO(&res.People[i]))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"people":      dtos,
 		"total":       len(dtos),
-		"visible":     visible,
-		"hidden":      hidden,
-		"hasNextPage": end < len(filtered),
+		"visible":     res.Visible,
+		"hidden":      res.Hidden,
+		"hasNextPage": res.HasNextPage,
 	})
 }
 
@@ -489,6 +461,9 @@ func (h *Handler) w5CacheFaceCrop(faceID string, crop []byte) (string, error) {
 		_ = os.Remove(name)
 		return "", err
 	}
+	// Face crops are thumbnails too: without this the eviction sweeper never
+	// learns about them and a face-heavy library grows past the cache limit.
+	h.thumbs.NotifyWrite(int64(len(crop)))
 	return path, nil
 }
 
