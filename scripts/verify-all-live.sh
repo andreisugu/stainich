@@ -242,6 +242,38 @@ def multipart(fields, filename, data, mime="image/jpeg"):
     return b"".join(out), "multipart/form-data; boundary=%s" % boundary
 
 
+def multipart_file(field, filename, data, mime=None):
+    """One file part and nothing else, which is what an avatar upload is."""
+    boundary = "----verifyalllive" + secrets.token_hex(12)
+    out = [("--%s\r\n" % boundary).encode(),
+           ('Content-Disposition: form-data; name="%s"; filename="%s"\r\n'
+            % (field, filename)).encode()]
+    if mime:
+        out.append(("Content-Type: %s\r\n" % mime).encode())
+    out.append(b"\r\n")
+    out.append(data)
+    out.append(("\r\n--%s--\r\n" % boundary).encode())
+    return b"".join(out), "multipart/form-data; boundary=%s" % boundary
+
+
+def post_avatar(token, filename, data, mime=None):
+    payload, content_type = multipart_file("file", filename, data, mime)
+    return call("POST", "/api/users/profile-image", body=payload,
+                headers={"Content-Type": content_type}, token=token, timeout=60)
+
+
+def synthetic_heic():
+    """The bytes a phone's selfie starts with: an ftyp box naming heic, then mdat.
+
+    The server never decodes an avatar, so a real header is what makes this an
+    honest test of the sniffer rather than of a decoder.
+    """
+    payload = b"heic" + b"\x00\x00\x00\x00" + b"mif1" + b"heic"
+    header = (8 + len(payload)).to_bytes(4, "big") + b"ftyp" + payload
+    mdat = (8 + 32).to_bytes(4, "big") + b"mdat" + secrets.token_bytes(32)
+    return header + mdat
+
+
 def post_asset(token, name, fields, data, timeout=None, checksum=None, extra=None):
     payload, content_type = multipart(fields, name, data)
     headers = {"Content-Type": content_type}
@@ -260,6 +292,7 @@ STATE = {
     "rows": [],
     "failures": 0,
     "token": None,
+    "user_id": None,
     "admin_ok": False,
 }
 CREATED = {
@@ -272,6 +305,7 @@ CREATED = {
     "people": [],
     "activities": [],
     "api_keys": [],
+    "profile_image": False,  # a scratch avatar is set, so cleanup must remove it
 }
 
 
@@ -430,6 +464,7 @@ def family_auth():
 
     reply = call("GET", "/api/users/me", token=token, timeout=20)
     me = reply.json() if isinstance(reply.json(), dict) else {}
+    STATE["user_id"] = me.get("id") or ""
     expect_status("GET /api/users/me", reply, 200,
                   "id=%s" % str(me.get("id"))[:8])
 
@@ -786,11 +821,56 @@ def family_upload(token):
           reply.status == 200 and reply.body[:2] == b"\xff\xd8" and len(reply.body) > 2,
           reply.status, reply.seconds, "%d byte JPEG" % len(reply.body))
 
+    # ?size=original and ?size=fullsize are the "show me the real picture"
+    # sizes. Both must answer with the uploaded file byte for byte - a 1440px
+    # re-encode is both slower and worse - and both must be immutable because
+    # the URL names one fixed asset id. ?proxy=1 keeps the bytes on this origin
+    # so they can be hashed; without it the deployment's stream mode hands out
+    # a signed URL to the storage host instead.
+    wanted_sha = hashlib.sha256(data).hexdigest()
+    for size in ("original", "fullsize"):
+        reply = call("GET", "/api/assets/%s/thumbnail?size=%s&proxy=1"
+                     % (asset_id, size), token=token, timeout=120)
+        got_sha = hashlib.sha256(reply.body).hexdigest()
+        exact = reply.status == 200 and got_sha == wanted_sha
+        check("GET /api/assets/{id}/thumbnail?size=%s is the original's bytes" % size,
+              exact, reply.status, reply.seconds,
+              "sha256 %s" % ("matches the upload" if exact
+                             else "MISMATCH (%d bytes)" % len(reply.body)))
+        cache = reply.header("cache-control")
+        check("GET /api/assets/{id}/thumbnail?size=%s is immutable" % size,
+              cache == "private, max-age=31536000, immutable", reply.status,
+              reply.seconds, "cache-control=%s" % (cache or "absent"))
+
+    # The same URL without ?proxy= answers the way the deployment's stream mode
+    # says: either the bytes on this origin, or a 302 to the signed storage URL
+    # with no-store so a signed URL is never cached. Either is correct; a 500 or
+    # a re-encode is not.
+    reply = call("GET", "/api/assets/%s/thumbnail?size=original" % asset_id,
+                 token=token, timeout=120)
+    location = reply.header("location")
+    if reply.status == 302:
+        ok = bool(location) and reply.header("cache-control") == "no-store"
+        detail = "signed URL handed out, cache-control=no-store"
+    else:
+        ok = (reply.status == 200
+              and hashlib.sha256(reply.body).hexdigest() == wanted_sha)
+        detail = "served on this origin, %d bytes" % len(reply.body)
+    if not ok:
+        detail = reply.error or reply.text(80) or detail
+    check("GET /api/assets/{id}/thumbnail?size=original follows the stream mode",
+          ok, reply.status, reply.seconds, detail)
+
     reply = call("GET", "/api/assets/%s/original?proxy=1" % asset_id, token=token, timeout=120)
     same = hashlib.sha256(reply.body).hexdigest() == hashlib.sha256(data).hexdigest()
     check("GET /api/assets/{id}/original is byte-identical",
           reply.status == 200 and same, reply.status, reply.seconds,
           "sha256 %s" % ("matches the upload" if same else "MISMATCH"))
+
+    cache = reply.header("cache-control")
+    check("GET /api/assets/{id}/original is immutable",
+          cache == "private, max-age=31536000, immutable", reply.status,
+          reply.seconds, "cache-control=%s" % (cache or "absent"))
 
     reply = call("GET", "/api/assets/%s/original?proxy=1" % asset_id,
                  headers={"Range": "bytes=0-63"}, token=token, timeout=120)
@@ -825,6 +905,109 @@ def family_upload(token):
           "isTrashed=%s" % restored.get("isTrashed"))
 
     return asset_id
+
+
+# ---------------------------------------------------------------------------
+# Family 3b: the avatar a phone uploads and fetches back
+# ---------------------------------------------------------------------------
+
+def family_avatars(token):
+    """A HEIC selfie is a legitimate avatar, and the cache policy has to know
+    whether the URL names one image or "whatever is there now".
+
+    The scratch account starts and ends with no avatar: the upload replaces the
+    previous file, the delete removes the file and the path, and the finally
+    block removes whatever a failed run left behind.
+    """
+    section("3b. avatar upload: JPEG and HEIC, cache policy, delete")
+
+    uid = STATE.get("user_id") or ""
+    if not uid:
+        check("the avatar family needs the signed-in user id", False, "SKIP", 0.0,
+              "/api/users/me carried no id")
+        return
+
+    CREATED["profile_image"] = True
+
+    photo = unique_jpeg("avatar")
+    reply = post_avatar(token, "verify-avatar.jpg", photo, "image/jpeg")
+    created = reply.json() if isinstance(reply.json(), dict) else {}
+    check("POST /api/users/profile-image (JPEG) is 201",
+          reply.status == 201 and bool(created.get("profileImagePath")),
+          reply.status, reply.seconds,
+          "profileImagePath set" if created.get("profileImagePath")
+          else (reply.error or reply.text(80)))
+
+    reply = call("GET", "/api/users/%s/profile-image" % uid, token=token, timeout=60)
+    same = hashlib.sha256(reply.body).hexdigest() == hashlib.sha256(photo).hexdigest()
+    check("GET /api/users/{id}/profile-image is the uploaded JPEG",
+          reply.status == 200 and same, reply.status, reply.seconds,
+          "sha256 %s" % ("matches the upload" if same
+                         else "MISMATCH (%d bytes)" % len(reply.body)))
+    content_type = reply.header("content-type")
+    check("JPEG avatar is served as image/jpeg",
+          content_type.startswith("image/jpeg"), reply.status, reply.seconds,
+          "content-type=%s" % (content_type or "absent"))
+    cache = reply.header("cache-control")
+    check("unversioned avatar is cached for a day, not a year",
+          cache == "private, max-age=86400", reply.status, reply.seconds,
+          "cache-control=%s" % (cache or "absent"))
+
+    # A HEIC selfie is what a phone actually sends. It must replace the JPEG
+    # rather than being refused as an unsupported type, and the type it comes
+    # back as must be the type it is.
+    heic = synthetic_heic()
+    reply = post_avatar(token, "IMG_0001.HEIC", heic)
+    replaced = reply.json() if isinstance(reply.json(), dict) else {}
+    stored = str(replaced.get("profileImagePath") or "")
+    check("POST /api/users/profile-image (HEIC) is 201 and replaces the JPEG",
+          reply.status == 201 and stored.endswith(".heic"),
+          reply.status, reply.seconds,
+          "stored as .heic" if stored.endswith(".heic")
+          else (reply.error or reply.text(80) or "stored as %s" % (stored or "nothing")))
+
+    reply = call("GET", "/api/users/%s/profile-image" % uid, token=token, timeout=60)
+    same = reply.body == heic
+    check("GET /api/users/{id}/profile-image is the uploaded HEIC",
+          reply.status == 200 and same, reply.status, reply.seconds,
+          "%d bytes, %s" % (len(reply.body),
+                            "matches the upload" if same else "MISMATCH"))
+    content_type = reply.header("content-type")
+    check("HEIC avatar is served as image/heic", content_type == "image/heic",
+          reply.status, reply.seconds, "content-type=%s" % (content_type or "absent"))
+    cache = reply.header("cache-control")
+    check("unversioned HEIC avatar keeps the one-day window",
+          cache == "private, max-age=86400", reply.status, reply.seconds,
+          "cache-control=%s" % (cache or "absent"))
+
+    reply = call("GET", "/api/users/%s/profile-image?updatedAt=1" % uid,
+                 token=token, timeout=60)
+    cache = reply.header("cache-control")
+    check("versioned avatar URL is immutable",
+          reply.status == 200 and cache == "private, max-age=31536000, immutable",
+          reply.status, reply.seconds, "cache-control=%s" % (cache or "absent"))
+
+    reply = call("GET", "/api/users/me", token=token, timeout=25)
+    me = reply.json() if isinstance(reply.json(), dict) else {}
+    check("GET /api/users/me advertises the uploaded avatar",
+          bool(me.get("profileImagePath")), reply.status, reply.seconds,
+          "profileImagePath set" if me.get("profileImagePath") else "empty")
+
+    reply = call("DELETE", "/api/users/profile-image", token=token, timeout=25)
+    check("DELETE /api/users/profile-image is 204", reply.status == 204,
+          reply.status, reply.seconds,
+          "avatar removed" if reply.status == 204 else reply.text(80))
+    CREATED["profile_image"] = False
+
+    reply = call("GET", "/api/users/%s/profile-image" % uid, token=token, timeout=25)
+    check("deleted avatar answers 404", reply.status == 404, reply.status,
+          reply.seconds, "gone" if reply.status == 404 else reply.text(80))
+
+    reply = call("GET", "/api/users/me", token=token, timeout=25)
+    me = reply.json() if isinstance(reply.json(), dict) else {}
+    check("GET /api/users/me no longer advertises an avatar",
+          not me.get("profileImagePath"), reply.status, reply.seconds,
+          "profileImagePath empty" if not me.get("profileImagePath") else "still set")
 
 
 # ---------------------------------------------------------------------------
@@ -1426,6 +1609,17 @@ def cleanup():
     section("7. cleanup")
     token = STATE["token"]
 
+    # The avatar is the one thing a failed upload leaves behind: it is a file on
+    # disk plus a path on the user row, and the scratch account must end where it
+    # started. The family clears the flag itself when its delete succeeded.
+    if CREATED.get("profile_image"):
+        reply = call("DELETE", "/api/users/profile-image", token=token, timeout=25)
+        check("DELETE /api/users/profile-image (safety net)",
+              reply.status in (200, 204), reply.status, reply.seconds,
+              "no avatar left behind" if reply.status in (200, 204)
+              else reply.text(80))
+        CREATED["profile_image"] = False
+
     for memory_id in list(CREATED["memories"]):
         reply = call("DELETE", "/api/memories/%s" % memory_id, token=token, timeout=25)
         if reply.status in (200, 204):
@@ -1534,6 +1728,7 @@ def main():
 
     token = STATE["token"]
     primary = family_upload(token)
+    family_avatars(token)
     family_collections(token, primary)
     family_sync_search_live(token, primary)
     family_primary()
