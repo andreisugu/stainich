@@ -1,11 +1,14 @@
 package api
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/andreisugu/stainich/internal/store"
 )
@@ -62,15 +65,29 @@ type syncEnvelope struct {
 // sync into minutes of syscall and packet overhead.
 const syncFlushEvery = 64
 
+// syncBufferSize is the pooled buffer each stream batches its NDJSON lines into.
+// json.Encoder emits a line with one or more Write calls, and every one of them
+// reaches the ResponseWriter — and through it the gzip writer, the socket and
+// the TCP segment — on its own. 32 KiB holds roughly a hundred asset lines,
+// more than one flush cadence, so a flush leaves with a full buffer.
+const syncBufferSize = 32 << 10
+
+var syncBufferPool = sync.Pool{
+	New: func() any { return bufio.NewWriterSize(io.Discard, syncBufferSize) },
+}
+
 type syncStream struct {
 	enc    *json.Encoder
+	bw     *bufio.Writer
 	fl     http.Flusher
 	unsent int
 }
 
 func newSyncStream(w http.ResponseWriter) *syncStream {
+	bw := syncBufferPool.Get().(*bufio.Writer)
+	bw.Reset(w)
 	flusher, _ := w.(http.Flusher)
-	return &syncStream{enc: json.NewEncoder(w), fl: flusher}
+	return &syncStream{enc: json.NewEncoder(bw), bw: bw, fl: flusher}
 }
 
 func (s *syncStream) emit(entityType, updateID string, data any) error {
@@ -92,9 +109,27 @@ func (s *syncStream) emit(entityType, updateID string, data any) error {
 // the handler calls it once more before the stream ends.
 func (s *syncStream) flush() {
 	s.unsent = 0
+	if s.bw != nil {
+		// The encoder's bytes are still in the buffer until they are pushed to
+		// the ResponseWriter; flushing the transport without this writes nothing.
+		_ = s.bw.Flush()
+	}
 	if s.fl != nil {
 		s.fl.Flush()
 	}
+}
+
+// close flushes what is left and returns the buffer to the pool, so a stream of
+// any length reuses one allocation instead of one per response.
+func (s *syncStream) close() {
+	bw := s.bw
+	if bw == nil {
+		return
+	}
+	s.flush()
+	bw.Reset(io.Discard)
+	syncBufferPool.Put(bw)
+	s.bw = nil
 }
 
 // ---- Sync ack endpoints ----
@@ -253,6 +288,13 @@ func (h *Handler) handleSyncFullSync(w http.ResponseWriter, r *http.Request) {
 
 // ---- Sync stream ----
 
+// handleSyncStream streams the requested entity types as NDJSON.
+//
+// The request context is threaded into every stream helper and checked in every
+// loop. Walking a large library takes long enough that a client disconnect or a
+// shutdown signal lands in the middle of it: without the check the handler kept
+// encoding page after page to a socket nobody was reading, so SIGTERM could not
+// finish the stream before the shutdown deadline and the process was killed.
 func (h *Handler) handleSyncStream(w http.ResponseWriter, r *http.Request) {
 	auth := h.requireAuth(w, r)
 	if auth == nil {
@@ -263,6 +305,7 @@ func (h *Handler) handleSyncStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sess := auth.Session
+	ctx := r.Context()
 
 	var body struct {
 		Types []string `json:"types"`
@@ -297,6 +340,9 @@ func (h *Handler) handleSyncStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 	out := newSyncStream(w)
+	// Every return path, cancellation included, flushes what is buffered and
+	// hands the buffer back to the pool.
+	defer out.close()
 
 	if sess.IsPendingSync && !body.Reset {
 		// Force the client to drop its cache; it acks SyncResetV1 and re-requests.
@@ -317,50 +363,57 @@ func (h *Handler) handleSyncStream(w http.ResponseWriter, r *http.Request) {
 		if !wanted[reqType] {
 			continue
 		}
-		if err := h.streamSyncType(out, auth.User.ID, reqType, ackByType); err != nil {
-			// Client disconnected or the store failed; stop quietly.
+		// Between types as well as inside them: a request for twelve types must
+		// stop after the first one when the client is gone.
+		if err := ctx.Err(); err != nil {
+			return
+		}
+		if err := h.streamSyncType(ctx, out, auth.User.ID, reqType, ackByType); err != nil {
+			// Client disconnected, shutdown, or the store failed; stop quietly.
 			return
 		}
 	}
 
+	// Reaching here means the walk finished, so the client gets the completion
+	// line it acks. A cancelled stream deliberately does not.
 	_ = out.emit("SyncCompleteV1", store.NewUpdateID(), struct{}{})
 	out.flush()
 }
 
-func (h *Handler) streamSyncType(out *syncStream, ownerID, reqType string, acks map[string]string) error {
+func (h *Handler) streamSyncType(ctx context.Context, out *syncStream, ownerID, reqType string, acks map[string]string) error {
 	switch reqType {
 	case "AuthUsersV1":
-		return h.streamAuthUsers(out, ownerID, false, acks)
+		return h.streamAuthUsers(ctx, out, ownerID, false, acks)
 	case "AuthUsersV2":
-		return h.streamAuthUsers(out, ownerID, true, acks)
+		return h.streamAuthUsers(ctx, out, ownerID, true, acks)
 	case "UsersV1":
-		return h.streamUsers(out, acks)
+		return h.streamUsers(ctx, out, acks)
 	case "AssetsV2":
-		return h.streamAssets(out, ownerID, acks)
+		return h.streamAssets(ctx, out, ownerID, acks)
 	case "AssetExifsV1":
-		return h.streamAssetExifs(out, ownerID, acks)
+		return h.streamAssetExifs(ctx, out, ownerID, acks)
 	case "AlbumsV1":
-		return h.streamAlbums(out, ownerID, false, acks)
+		return h.streamAlbums(ctx, out, ownerID, false, acks)
 	case "AlbumsV2":
-		return h.streamAlbums(out, ownerID, true, acks)
+		return h.streamAlbums(ctx, out, ownerID, true, acks)
 	case "AlbumUsersV1":
-		return h.streamAlbumUsers(out, ownerID, acks)
+		return h.streamAlbumUsers(ctx, out, ownerID, acks)
 	case "AlbumToAssetsV1":
-		return h.streamAlbumToAssets(out, ownerID, acks)
+		return h.streamAlbumToAssets(ctx, out, ownerID, acks)
 	case "PeopleV1":
-		return h.streamPeople(out, ownerID, acks)
+		return h.streamPeople(ctx, out, ownerID, acks)
 	case "AssetFacesV2":
-		return h.streamAssetFaces(out, ownerID, "AssetFaceV2", acks)
+		return h.streamAssetFaces(ctx, out, ownerID, "AssetFaceV2", acks)
 	case "AssetFacesV3":
-		return h.streamAssetFaces(out, ownerID, "AssetFaceV3", acks)
+		return h.streamAssetFaces(ctx, out, ownerID, "AssetFaceV3", acks)
 	case "AssetMetadataV1":
-		return h.streamAssetMetadata(out, ownerID, acks)
+		return h.streamAssetMetadata(ctx, out, ownerID, acks)
 	case "MemoriesV1":
-		return h.streamMemories(out, ownerID, false, acks)
+		return h.streamMemories(ctx, out, ownerID, false, acks)
 	case "MemoriesV2":
-		return h.streamMemories(out, ownerID, true, acks)
+		return h.streamMemories(ctx, out, ownerID, true, acks)
 	case "MemoryToAssetsV1":
-		return h.streamMemoryAssets(out, ownerID, acks)
+		return h.streamMemoryAssets(ctx, out, ownerID, acks)
 	default:
 		// Deprecated or not-yet-modelled entity types (AssetsV1, partners,
 		// stacks, OCR, edits) stream cleanly with no items.
@@ -368,7 +421,7 @@ func (h *Handler) streamSyncType(out *syncStream, ownerID, reqType string, acks 
 	}
 }
 
-func (h *Handler) streamAuthUsers(out *syncStream, userID string, v2 bool, acks map[string]string) error {
+func (h *Handler) streamAuthUsers(ctx context.Context, out *syncStream, userID string, v2 bool, acks map[string]string) error {
 	entityType := "AuthUserV1"
 	if v2 {
 		entityType = "AuthUserV2"
@@ -378,6 +431,9 @@ func (h *Handler) streamAuthUsers(out *syncStream, userID string, v2 bool, acks 
 		return err
 	}
 	for i := range users {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		u := &users[i]
 		_, _, photoBytes, videoBytes, usageErr := h.st.GetUserUsage(u.ID)
 		if usageErr != nil {
@@ -409,14 +465,17 @@ func (h *Handler) streamAuthUsers(out *syncStream, userID string, v2 bool, acks 
 	return nil
 }
 
-func (h *Handler) streamUsers(out *syncStream, acks map[string]string) error {
+func (h *Handler) streamUsers(ctx context.Context, out *syncStream, acks map[string]string) error {
 	deletes, err := h.st.ListSyncDeletesAfter("", "UserDeleteV1", checkpointUpdateID(acks, "UserDeleteV1"))
 	if err != nil {
 		return err
 	}
 	for i := range deletes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		rec := &deletes[i]
-		if err := out.emit("UserDeleteV1", rec.UpdateID, map[string]any{"userId": rec.EntityID}); err != nil {
+		if err := out.emit("UserDeleteV1", rec.UpdateID, userDeleteV1DTO{UserID: rec.EntityID}); err != nil {
 			return err
 		}
 	}
@@ -425,6 +484,9 @@ func (h *Handler) streamUsers(out *syncStream, acks map[string]string) error {
 		return err
 	}
 	for i := range users {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		u := &users[i]
 		data := map[string]any{
 			"id":               u.ID,
@@ -442,25 +504,34 @@ func (h *Handler) streamUsers(out *syncStream, acks map[string]string) error {
 	return nil
 }
 
-func (h *Handler) streamAssets(out *syncStream, ownerID string, acks map[string]string) error {
+func (h *Handler) streamAssets(ctx context.Context, out *syncStream, ownerID string, acks map[string]string) error {
 	deletes, err := h.st.ListSyncDeletesAfter(ownerID, "AssetDeleteV1", checkpointUpdateID(acks, "AssetDeleteV1"))
 	if err != nil {
 		return err
 	}
 	for i := range deletes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		rec := &deletes[i]
-		if err := out.emit("AssetDeleteV1", rec.UpdateID, map[string]any{"assetId": rec.EntityID}); err != nil {
+		if err := out.emit("AssetDeleteV1", rec.UpdateID, assetDeleteV1DTO{AssetID: rec.EntityID}); err != nil {
 			return err
 		}
 	}
 
 	after := checkpointUpdateID(acks, "AssetV2")
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		page, err := h.st.ListAssetsAfter(ownerID, after, syncPageSize)
 		if err != nil {
 			return err
 		}
 		for i := range page {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			a := &page[i]
 			if err := out.emit("AssetV2", a.UpdateID, syncAssetV2Data(a)); err != nil {
 				return err
@@ -473,14 +544,20 @@ func (h *Handler) streamAssets(out *syncStream, ownerID string, acks map[string]
 	}
 }
 
-func (h *Handler) streamAssetExifs(out *syncStream, ownerID string, acks map[string]string) error {
+func (h *Handler) streamAssetExifs(ctx context.Context, out *syncStream, ownerID string, acks map[string]string) error {
 	after := checkpointUpdateID(acks, "AssetExifV1")
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		page, err := h.st.ListAssetExifsAfter(ownerID, after, syncPageSize)
 		if err != nil {
 			return err
 		}
 		for i := range page {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			ex := &page[i]
 			if err := out.emit("AssetExifV1", ex.UpdateID, syncAssetExifV1Data(ex)); err != nil {
 				return err
@@ -493,14 +570,17 @@ func (h *Handler) streamAssetExifs(out *syncStream, ownerID string, acks map[str
 	}
 }
 
-func (h *Handler) streamAlbums(out *syncStream, userID string, v2 bool, acks map[string]string) error {
+func (h *Handler) streamAlbums(ctx context.Context, out *syncStream, userID string, v2 bool, acks map[string]string) error {
 	deletes, err := h.st.ListSyncDeletesAfter(userID, "AlbumDeleteV1", checkpointUpdateID(acks, "AlbumDeleteV1"))
 	if err != nil {
 		return err
 	}
 	for i := range deletes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		rec := &deletes[i]
-		if err := out.emit("AlbumDeleteV1", rec.UpdateID, map[string]any{"albumId": rec.EntityID}); err != nil {
+		if err := out.emit("AlbumDeleteV1", rec.UpdateID, albumDeleteV1DTO{AlbumID: rec.EntityID}); err != nil {
 			return err
 		}
 	}
@@ -514,19 +594,15 @@ func (h *Handler) streamAlbums(out *syncStream, userID string, v2 bool, acks map
 		return err
 	}
 	for i := range albums {
-		al := &albums[i]
-		data := map[string]any{
-			"id":                al.ID,
-			"name":              al.Name,
-			"description":       al.Description,
-			"createdAt":         isoTime(al.CreatedAt),
-			"updatedAt":         isoTime(al.UpdatedAt),
-			"thumbnailAssetId":  al.ThumbnailAssetID,
-			"isActivityEnabled": al.IsActivityEnabled,
-			"order":             syncAlbumOrder(al.Order),
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if !v2 {
-			data["ownerId"] = al.OwnerID
+		al := &albums[i]
+		var data any
+		if v2 {
+			data = syncAlbumV2Data(al)
+		} else {
+			data = syncAlbumV1Data(al)
 		}
 		if err := out.emit(entityType, al.UpdateID, data); err != nil {
 			return err
@@ -535,14 +611,17 @@ func (h *Handler) streamAlbums(out *syncStream, userID string, v2 bool, acks map
 	return nil
 }
 
-func (h *Handler) streamAlbumUsers(out *syncStream, userID string, acks map[string]string) error {
+func (h *Handler) streamAlbumUsers(ctx context.Context, out *syncStream, userID string, acks map[string]string) error {
 	deletes, err := h.st.ListSyncDeletesAfter(userID, "AlbumUserDeleteV1", checkpointUpdateID(acks, "AlbumUserDeleteV1"))
 	if err != nil {
 		return err
 	}
 	for i := range deletes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		rec := &deletes[i]
-		data := map[string]any{"albumId": rec.ParentID, "userId": rec.EntityID}
+		data := albumUserDeleteV1DTO{AlbumID: rec.ParentID, UserID: rec.EntityID}
 		if err := out.emit("AlbumUserDeleteV1", rec.UpdateID, data); err != nil {
 			return err
 		}
@@ -553,11 +632,14 @@ func (h *Handler) streamAlbumUsers(out *syncStream, userID string, acks map[stri
 		return err
 	}
 	for i := range members {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		au := &members[i]
-		data := map[string]any{
-			"albumId": au.AlbumID,
-			"userId":  au.UserID,
-			"role":    au.Role,
+		data := albumUserV1DTO{
+			AlbumID: au.AlbumID,
+			UserID:  au.UserID,
+			Role:    au.Role,
 		}
 		if err := out.emit("AlbumUserV1", au.UpdateID, data); err != nil {
 			return err
@@ -566,14 +648,17 @@ func (h *Handler) streamAlbumUsers(out *syncStream, userID string, acks map[stri
 	return nil
 }
 
-func (h *Handler) streamAlbumToAssets(out *syncStream, userID string, acks map[string]string) error {
+func (h *Handler) streamAlbumToAssets(ctx context.Context, out *syncStream, userID string, acks map[string]string) error {
 	deletes, err := h.st.ListSyncDeletesAfter(userID, "AlbumToAssetDeleteV1", checkpointUpdateID(acks, "AlbumToAssetDeleteV1"))
 	if err != nil {
 		return err
 	}
 	for i := range deletes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		rec := &deletes[i]
-		data := map[string]any{"albumId": rec.ParentID, "assetId": rec.EntityID}
+		data := albumToAssetDeleteV1DTO{AlbumID: rec.ParentID, AssetID: rec.EntityID}
 		if err := out.emit("AlbumToAssetDeleteV1", rec.UpdateID, data); err != nil {
 			return err
 		}
@@ -581,13 +666,19 @@ func (h *Handler) streamAlbumToAssets(out *syncStream, userID string, acks map[s
 
 	after := checkpointUpdateID(acks, "AlbumToAssetV1")
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		page, err := h.st.ListAlbumAssetsAfter(userID, after, syncPageSize)
 		if err != nil {
 			return err
 		}
 		for i := range page {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			aa := &page[i]
-			data := map[string]any{"albumId": aa.AlbumID, "assetId": aa.AssetID}
+			data := albumToAssetV1DTO{AlbumID: aa.AlbumID, AssetID: aa.AssetID}
 			if err := out.emit("AlbumToAssetV1", aa.UpdateID, data); err != nil {
 				return err
 			}
@@ -599,14 +690,17 @@ func (h *Handler) streamAlbumToAssets(out *syncStream, userID string, acks map[s
 	}
 }
 
-func (h *Handler) streamPeople(out *syncStream, ownerID string, acks map[string]string) error {
+func (h *Handler) streamPeople(ctx context.Context, out *syncStream, ownerID string, acks map[string]string) error {
 	deletes, err := h.st.ListSyncDeletesAfter(ownerID, "PersonDeleteV1", checkpointUpdateID(acks, "PersonDeleteV1"))
 	if err != nil {
 		return err
 	}
 	for i := range deletes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		rec := &deletes[i]
-		if err := out.emit("PersonDeleteV1", rec.UpdateID, map[string]any{"personId": rec.EntityID}); err != nil {
+		if err := out.emit("PersonDeleteV1", rec.UpdateID, personDeleteV1DTO{PersonID: rec.EntityID}); err != nil {
 			return err
 		}
 	}
@@ -616,45 +710,45 @@ func (h *Handler) streamPeople(out *syncStream, ownerID string, acks map[string]
 		return err
 	}
 	for i := range people {
-		p := &people[i]
-		data := map[string]any{
-			"id":          p.ID,
-			"createdAt":   isoTime(p.CreatedAt),
-			"updatedAt":   isoTime(p.UpdatedAt),
-			"ownerId":     p.OwnerID,
-			"name":        p.Name,
-			"birthDate":   isoTimePtr(p.BirthDate),
-			"isHidden":    p.IsHidden,
-			"isFavorite":  p.IsFavorite,
-			"color":       strOrNil(p.Color),
-			"faceAssetId": p.FaceAssetID,
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if err := out.emit("PersonV1", p.UpdateID, data); err != nil {
+		p := &people[i]
+		if err := out.emit("PersonV1", p.UpdateID, syncPersonV1Data(p)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (h *Handler) streamAssetFaces(out *syncStream, ownerID, entityType string, acks map[string]string) error {
+func (h *Handler) streamAssetFaces(ctx context.Context, out *syncStream, ownerID, entityType string, acks map[string]string) error {
 	deletes, err := h.st.ListSyncDeletesAfter(ownerID, "AssetFaceDeleteV1", checkpointUpdateID(acks, "AssetFaceDeleteV1"))
 	if err != nil {
 		return err
 	}
 	for i := range deletes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		rec := &deletes[i]
-		if err := out.emit("AssetFaceDeleteV1", rec.UpdateID, map[string]any{"assetFaceId": rec.EntityID}); err != nil {
+		if err := out.emit("AssetFaceDeleteV1", rec.UpdateID, assetFaceDeleteV1DTO{AssetFaceID: rec.EntityID}); err != nil {
 			return err
 		}
 	}
 
 	after := checkpointUpdateID(acks, entityType)
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		page, err := h.st.ListAssetFacesAfter(ownerID, after, syncPageSize)
 		if err != nil {
 			return err
 		}
 		for i := range page {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			f := &page[i]
 			if err := out.emit(entityType, f.UpdateID, syncAssetFaceData(f)); err != nil {
 				return err
@@ -665,6 +759,356 @@ func (h *Handler) streamAssetFaces(out *syncStream, ownerID, entityType string, 
 		}
 		after = page[len(page)-1].UpdateID
 	}
+}
+
+// streamAssetMetadata sends the key-value pairs the app attaches to assets,
+// followed by the tombstones for pairs that were removed.
+func (h *Handler) streamAssetMetadata(ctx context.Context, out *syncStream, ownerID string, acks map[string]string) error {
+	deletes, err := h.st.ListSyncDeletesAfter(ownerID, "AssetMetadataDeleteV1",
+		checkpointUpdateID(acks, "AssetMetadataDeleteV1"))
+	if err != nil {
+		return err
+	}
+	for i := range deletes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rec := &deletes[i]
+		if err := out.emit("AssetMetadataDeleteV1", rec.UpdateID, assetMetadataDeleteV1DTO{
+			AssetID: rec.EntityID,
+			Key:     rec.ParentID,
+		}); err != nil {
+			return err
+		}
+	}
+	after := checkpointUpdateID(acks, "AssetMetadataV1")
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		page, err := h.st.ListAssetMetadataAfter(ownerID, after, syncPageSize)
+		if err != nil {
+			return err
+		}
+		for i := range page {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			item := &page[i]
+			if err := out.emit("AssetMetadataV1", item.UpdateID, assetMetadataV1DTO{
+				AssetID: item.AssetID,
+				Key:     item.Key,
+				Value:   item.Value,
+			}); err != nil {
+				return err
+			}
+		}
+		if len(page) < syncPageSize {
+			return nil
+		}
+		after = page[len(page)-1].UpdateID
+	}
+}
+
+// streamMemories sends stored memories. Deletes ride on the V1 type only, so a
+// client asking for V1 and V2 does not receive each tombstone twice.
+func (h *Handler) streamMemories(ctx context.Context, out *syncStream, ownerID string, v2 bool, acks map[string]string) error {
+	entityType := "MemoryV1"
+	streamType := "MemoriesV1"
+	if v2 {
+		entityType = "MemoryV2"
+		streamType = "MemoriesV2"
+	}
+	if !v2 {
+		deletes, err := h.st.ListSyncDeletesAfter(ownerID, "MemoryDeleteV1",
+			checkpointUpdateID(acks, "MemoryDeleteV1"))
+		if err != nil {
+			return err
+		}
+		for i := range deletes {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			rec := &deletes[i]
+			if err := out.emit("MemoryDeleteV1", rec.UpdateID, memoryDeleteV1DTO{MemoryID: rec.EntityID}); err != nil {
+				return err
+			}
+		}
+	}
+	after := checkpointUpdateID(acks, entityType)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		page, err := h.st.ListMemoriesAfter(ownerID, after, syncPageSize)
+		if err != nil {
+			return err
+		}
+		for i := range page {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			memory := &page[i]
+			if err := out.emit(streamType, memory.UpdateID, syncMemoryV1Data(memory)); err != nil {
+				return err
+			}
+		}
+		if len(page) < syncPageSize {
+			return nil
+		}
+		after = page[len(page)-1].UpdateID
+	}
+}
+
+// streamMemoryAssets sends the memory-to-asset links, both versions sharing one
+// shape because the app reads the same two ids from either.
+func (h *Handler) streamMemoryAssets(ctx context.Context, out *syncStream, ownerID string, acks map[string]string) error {
+	after := checkpointUpdateID(acks, "MemoryToAssetsV1")
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		page, err := h.st.ListMemoryAssetsAfter(ownerID, after, syncPageSize)
+		if err != nil {
+			return err
+		}
+		for i := range page {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			link := &page[i]
+			if err := out.emit("MemoryToAssetsV1", link.UpdateID, memoryToAssetV1DTO{
+				MemoryID: link.MemoryID,
+				AssetID:  link.AssetID,
+			}); err != nil {
+				return err
+			}
+		}
+		if len(page) < syncPageSize {
+			return nil
+		}
+		after = page[len(page)-1].UpdateID
+	}
+}
+
+// ---- Sync line DTOs ----
+//
+// The entity shapes below are structs, not map[string]any literals, for the
+// same reason as assetV2DTO: one line is rendered per entity, and a map costs an
+// allocation per key plus the encoder's reflection over interface values, on a
+// stream that runs to hundreds of thousands of lines. Nullable fields are
+// pointers WITHOUT omitempty so they stay present as an explicit null, which is
+// what the Immich conformance test asserts.
+
+// personV1DTO is one PersonV1 sync line.
+type personV1DTO struct {
+	ID          string  `json:"id"`
+	CreatedAt   string  `json:"createdAt"`
+	UpdatedAt   string  `json:"updatedAt"`
+	OwnerID     string  `json:"ownerId"`
+	Name        string  `json:"name"`
+	BirthDate   *string `json:"birthDate"`
+	IsHidden    bool    `json:"isHidden"`
+	IsFavorite  bool    `json:"isFavorite"`
+	Color       *string `json:"color"`
+	FaceAssetID *string `json:"faceAssetId"`
+}
+
+func syncPersonV1Data(p *store.Person) personV1DTO {
+	return personV1DTO{
+		ID:          p.ID,
+		CreatedAt:   isoTime(p.CreatedAt),
+		UpdatedAt:   isoTime(p.UpdatedAt),
+		OwnerID:     p.OwnerID,
+		Name:        p.Name,
+		BirthDate:   isoTimePtr(p.BirthDate),
+		IsHidden:    p.IsHidden,
+		IsFavorite:  p.IsFavorite,
+		Color:       strOrNil(p.Color),
+		FaceAssetID: p.FaceAssetID,
+	}
+}
+
+// albumV1DTO is one AlbumV1 sync line: the V2 shape plus ownerId.
+type albumV1DTO struct {
+	ID                string  `json:"id"`
+	Name              string  `json:"name"`
+	Description       string  `json:"description"`
+	CreatedAt         string  `json:"createdAt"`
+	UpdatedAt         string  `json:"updatedAt"`
+	ThumbnailAssetID  *string `json:"thumbnailAssetId"`
+	IsActivityEnabled bool    `json:"isActivityEnabled"`
+	Order             string  `json:"order"`
+	OwnerID           string  `json:"ownerId"`
+}
+
+// albumV2DTO is one AlbumV2 sync line.
+type albumV2DTO struct {
+	ID                string  `json:"id"`
+	Name              string  `json:"name"`
+	Description       string  `json:"description"`
+	CreatedAt         string  `json:"createdAt"`
+	UpdatedAt         string  `json:"updatedAt"`
+	ThumbnailAssetID  *string `json:"thumbnailAssetId"`
+	IsActivityEnabled bool    `json:"isActivityEnabled"`
+	Order             string  `json:"order"`
+}
+
+func syncAlbumV1Data(al *store.Album) albumV1DTO {
+	return albumV1DTO{
+		ID:                al.ID,
+		Name:              al.Name,
+		Description:       al.Description,
+		CreatedAt:         isoTime(al.CreatedAt),
+		UpdatedAt:         isoTime(al.UpdatedAt),
+		ThumbnailAssetID:  al.ThumbnailAssetID,
+		IsActivityEnabled: al.IsActivityEnabled,
+		Order:             syncAlbumOrder(al.Order),
+		OwnerID:           al.OwnerID,
+	}
+}
+
+func syncAlbumV2Data(al *store.Album) albumV2DTO {
+	return albumV2DTO{
+		ID:                al.ID,
+		Name:              al.Name,
+		Description:       al.Description,
+		CreatedAt:         isoTime(al.CreatedAt),
+		UpdatedAt:         isoTime(al.UpdatedAt),
+		ThumbnailAssetID:  al.ThumbnailAssetID,
+		IsActivityEnabled: al.IsActivityEnabled,
+		Order:             syncAlbumOrder(al.Order),
+	}
+}
+
+// albumUserV1DTO is one album membership line.
+type albumUserV1DTO struct {
+	AlbumID string `json:"albumId"`
+	UserID  string `json:"userId"`
+	Role    string `json:"role"`
+}
+
+// albumToAssetV1DTO is one album-to-asset link line.
+type albumToAssetV1DTO struct {
+	AlbumID string `json:"albumId"`
+	AssetID string `json:"assetId"`
+}
+
+// assetMetadataV1DTO is one key-value pair attached to an asset. Value stays a
+// raw message because the app stores arbitrary JSON there.
+type assetMetadataV1DTO struct {
+	AssetID string          `json:"assetId"`
+	Key     string          `json:"key"`
+	Value   json.RawMessage `json:"value"`
+}
+
+// memoryV1DTO is one memory line; MemoriesV2 shares the shape.
+type memoryV1DTO struct {
+	ID        string          `json:"id"`
+	OwnerID   string          `json:"ownerId"`
+	Type      string          `json:"type"`
+	Data      json.RawMessage `json:"data"`
+	MemoryAt  string          `json:"memoryAt"`
+	SeenAt    *string         `json:"seenAt"`
+	ShowAt    *string         `json:"showAt"`
+	HideAt    *string         `json:"hideAt"`
+	IsSaved   bool            `json:"isSaved"`
+	CreatedAt string          `json:"createdAt"`
+	UpdatedAt string          `json:"updatedAt"`
+}
+
+func syncMemoryV1Data(m *store.Memory) memoryV1DTO {
+	return memoryV1DTO{
+		ID:        m.ID,
+		OwnerID:   m.OwnerID,
+		Type:      m.Type,
+		Data:      m.Data,
+		MemoryAt:  isoTime(m.MemoryAt),
+		SeenAt:    isoTimePtr(m.SeenAt),
+		ShowAt:    isoTimePtr(m.ShowAt),
+		HideAt:    isoTimePtr(m.HideAt),
+		IsSaved:   m.IsSaved,
+		CreatedAt: isoTime(m.CreatedAt),
+		UpdatedAt: isoTime(m.UpdatedAt),
+	}
+}
+
+// memoryToAssetV1DTO is one memory-to-asset link line.
+type memoryToAssetV1DTO struct {
+	MemoryID string `json:"memoryId"`
+	AssetID  string `json:"assetId"`
+}
+
+// The tombstones. Each names only the ids the client needs to drop from its
+// cache, so they are the cheapest lines on the wire and the most numerous after
+// a bulk delete.
+
+type userDeleteV1DTO struct {
+	UserID string `json:"userId"`
+}
+
+type assetDeleteV1DTO struct {
+	AssetID string `json:"assetId"`
+}
+
+type albumDeleteV1DTO struct {
+	AlbumID string `json:"albumId"`
+}
+
+type albumUserDeleteV1DTO struct {
+	AlbumID string `json:"albumId"`
+	UserID  string `json:"userId"`
+}
+
+type albumToAssetDeleteV1DTO struct {
+	AlbumID string `json:"albumId"`
+	AssetID string `json:"assetId"`
+}
+
+type personDeleteV1DTO struct {
+	PersonID string `json:"personId"`
+}
+
+type assetFaceDeleteV1DTO struct {
+	AssetFaceID string `json:"assetFaceId"`
+}
+
+type assetMetadataDeleteV1DTO struct {
+	AssetID string `json:"assetId"`
+	Key     string `json:"key"`
+}
+
+type memoryDeleteV1DTO struct {
+	MemoryID string `json:"memoryId"`
+}
+
+func syncAlbumOrder(order string) string {
+	if order == "asc" {
+		return "asc"
+	}
+	return "desc"
+}
+
+// checkpointUpdateID extracts the updateId from a stored "<Type>|<updateId>"
+// ack, returning "" when the type has no usable checkpoint.
+func checkpointUpdateID(acks map[string]string, entityType string) string {
+	ack := strings.TrimSpace(acks[entityType])
+	if ack == "" {
+		return ""
+	}
+	i := strings.IndexByte(ack, '|')
+	if i < 0 || i+1 >= len(ack) {
+		return ""
+	}
+	rest := ack[i+1:]
+	if j := strings.IndexByte(rest, '|'); j >= 0 {
+		rest = rest[:j]
+	}
+	switch rest {
+	case "", "complete", "reset":
+		return ""
+	}
+	return rest
 }
 
 // ---- DTO builders ----
@@ -817,154 +1261,5 @@ func syncAssetFaceData(f *store.AssetFace) assetFaceDTO {
 		SourceType:    f.SourceType,
 		DeletedAt:     isoTimePtr(f.DeletedAt),
 		IsVisible:     f.IsVisible,
-	}
-}
-
-func syncAlbumOrder(order string) string {
-	if order == "asc" {
-		return "asc"
-	}
-	return "desc"
-}
-
-// checkpointUpdateID extracts the updateId from a stored "<Type>|<updateId>"
-// ack, returning "" when the type has no usable checkpoint.
-func checkpointUpdateID(acks map[string]string, entityType string) string {
-	ack := strings.TrimSpace(acks[entityType])
-	if ack == "" {
-		return ""
-	}
-	i := strings.IndexByte(ack, '|')
-	if i < 0 || i+1 >= len(ack) {
-		return ""
-	}
-	rest := ack[i+1:]
-	if j := strings.IndexByte(rest, '|'); j >= 0 {
-		rest = rest[:j]
-	}
-	switch rest {
-	case "", "complete", "reset":
-		return ""
-	}
-	return rest
-}
-
-// streamAssetMetadata sends the key-value pairs the app attaches to assets,
-// followed by the tombstones for pairs that were removed.
-func (h *Handler) streamAssetMetadata(out *syncStream, ownerID string, acks map[string]string) error {
-	deletes, err := h.st.ListSyncDeletesAfter(ownerID, "AssetMetadataDeleteV1",
-		checkpointUpdateID(acks, "AssetMetadataDeleteV1"))
-	if err != nil {
-		return err
-	}
-	for i := range deletes {
-		rec := &deletes[i]
-		if err := out.emit("AssetMetadataDeleteV1", rec.UpdateID, map[string]any{
-			"assetId": rec.EntityID,
-			"key":     rec.ParentID,
-		}); err != nil {
-			return err
-		}
-	}
-	after := checkpointUpdateID(acks, "AssetMetadataV1")
-	for {
-		page, err := h.st.ListAssetMetadataAfter(ownerID, after, syncPageSize)
-		if err != nil {
-			return err
-		}
-		for i := range page {
-			item := &page[i]
-			if err := out.emit("AssetMetadataV1", item.UpdateID, map[string]any{
-				"assetId": item.AssetID,
-				"key":     item.Key,
-				"value":   item.Value,
-			}); err != nil {
-				return err
-			}
-		}
-		if len(page) < syncPageSize {
-			return nil
-		}
-		after = page[len(page)-1].UpdateID
-	}
-}
-
-// streamMemories sends stored memories. Deletes ride on the V1 type only, so a
-// client asking for V1 and V2 does not receive each tombstone twice.
-func (h *Handler) streamMemories(out *syncStream, ownerID string, v2 bool, acks map[string]string) error {
-	entityType := "MemoryV1"
-	streamType := "MemoriesV1"
-	if v2 {
-		entityType = "MemoryV2"
-		streamType = "MemoriesV2"
-	}
-	if !v2 {
-		deletes, err := h.st.ListSyncDeletesAfter(ownerID, "MemoryDeleteV1",
-			checkpointUpdateID(acks, "MemoryDeleteV1"))
-		if err != nil {
-			return err
-		}
-		for i := range deletes {
-			rec := &deletes[i]
-			if err := out.emit("MemoryDeleteV1", rec.UpdateID, map[string]any{
-				"memoryId": rec.EntityID,
-			}); err != nil {
-				return err
-			}
-		}
-	}
-	after := checkpointUpdateID(acks, entityType)
-	for {
-		page, err := h.st.ListMemoriesAfter(ownerID, after, syncPageSize)
-		if err != nil {
-			return err
-		}
-		for i := range page {
-			memory := &page[i]
-			if err := out.emit(streamType, memory.UpdateID, map[string]any{
-				"id":        memory.ID,
-				"ownerId":   memory.OwnerID,
-				"type":      memory.Type,
-				"data":      memory.Data,
-				"memoryAt":  isoTime(memory.MemoryAt),
-				"seenAt":    isoTimePtr(memory.SeenAt),
-				"showAt":    isoTimePtr(memory.ShowAt),
-				"hideAt":    isoTimePtr(memory.HideAt),
-				"isSaved":   memory.IsSaved,
-				"createdAt": isoTime(memory.CreatedAt),
-				"updatedAt": isoTime(memory.UpdatedAt),
-			}); err != nil {
-				return err
-			}
-		}
-		if len(page) < syncPageSize {
-			return nil
-		}
-		after = page[len(page)-1].UpdateID
-	}
-}
-
-// streamMemoryAssets sends the memory-to-asset links, both versions sharing one
-// shape because the app reads the same two ids from either.
-func (h *Handler) streamMemoryAssets(out *syncStream, ownerID string, acks map[string]string) error {
-	after := checkpointUpdateID(acks, "MemoryToAssetsV1")
-	for {
-		page, err := h.st.ListMemoryAssetsAfter(ownerID, after, syncPageSize)
-		if err != nil {
-			return err
-		}
-		for i := range page {
-			link := &page[i]
-			if err := out.emit("MemoryToAssetsV1", link.UpdateID, map[string]any{
-				"memoryId": link.MemoryID,
-				"assetId":  link.AssetID,
-			}); err != nil {
-				return err
-			}
-		}
-		if len(page) < syncPageSize {
-			return nil
-		}
-		after = page[len(page)-1].UpdateID
 	}
 }

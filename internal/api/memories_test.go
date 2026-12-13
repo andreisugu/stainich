@@ -5,6 +5,7 @@ package api
 // covers the memories the app actually stores.
 
 import (
+	"fmt"
 	"net/http"
 	"testing"
 )
@@ -118,4 +119,83 @@ func TestMemoryWriteEndpoints(t *testing.T) {
 	// ---- authentication --------------------------------------------------
 	resp, _ = w5DoJSON(t, http.MethodGet, srv.URL+"/api/memories/statistics", "", nil, nil)
 	w5RequireStatus(t, "unauthenticated statistics", resp, http.StatusUnauthorized)
+}
+
+// TestMemoryAssetsBatchOneQuery keeps a memory's asset list at a fixed number of
+// statements as the memory grows. The DTO used to call GetAsset per asset, which
+// cost a row query plus an exif query each: a birthday memory holding a whole
+// party issued hundreds of statements to render one entry of the list.
+func TestMemoryAssetsBatchOneQuery(t *testing.T) {
+	log := installQueryCounter(t)
+	fx := newHardeningServer(t)
+	warmCaller(t, fx)
+
+	upload := func(seed int) string {
+		t.Helper()
+		return w5UploadAsset(t, fx.srv.URL, fx.token, fmt.Sprintf("memory-batch-%d.jpg", seed), uint8(seed*7+3))
+	}
+	create := func(name string, assetIDs []string) string {
+		t.Helper()
+		resp, body := w5DoJSON(t, http.MethodPost, fx.srv.URL+"/api/memories", fx.token, map[string]any{
+			"type":     "ON_THIS_DAY",
+			"data":     map[string]any{"year": 2018},
+			"memoryAt": "2018-07-04T00:00:00.000Z",
+			"assetIds": assetIDs,
+		}, nil)
+		w5RequireStatus(t, "create "+name, resp, http.StatusCreated)
+		dto := w5DecodeMap(t, body)
+		if rendered, _ := dto["assets"].([]any); len(rendered) != len(assetIDs) {
+			t.Fatalf("%s rendered %d assets, want %d", name, len(rendered), len(assetIDs))
+		}
+		return w5StringField(t, dto, "id")
+	}
+	measure := func(memoryID string, want []string) (assetStatements, exifStatements int) {
+		t.Helper()
+		log.reset()
+		resp, body := w5Do(t, http.MethodGet, fx.srv.URL+"/api/memories/"+memoryID, fx.token, nil, nil)
+		w5RequireStatus(t, "get memory", resp, http.StatusOK)
+		dto := w5DecodeMap(t, body)
+		assets, _ := dto["assets"].([]any)
+		if len(assets) != len(want) {
+			t.Fatalf("memory %s rendered %d assets, want %d", memoryID, len(assets), len(want))
+		}
+		seen := make(map[string]bool, len(assets))
+		for _, raw := range assets {
+			row, _ := raw.(map[string]any)
+			id, _ := row["id"].(string)
+			if id == "" {
+				t.Fatalf("memory asset is not an asset: %#v", row)
+			}
+			if _, ok := row["originalFileName"]; !ok {
+				t.Fatalf("memory asset %s is not rendered as an asset: %#v", id, row)
+			}
+			seen[id] = true
+		}
+		for _, id := range want {
+			if !seen[id] {
+				t.Fatalf("memory %s dropped asset %s", memoryID, id)
+			}
+		}
+		queries := log.statements()
+		return countStatements(queries, "FROM assets a"), countStatements(queries, "asset_exif")
+	}
+
+	small := []string{upload(1), upload(2)}
+	large := make([]string, 0, 6)
+	for i := 3; i < 9; i++ {
+		large = append(large, upload(i))
+	}
+	smallID := create("small memory", small)
+	largeID := create("large memory", large)
+
+	smallAssets, smallExif := measure(smallID, small)
+	largeAssets, largeExif := measure(largeID, large)
+
+	if smallAssets != 1 || smallExif != 1 {
+		t.Fatalf("a two-asset memory issued %d asset and %d exif statements, want 1 and 1", smallAssets, smallExif)
+	}
+	if smallAssets != largeAssets || smallExif != largeExif {
+		t.Fatalf("six assets cost %d asset and %d exif statements, two cost %d and %d: the read is not batched",
+			largeAssets, largeExif, smallAssets, smallExif)
+	}
 }

@@ -16,22 +16,31 @@ func (h *Handler) w5AlbumByID(id string, includeAssets bool, auth *AuthContext) 
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	// Only the cover's visibility is read here, and GetAsset also fetches the
+	// exif row this check never looks at.
 	if album.ThumbnailAssetID != nil && *album.ThumbnailAssetID != "" {
-		if cover, coverErr := h.st.GetAsset(*album.ThumbnailAssetID); coverErr == nil && cover.Visibility == "locked" {
+		if cover, coverErr := h.st.GetAssetForThumb(*album.ThumbnailAssetID); coverErr == nil && cover.Visibility == "locked" {
 			album.ThumbnailAssetID = nil
 		}
 	}
-	owner, err := h.st.GetUserByID(album.OwnerID)
-	if err != nil {
-		owner = nil
+	// One batched read for the owner and every member. The per-user loop cost a
+	// statement per row, which a shared album with a dozen members paid on every
+	// open of the album.
+	userIDs := make([]string, 0, len(users)+1)
+	userIDs = append(userIDs, album.OwnerID)
+	for _, member := range users {
+		userIDs = append(userIDs, member.UserID)
 	}
+	resolved, err := h.st.UsersByIDs(userIDs)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	// A user that no longer exists stays absent, which is what the per-id loop
+	// produced by skipping its error; albumToDTO renders the album without them.
+	owner := resolved[album.OwnerID]
 	userMap := make(map[string]*store.User, len(users))
 	for _, member := range users {
-		if _, seen := userMap[member.UserID]; seen {
-			continue
-		}
-		user, err := h.st.GetUserByID(member.UserID)
-		if err == nil {
+		if user, ok := resolved[member.UserID]; ok {
 			userMap[member.UserID] = user
 		}
 	}

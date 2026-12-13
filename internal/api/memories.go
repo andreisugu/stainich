@@ -36,13 +36,25 @@ type w5MemoryAssetsRequest struct {
 }
 
 func (h *Handler) w5MemoryDTO(m *store.Memory, auth *AuthContext) map[string]any {
+	// One batched read for every asset of the memory. The per-id loop cost two
+	// statements per asset — the row and its exif — and a birthday memory of a
+	// whole party holds dozens, so the list endpoint issued hundreds of queries
+	// to render one page of memories.
 	assets := make([]map[string]any, 0, len(m.AssetIDs))
-	for _, assetID := range m.AssetIDs {
-		asset, err := h.st.GetAsset(assetID)
-		if err != nil {
-			continue
+	if len(m.AssetIDs) > 0 {
+		if loaded, err := h.st.AssetsByIDs(m.OwnerID, m.AssetIDs); err == nil {
+			byID := make(map[string]*store.Asset, len(loaded))
+			for i := range loaded {
+				byID[loaded[i].ID] = &loaded[i]
+			}
+			// The memory keeps the order it was created with, and an asset that
+			// was deleted or never belonged to the owner is simply absent.
+			for _, assetID := range m.AssetIDs {
+				if asset, ok := byID[assetID]; ok {
+					assets = append(assets, assetToDTO(asset, auth))
+				}
+			}
 		}
-		assets = append(assets, assetToDTO(asset, auth))
 	}
 	return map[string]any{
 		"id":        m.ID,

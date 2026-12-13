@@ -21,6 +21,7 @@ func (f *flushCounter) Flush() { f.flushes++ }
 func TestSyncStreamCoalescesFlushes(t *testing.T) {
 	rec := &flushCounter{ResponseWriter: httptest.NewRecorder()}
 	out := newSyncStream(rec)
+	defer out.close()
 	for i := 0; i < 1000; i++ {
 		if err := out.emit("AssetV2", strconv.Itoa(i), map[string]any{"id": i}); err != nil {
 			t.Fatalf("emit: %v", err)

@@ -1064,8 +1064,13 @@ type videoFailureCache struct {
 }
 
 const (
-	videoFailureCacheMaxEntries = 1024
-	videoFailureCacheTTL        = time.Hour
+	// Live logs showed the same HEVC clips failing to decode every hour: the
+	// failure is a property of the file and the build, not of the attempt, so
+	// the entry has to outlive a day of browsing. The cap is sized for a library
+	// with thousands of clips rather than a handful, because an evicted entry
+	// costs a WebDAV download and a doomed decode.
+	videoFailureCacheMaxEntries = 4096
+	videoFailureCacheTTL        = 24 * time.Hour
 )
 
 // get reports whether assetID failed permanently and recently.

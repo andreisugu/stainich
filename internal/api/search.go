@@ -348,6 +348,21 @@ func (h *Handler) handleSearchSuggestions(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, out)
 }
 
+// mapMarkerDTO is one pin on the map. A struct rather than a map[string]any
+// because the map screen asks for every geotagged asset in the library at once,
+// so the per-marker allocation a map costs is paid hundreds of thousands of
+// times. The location fields are pointers without omitempty: the app reads them
+// as null when the exif carried no place name, and dropping the key would make
+// the marker unreadable.
+type mapMarkerDTO struct {
+	ID      string  `json:"id"`
+	Lat     float64 `json:"lat"`
+	Lon     float64 `json:"lon"`
+	City    *string `json:"city"`
+	State   *string `json:"state"`
+	Country *string `json:"country"`
+}
+
 func (h *Handler) handleMapMarkers(w http.ResponseWriter, r *http.Request) {
 	auth := h.requireUser(w, r)
 	if auth == nil || auth.User == nil {
@@ -359,15 +374,15 @@ func (h *Handler) handleMapMarkers(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not load map markers")
 		return
 	}
-	out := make([]map[string]any, 0, len(markers))
+	out := make([]mapMarkerDTO, 0, len(markers))
 	for _, marker := range markers {
-		out = append(out, map[string]any{
-			"id":      marker.AssetID,
-			"lat":     marker.Lat,
-			"lon":     marker.Lon,
-			"city":    strOrNil(marker.City),
-			"state":   strOrNil(marker.State),
-			"country": strOrNil(marker.Country),
+		out = append(out, mapMarkerDTO{
+			ID:      marker.AssetID,
+			Lat:     marker.Lat,
+			Lon:     marker.Lon,
+			City:    strOrNil(marker.City),
+			State:   strOrNil(marker.State),
+			Country: strOrNil(marker.Country),
 		})
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -388,17 +403,25 @@ func (h *Handler) handleSearchPerson(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	withHidden, _ := strconv.ParseBool(query.Get("withHidden"))
-	people, err := h.st.ListPeople(auth.User.ID, withHidden)
+
+	// The match happens in SQL. Reading every person and filtering in Go cost a
+	// full table scan of 14k+ rows, allocated into structs and thrown away, on
+	// every keystroke in the search box. The cap is the endpoint's own: Immich
+	// answers with an array, so it has no page cursor, and a thousand rows is
+	// already more people than can match a typed name.
+	res, err := h.st.ListPeoplePage(auth.User.ID, store.PeopleFilter{
+		WithHidden: withHidden,
+		Name:       name,
+		Page:       1,
+		Size:       1000,
+	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not search people")
 		return
 	}
-	needle := strings.ToLower(name)
-	dtos := make([]map[string]any, 0, 8)
-	for i := range people {
-		if strings.Contains(strings.ToLower(people[i].Name), needle) {
-			dtos = append(dtos, personToDTO(&people[i]))
-		}
+	dtos := make([]map[string]any, 0, len(res.People))
+	for i := range res.People {
+		dtos = append(dtos, personToDTO(&res.People[i]))
 	}
 	writeJSON(w, http.StatusOK, dtos)
 }

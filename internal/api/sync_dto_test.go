@@ -12,9 +12,13 @@ func encodeSyncLine(t *testing.T, entityType, updateID string, data any) []byte 
 	t.Helper()
 	rec := httptest.NewRecorder()
 	out := newSyncStream(rec)
+	// The stream buffers, so the line only reaches the recorder once the stream
+	// is closed — the same flush a real response ends with.
+	defer out.close()
 	if err := out.emit(entityType, updateID, data); err != nil {
 		t.Fatalf("emit: %v", err)
 	}
+	out.flush()
 	return rec.Body.Bytes()
 }
 

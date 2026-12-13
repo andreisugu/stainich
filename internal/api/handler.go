@@ -505,7 +505,22 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "Not found")
 		return
 	}
-	h.mux.ServeHTTP(w, r)
+	gw := wrapGzip(w, r)
+	if gw == nil {
+		h.mux.ServeHTTP(w, r)
+		return
+	}
+	// The compressor must be released on every path, and a panic must not leave
+	// half a compressed response behind: close it, then let the recoverer above
+	// answer on the original writer, which close() never touched.
+	defer func() {
+		if rec := recover(); rec != nil {
+			gw.close()
+			panic(rec)
+		}
+		gw.close()
+	}()
+	h.mux.ServeHTTP(gw, r)
 }
 
 // handleRoot serves the embedded Web UI for non-API paths and a JSON 404 for

@@ -184,3 +184,68 @@ func TestSearchRandomReturnsLibraryAsset(t *testing.T) {
 		}
 	}
 }
+
+// TestSearchPersonMatchesInSQL keeps the person search off the full-table read.
+// The search box calls this on every keystroke, and the handler used to load
+// every person the owner had and filter them in Go: 14k+ rows scanned,
+// allocated, and thrown away per keystroke to answer with a handful of names.
+func TestSearchPersonMatchesInSQL(t *testing.T) {
+	log := installQueryCounter(t)
+	fx := newHardeningServer(t)
+	warmCaller(t, fx)
+
+	for _, person := range []struct {
+		name   string
+		hidden bool
+	}{
+		{"Zinedine Zidane", false},
+		{"Alessandra Liceu", false},
+		{"Hidden Zidane", true},
+	} {
+		if err := fx.st.UpsertPerson(&store.Person{
+			OwnerID: fx.userID, Name: person.name, IsHidden: person.hidden,
+		}); err != nil {
+			t.Fatalf("upsert person %q: %v", person.name, err)
+		}
+	}
+
+	log.reset()
+	resp, body := w5Do(t, http.MethodGet, fx.srv.URL+"/api/search/person?name=ZIDANE", fx.token, nil, nil)
+	w5RequireStatus(t, "search person", resp, http.StatusOK)
+	rows := w5DecodeArray(t, body)
+	if len(rows) != 1 {
+		t.Fatalf("case-insensitive substring search returned %d rows, want 1: %s", len(rows), body)
+	}
+	row, _ := rows[0].(map[string]any)
+	if row["name"] != "Zinedine Zidane" {
+		t.Fatalf("search row = %#v", row)
+	}
+
+	// The match and the cap both belong to the statement: a handler that still
+	// read every person would issue the same number of statements but no
+	// LIMIT and no name predicate.
+	queries := log.statements()
+	if got := countStatements(queries, "instr(lower(p.name)"); got != 2 {
+		t.Fatalf("search issued %d name-filtered statements, want 2 (count + page): %v", got, queries)
+	}
+	if got := countStatements(queries, "LIMIT ? OFFSET ?"); got != 1 {
+		t.Fatalf("search issued %d paged statements, want 1: %v", got, queries)
+	}
+	if got := countStatements(queries, "FROM people p"); got != 2 {
+		t.Fatalf("search issued %d people statements, want 2: %v", got, queries)
+	}
+
+	// Hidden people stay out by default and come back when asked for.
+	resp, body = w5Do(t, http.MethodGet, fx.srv.URL+"/api/search/person?name=zidane&withHidden=true", fx.token, nil, nil)
+	w5RequireStatus(t, "search person with hidden", resp, http.StatusOK)
+	if rows := w5DecodeArray(t, body); len(rows) != 2 {
+		t.Fatalf("withHidden search returned %d rows, want 2: %s", len(rows), body)
+	}
+
+	// No match is an empty array, never null: the client iterates it directly.
+	resp, body = w5Do(t, http.MethodGet, fx.srv.URL+"/api/search/person?name=nobody-here", fx.token, nil, nil)
+	w5RequireStatus(t, "search person without matches", resp, http.StatusOK)
+	if got := strings.TrimSpace(string(body)); got != "[]" {
+		t.Fatalf("empty search body = %q, want []", got)
+	}
+}

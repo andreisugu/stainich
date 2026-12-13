@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -55,6 +56,7 @@ func albumsTestAsset(t *testing.T, st *store.Store, ownerID, path, visibility st
 // locked cover.
 type albumsTestFixture struct {
 	handler http.Handler
+	st      *store.Store
 	token   string
 	user    *store.User
 	albumA  *store.Album // two live assets, live cover
@@ -131,6 +133,7 @@ func newAlbumsTestFixture(t *testing.T) *albumsTestFixture {
 	cfg := &config.Config{DataDir: t.TempDir()}
 	return &albumsTestFixture{
 		handler: New(Deps{Config: cfg, Store: st}),
+		st:      st,
 		token:   token,
 		user:    owner,
 		albumA:  albumA,
@@ -286,5 +289,87 @@ func TestAlbumStatisticsCounts(t *testing.T) {
 	}
 	if stats.NotShared != 3 {
 		t.Fatalf("notShared = %d, want 3", stats.NotShared)
+	}
+}
+
+// TestAlbumByIDBatchesOwnerAndMembers keeps the album page at a fixed number of
+// statements however many people it is shared with. The owner and every member
+// used to cost one GetUserByID each, and the cover cost a full asset read plus
+// its exif row just to answer "is the cover locked".
+func TestAlbumByIDBatchesOwnerAndMembers(t *testing.T) {
+	log := installQueryCounter(t)
+	f := newAlbumsTestFixture(t)
+
+	// A crowd: the album with the most members is the one the old loop paid for.
+	crowd := make([]store.AlbumUser, 0, 5)
+	for i := 0; i < 5; i++ {
+		member, err := f.st.CreateUser(fmt.Sprintf("member-%d@example.com", i), "Member", "pw-for-tests", false, "")
+		if err != nil {
+			t.Fatalf("CreateUser(member %d): %v", i, err)
+		}
+		crowd = append(crowd, store.AlbumUser{UserID: member.ID, Role: "editor"})
+	}
+	crowded, err := f.st.CreateAlbum(f.user.ID, "Crowded", "", nil)
+	if err != nil {
+		t.Fatalf("CreateAlbum(Crowded): %v", err)
+	}
+	if err := f.st.AddAlbumUsers(crowded.ID, crowd); err != nil {
+		t.Fatalf("AddAlbumUsers(Crowded): %v", err)
+	}
+
+	// Warm the credential cache, so a measured call carries only album work.
+	if rec := f.get(t, "/api/albums/"+f.albumA.ID+"?withoutAssets=true"); rec.Code != http.StatusOK {
+		t.Fatalf("warm album read = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	cases := []struct {
+		name       string
+		albumID    string
+		albumUsers int
+		covers     int
+	}{
+		{"owner only", f.albumA.ID, 1, 1},
+		{"one member", f.albumC.ID, 2, 1},
+		{"five members", crowded.ID, 6, 0},
+	}
+	for _, c := range cases {
+		log.reset()
+		rec := f.get(t, "/api/albums/"+c.albumID+"?withoutAssets=true")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: GET album = %d: %s", c.name, rec.Code, rec.Body.String())
+		}
+		var dto struct {
+			AlbumUsers []struct {
+				Role string `json:"role"`
+				User struct {
+					ID string `json:"id"`
+				} `json:"user"`
+			} `json:"albumUsers"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &dto); err != nil {
+			t.Fatalf("%s: decode album: %v (%s)", c.name, err, rec.Body.String())
+		}
+		if len(dto.AlbumUsers) != c.albumUsers {
+			t.Fatalf("%s: albumUsers = %d, want %d: %s", c.name, len(dto.AlbumUsers), c.albumUsers, rec.Body.String())
+		}
+		for _, member := range dto.AlbumUsers {
+			if member.User.ID == "" {
+				t.Fatalf("%s: album user rendered without an id: %s", c.name, rec.Body.String())
+			}
+			if member.Role == "" {
+				t.Fatalf("%s: album user rendered without a role: %s", c.name, rec.Body.String())
+			}
+		}
+
+		queries := log.statements()
+		if got := countStatements(queries, "asset_exif"); got != 0 {
+			t.Fatalf("%s: album read issued %d asset_exif statements, want 0: %v", c.name, got, queries)
+		}
+		if got := countStatements(queries, "FROM users u"); got != 1 {
+			t.Fatalf("%s: album read issued %d user statements, want 1: %v", c.name, got, queries)
+		}
+		if got := countStatements(queries, "FROM assets a"); got != c.covers {
+			t.Fatalf("%s: album read issued %d asset statements, want %d: %v", c.name, got, c.covers, queries)
+		}
 	}
 }
