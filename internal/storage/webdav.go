@@ -827,8 +827,16 @@ func (c *Client) ProxyStream(w http.ResponseWriter, r *http.Request, relPath, co
 	} else {
 		h.Set("Accept-Ranges", "bytes")
 	}
-	if v := resp.Header.Get("Cache-Control"); v != "" {
+	if v := resp.Header.Get("Cache-Control"); v != "" && h.Get("Cache-Control") == "" {
 		h.Set("Cache-Control", v)
+	}
+	if h.Get("Cache-Control") == "" {
+		// These bytes are an original, and an original does not change: the
+		// client may keep them for a year, which is what stops the mobile app
+		// re-downloading every photo it has already looked at. A caller that
+		// set its own policy (a fallback card, a 302 to a signed URL) keeps it,
+		// and an upstream that says no-store is believed.
+		h.Set("Cache-Control", "private, max-age=31536000, immutable")
 	}
 	w.WriteHeader(resp.StatusCode)
 	if r.Method == http.MethodHead {

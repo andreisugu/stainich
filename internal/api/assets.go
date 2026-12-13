@@ -1119,7 +1119,54 @@ func (h *Handler) handleAssetThumbnail(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "asset not found")
 		return
 	}
-	h.w5ServeThumbnail(w, r, asset, w5NormalizeThumbSize(r.URL.Query().Get("size")))
+	rawSize := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("size")))
+	switch rawSize {
+	case "original":
+		// The client asked for the file itself, so hand it the file itself:
+		// no decode, no resize, no re-encode. It is also the fastest answer
+		// this endpoint has, because nothing but the bytes crosses the wire.
+		h.w5ServeStream(w, r, asset.OriginalPath, asset.OriginalMimeType)
+		return
+	case "fullsize", "full":
+		// A full-size viewer wants the original pixels, which the original
+		// already is. A container a browser cannot decode (RAW, HEIC/HEIF,
+		// AVIF, JXL) or a video cannot be one, so those keep the JPEG preview.
+		if asset.Type == "IMAGE" && isWebFriendlyOriginal(asset.OriginalMimeType, asset.OriginalPath) {
+			h.w5ServeStream(w, r, asset.OriginalPath, asset.OriginalMimeType)
+			return
+		}
+	}
+	h.w5ServeThumbnail(w, r, asset, w5NormalizeThumbSize(rawSize))
+}
+
+// isWebFriendlyOriginal reports whether the original bytes can be handed to a
+// browser as they are. RAW containers need a decoder the browser does not have,
+// and HEIC/HEIF and JXL are still missing outside Safari, so serving them raw
+// would show a broken image where a fast JPEG preview works.
+func isWebFriendlyOriginal(mimeType, originalPath string) bool {
+	switch strings.ToLower(strings.TrimSpace(mimeType)) {
+	case "image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif", "image/bmp":
+		// The mime type comes from the scanner, so the extension still vetoes
+		// the raw path: a RAW named .jpg is still a RAW.
+		return !media.IsRAWExtension(path.Ext(originalPath))
+	}
+	return false
+}
+
+// versionedCacheControl answers the policy for a derived image the client may
+// keep: a URL that carries a version parameter (?updatedAt=, ?c=, ?v=, ?t=) names
+// exactly one set of bytes and never answers with another, so it may be kept for
+// a year. The same URL without a version is what a client shows after the file
+// behind it changed, so it gets a short window and revalidation instead of a
+// stale avatar that a year of caching would hide.
+func versionedCacheControl(r *http.Request, unversioned string) string {
+	query := r.URL.Query()
+	for _, name := range []string{"updatedAt", "c", "v", "t"} {
+		if strings.TrimSpace(query.Get(name)) != "" {
+			return "private, max-age=31536000, immutable"
+		}
+	}
+	return unversioned
 }
 
 func w5NormalizeThumbSize(size string) string {

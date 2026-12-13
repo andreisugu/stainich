@@ -369,6 +369,13 @@ func (h *Handler) handleDeletePerson(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// personThumbCacheControl is the policy for an avatar served from the People
+// tab when the URL carries no version. A week is long enough that a tab switch
+// costs nothing and short enough that a corrected face shows up on its own, and
+// Last-Modified turns the remaining revalidation into a 304. A week is the same
+// trade the previous one-day window made, with a seventh of the requests.
+const personThumbCacheControl = "private, max-age=604800"
+
 func (h *Handler) handlePersonThumbnail(w http.ResponseWriter, r *http.Request) {
 	auth := h.requireUser(w, r)
 	if auth == nil || auth.User == nil {
@@ -430,7 +437,7 @@ func (h *Handler) handlePersonThumbnail(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 		w.Header().Set("Content-Type", "image/jpeg")
-		w.Header().Set("Cache-Control", "private, max-age=86400")
+		w.Header().Set("Cache-Control", versionedCacheControl(r, personThumbCacheControl))
 		_, _ = w.Write(crop)
 		return
 	}
@@ -438,11 +445,11 @@ func (h *Handler) handlePersonThumbnail(w http.ResponseWriter, r *http.Request) 
 }
 
 // w5ServeFaceCrop writes a cached face crop. The bytes never change for a face
-// id, so the client may keep them for a day, exactly as the uncropped thumbnail
-// it was cut from.
+// id, so a versioned URL may be kept for a year; an unversioned one gets a week
+// and revalidates from the file's Last-Modified.
 func (h *Handler) w5ServeFaceCrop(w http.ResponseWriter, r *http.Request, file string) {
 	w.Header().Set("Content-Type", "image/jpeg")
-	w.Header().Set("Cache-Control", "private, max-age=86400")
+	w.Header().Set("Cache-Control", versionedCacheControl(r, personThumbCacheControl))
 	http.ServeFile(w, r, file)
 }
 

@@ -380,6 +380,12 @@ func (c *Client) proxyStreamLocal(w http.ResponseWriter, r *http.Request, relPat
 	if ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
+	if w.Header().Get("Cache-Control") == "" {
+		// The local backend has no upstream to ask, so the policy is the same
+		// one a proxied WebDAV original gets: an original does not change, and
+		// a client that keeps it saves the server the whole file next time.
+		w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	}
 	http.ServeContent(w, r, filepath.Base(target), st.ModTime(), f)
 	return nil
 }

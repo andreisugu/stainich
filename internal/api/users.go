@@ -1,9 +1,12 @@
 package api
 
 import (
+	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -156,8 +159,34 @@ func (h *Handler) handleGetUser(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, userToDTO(user))
 }
 
+// profileImageMimeTypes is the extension-to-type table for stored avatars. A
+// minimal Linux /etc/mime.types has no .heic, .avif or .jxl, so
+// mime.TypeByExtension answers nothing for the formats a phone actually sends and
+// ServeContent would fall back to sniffing the bytes. The upload path stores the
+// extension it detected, so the table and the sniffer agree by construction.
+var profileImageMimeTypes = map[string]string{
+	".png":  "image/png",
+	".jpg":  "image/jpeg",
+	".webp": "image/webp",
+	".gif":  "image/gif",
+	".bmp":  "image/bmp",
+	".heic": "image/heic",
+	".avif": "image/avif",
+	".jxl":  "image/jxl",
+}
+
+// profileImageMimeType names the type of a stored avatar from its extension, and
+// reports the empty string for an extension the table does not know, which leaves
+// the decision to ServeContent.
+func profileImageMimeType(path string) string {
+	return profileImageMimeTypes[strings.ToLower(filepath.Ext(path))]
+}
+
 func (h *Handler) handleGetUserProfileImage(w http.ResponseWriter, r *http.Request) {
-	if auth := h.requireUser(w, r); auth == nil {
+	// requireAuth, not requireUser: a viewer of a shared album renders the
+	// owner's avatar in its header, and the share key already names that owner.
+	// An anonymous request is still refused with 401.
+	if auth := h.requireAuth(w, r); auth == nil {
 		return
 	}
 	user, err := h.st.GetUserByID(r.PathValue("id"))
@@ -176,8 +205,126 @@ func (h *Handler) handleGetUserProfileImage(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusNotFound, "Profile image not found")
 		return
 	}
-	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	if ct := profileImageMimeType(user.ProfileImagePath); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	// A cache-busting query is what the mobile app appends after an upload, so
+	// it names one exact avatar and can be kept for a year. Without it the URL
+	// outlives the file and a day is the honest window, with Last-Modified
+	// asking the server before either of them answers again.
+	w.Header().Set("Cache-Control", versionedCacheControl(r, profileImageCacheControl))
 	http.ServeContent(w, r, filepath.Base(user.ProfileImagePath), info.ModTime(), file)
+}
+
+// profileImageCacheControl is the unversioned policy for a stored avatar: long
+// enough that a page full of avatars costs one request each per day, short enough
+// that a replaced avatar shows up on its own without a cache-busting URL.
+const profileImageCacheControl = "private, max-age=86400"
+
+// profileImageMaxBytes bounds an avatar upload. A phone sends the picture the
+// user picked, which for a modern camera is a few megabytes and for a 48MP HEIC
+// can pass 20 MiB, so the previous 16 MiB limit refused a legitimate image with
+// what the client could only report as a failed upload.
+const profileImageMaxBytes = 32 << 20
+
+// rejectProfileImage answers one refused upload and leaves a diagnostic in the
+// journal. A rejected avatar is invisible from the outside - the phone shows a
+// spinner and gives up - so the reason has to be readable server-side. Nothing
+// here is secret: a user id and a fixed reason.
+func (h *Handler) rejectProfileImage(w http.ResponseWriter, auth *AuthContext, status int, reason string) {
+	log.Printf("profile-image: upload rejected for user %s: %s", auth.User.ID, reason)
+	writeError(w, status, reason)
+}
+
+// profileImageTooLarge reports whether err is the MaxBytesReader refusing the
+// body, which is the one upload failure with its own status code.
+func profileImageTooLarge(err error) bool {
+	var maxErr *http.MaxBytesError
+	return errors.As(err, &maxErr)
+}
+
+// detectProfileImageFormat names an avatar by its leading bytes. It replaces
+// http.DetectContentType here because that sniffer answers "application/octet-
+// stream" for HEIC, HEIF, AVIF and JPEG XL, which is exactly what a phone uploads:
+// the mobile client sent a HEIC selfie and the server answered 400 unsupported
+// profile image type.
+func detectProfileImageFormat(head []byte) (ext, mimeType string, ok bool) {
+	switch {
+	case bytes.HasPrefix(head, []byte("\x89PNG\r\n\x1a\n")):
+		return ".png", "image/png", true
+	case bytes.HasPrefix(head, []byte{0xff, 0xd8, 0xff}):
+		return ".jpg", "image/jpeg", true
+	case len(head) >= 12 && bytes.Equal(head[0:4], []byte("RIFF")) && bytes.Equal(head[8:12], []byte("WEBP")):
+		return ".webp", "image/webp", true
+	case bytes.HasPrefix(head, []byte("GIF87a")), bytes.HasPrefix(head, []byte("GIF89a")):
+		return ".gif", "image/gif", true
+	case bytes.HasPrefix(head, []byte("BM")):
+		return ".bmp", "image/bmp", true
+	case bytes.HasPrefix(head, []byte{0xff, 0x0a}):
+		// A JPEG XL codestream, which is the bare form; the boxed form names
+		// itself in an ftyp brand below.
+		return ".jxl", "image/jxl", true
+	}
+	return ftypProfileImageFormat(head)
+}
+
+// ftypProfileImageFormat reads an ISO base media file type box: a 32-bit box
+// size, then "ftyp", then the major brand and the list of compatible brands. A
+// HEIC names itself in the major brand, but AVIF writers commonly put "mif1"
+// there and list "avif" among the compatible brands, so a specific brand wins
+// wherever it appears and the generic HEIF brands are only the fallback.
+func ftypProfileImageFormat(head []byte) (ext, mimeType string, ok bool) {
+	if len(head) < 12 || !bytes.Equal(head[4:8], []byte("ftyp")) {
+		return "", "", false
+	}
+	end := len(head)
+	if size := int(binary.BigEndian.Uint32(head[0:4])); size >= 16 && size < end {
+		end = size
+	}
+	brands := []string{string(head[8:12])}
+	for offset := 16; offset+4 <= end; offset += 4 {
+		brands = append(brands, string(head[offset:offset+4]))
+	}
+	if ext, mimeType, ok := profileImageBrandFormat(brands[0]); ok {
+		return ext, mimeType, ok
+	}
+	for _, brand := range brands[1:] {
+		if ext, mimeType, ok := profileImageBrandFormat(brand); ok {
+			return ext, mimeType, ok
+		}
+	}
+	if profileImageGenericBrand(brands[0]) {
+		// A HEIF that names no codec brand is a HEIC to a client: it is the
+		// container the phone wrote, and the alternative is refusing the file.
+		return ".heic", "image/heic", true
+	}
+	for _, brand := range brands[1:] {
+		if profileImageGenericBrand(brand) {
+			return ".heic", "image/heic", true
+		}
+	}
+	return "", "", false
+}
+
+// profileImageBrandFormat maps one specific ftyp brand onto the format it names.
+// The HEIF brands are all image/heic because that is what the file is to a client.
+func profileImageBrandFormat(brand string) (ext, mimeType string, ok bool) {
+	switch brand {
+	case "heic", "heix", "hevc", "hevx", "heim", "heis":
+		return ".heic", "image/heic", true
+	case "avif", "avis":
+		return ".avif", "image/avif", true
+	case "jxl ":
+		return ".jxl", "image/jxl", true
+	}
+	return "", "", false
+}
+
+// profileImageGenericBrand reports the brands that name the HEIF container
+// without naming the codec inside it, which is what makes them a fallback rather
+// than an answer.
+func profileImageGenericBrand(brand string) bool {
+	return brand == "mif1" || brand == "msf1"
 }
 
 func (h *Handler) handleUploadUserProfileImage(w http.ResponseWriter, r *http.Request) {
@@ -186,13 +333,17 @@ func (h *Handler) handleUploadUserProfileImage(w http.ResponseWriter, r *http.Re
 		return
 	}
 	if h.cfg == nil || strings.TrimSpace(h.cfg.DataDir) == "" {
-		writeError(w, http.StatusServiceUnavailable, "storage is not configured")
+		h.rejectProfileImage(w, auth, http.StatusServiceUnavailable, "storage is not configured")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 16<<20)
+	r.Body = http.MaxBytesReader(w, r.Body, profileImageMaxBytes)
 	reader, err := r.MultipartReader()
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "expected multipart/form-data")
+		if profileImageTooLarge(err) {
+			h.rejectProfileImage(w, auth, http.StatusRequestEntityTooLarge, "profile image is too large")
+			return
+		}
+		h.rejectProfileImage(w, auth, http.StatusBadRequest, "expected multipart/form-data")
 		return
 	}
 	var imagePath string
@@ -207,49 +358,53 @@ func (h *Handler) handleUploadUserProfileImage(w http.ResponseWriter, r *http.Re
 			break
 		}
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid multipart body")
+			if profileImageTooLarge(err) {
+				h.rejectProfileImage(w, auth, http.StatusRequestEntityTooLarge, "profile image is too large")
+				return
+			}
+			h.rejectProfileImage(w, auth, http.StatusBadRequest, "invalid multipart body")
 			return
 		}
-		if part.FormName() != "file" {
+		// A photo arrives as "file". A client that names the part something else
+		// still means the one file part it sent, so a part with a filename is
+		// accepted rather than dropped into a "file is required" answer.
+		if part.FormName() != "file" && part.FileName() == "" {
 			_, _ = io.Copy(io.Discard, part)
 			_ = part.Close()
 			continue
 		}
 		if imagePath != "" {
 			_ = part.Close()
-			writeError(w, http.StatusBadRequest, "multiple profile image parts")
+			h.rejectProfileImage(w, auth, http.StatusBadRequest, "multiple profile image parts")
 			return
 		}
 		head := make([]byte, 512)
 		n, readErr := io.ReadFull(part, head)
 		if readErr != nil && !errors.Is(readErr, io.ErrUnexpectedEOF) && !errors.Is(readErr, io.EOF) {
 			_ = part.Close()
-			writeError(w, http.StatusBadRequest, "could not read profile image")
+			if profileImageTooLarge(readErr) {
+				h.rejectProfileImage(w, auth, http.StatusRequestEntityTooLarge, "profile image is too large")
+				return
+			}
+			h.rejectProfileImage(w, auth, http.StatusBadRequest, "could not read profile image")
 			return
 		}
-		var ext string
-		switch http.DetectContentType(head[:n]) {
-		case "image/png":
-			ext = ".png"
-		case "image/jpeg":
-			ext = ".jpg"
-		case "image/webp":
-			ext = ".webp"
-		default:
+		ext, _, ok := detectProfileImageFormat(head[:n])
+		if !ok {
 			_ = part.Close()
-			writeError(w, http.StatusBadRequest, "unsupported profile image type")
+			h.rejectProfileImage(w, auth, http.StatusBadRequest, "unsupported profile image type")
 			return
 		}
 		dir := filepath.Join(h.cfg.AvatarsDir(), auth.User.ID)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			_ = part.Close()
-			writeError(w, http.StatusInternalServerError, "could not create profile image directory")
+			h.rejectProfileImage(w, auth, http.StatusInternalServerError, "could not create profile image directory")
 			return
 		}
 		file, err := os.CreateTemp(dir, "profile-*"+ext)
 		if err != nil {
 			_ = part.Close()
-			writeError(w, http.StatusInternalServerError, "could not store profile image")
+			h.rejectProfileImage(w, auth, http.StatusInternalServerError, "could not store profile image")
 			return
 		}
 		imagePath = file.Name()
@@ -260,18 +415,22 @@ func (h *Handler) handleUploadUserProfileImage(w http.ResponseWriter, r *http.Re
 		closeErr := file.Close()
 		_ = part.Close()
 		if writeErr != nil || closeErr != nil {
-			writeError(w, http.StatusBadRequest, "could not read profile image")
+			if profileImageTooLarge(writeErr) {
+				h.rejectProfileImage(w, auth, http.StatusRequestEntityTooLarge, "profile image is too large")
+				return
+			}
+			h.rejectProfileImage(w, auth, http.StatusBadRequest, "could not read profile image")
 			return
 		}
 	}
 	if imagePath == "" {
-		writeError(w, http.StatusBadRequest, "file is required")
+		h.rejectProfileImage(w, auth, http.StatusBadRequest, "file is required")
 		return
 	}
 	hasProfileImage := true
 	updated, err := h.st.UpdateUserProfile(auth.User.ID, "", "", &hasProfileImage, &imagePath)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not save profile image")
+		h.rejectProfileImage(w, auth, http.StatusInternalServerError, "could not save profile image")
 		return
 	}
 	oldPath := auth.User.ProfileImagePath
