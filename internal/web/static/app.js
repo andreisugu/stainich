@@ -33,6 +33,7 @@
     showHidden: false,
     sharedKey: '',
     sharedLink: null,
+    sharePassword: '',
     adminTimer: null,
     searchTimer: null,
     lightbox: { open: false, items: [], index: 0 },
@@ -348,6 +349,15 @@
     try { return DATE_FMT.format(d); } catch (e) { return 'Unknown'; }
   }
 
+  /* Go marshals a zero time.Time as "0001-01-01T00:00:00Z" — omitempty does not
+     skip structs — so "never happened" arrives as a date that Intl happily
+     renders as "Jan 1, 1". Admin status uses this to fall back to a dash. */
+  function formatMaybeDateTime(value, fallback) {
+    var d = parseDate(value);
+    if (!d || d.getTime() === 0 || d.getUTCFullYear() <= 1) return fallback;
+    try { return DATE_FMT.format(d); } catch (e) { return fallback; }
+  }
+
   function pad2(n) { return n < 10 ? '0' + n : String(n); }
 
   function formatDuration(ms) {
@@ -386,11 +396,20 @@
 
   /* ---------------- thumbnails ---------------- */
 
+  /* shareQuery is the one place a shared-link request gets its credentials:
+     every asset, preview, video and archive request repeats the key, and the
+     link password too once the visitor has unlocked it. */
+  function shareQuery(key) {
+    var query = 'key=' + encodeURIComponent(key);
+    if (state.sharePassword) query += '&password=' + encodeURIComponent(state.sharePassword);
+    return query;
+  }
+
   function assetURL(id, kind, size, key) {
     var url = '/api/assets/' + encodeURIComponent(id) + '/' + kind;
     var query = [];
     if (size) query.push('size=' + encodeURIComponent(size));
-    if (key) query.push('key=' + encodeURIComponent(key));
+    if (key) query.push(shareQuery(key));
     return query.length ? url + '?' + query.join('&') : url;
   }
 
@@ -918,7 +937,7 @@
     if (!ids.length) return;
     var name = archiveBaseName();
     var url = API + '/download/archive';
-    if (state.sharedKey) url += '?key=' + encodeURIComponent(state.sharedKey);
+    if (state.sharedKey) url += '?' + shareQuery(state.sharedKey);
     var headers = new Headers({ 'Content-Type': 'application/json' });
     if (state.token) headers.set('Authorization', 'Bearer ' + state.token);
     try {
@@ -2169,12 +2188,23 @@
 
   /* ---------------- search ---------------- */
 
+  /* /api/search/explore answers {value, data} per place and usually omits a
+     count, so the badge is optional: only a positive, finite number is shown and
+     anything else (absent, null, "", "0", NaN) collapses to no badge at all. */
+  function exploreCount(item) {
+    if (!item || typeof item !== 'object') return 0;
+    var n = Number(item.count);
+    if (!isFinite(n) || n <= 0) return 0;
+    return Math.floor(n);
+  }
+
   function normalizeExplore(value) {
     if (!value) return [];
     if (Array.isArray(value)) {
       return value.map(function (item) {
         if (typeof item === 'string') return { value: item, count: 0 };
-        return { value: item.value || item.name || '', count: item.count || 0 };
+        if (!item || typeof item !== 'object') return { value: '', count: 0 };
+        return { value: item.value || item.name || '', count: exploreCount(item) };
       }).filter(function (item) { return item.value; });
     }
     if (Array.isArray(value.items)) return normalizeExplore(value.items);
@@ -2330,7 +2360,7 @@
           var chip = el('button', 'chip');
           chip.type = 'button';
           chip.appendChild(document.createTextNode(entry.value));
-          if (entry.count) chip.appendChild(el('span', 'chip-count', String(entry.count)));
+          if (entry.count > 0) chip.appendChild(el('span', 'chip-count', String(entry.count)));
           chip.addEventListener('click', function () {
             input.value = entry.value;
             setMode('metadata', false);
@@ -2727,11 +2757,11 @@
         ['Unchanged', status.skippedUnchanged],
         ['Encoded mapped', status.encodedMapped],
         ['Errors', status.errors],
-        ['Last scan', status.lastFinish ? formatDateTime(status.lastFinish) : '—']
+        ['Last scan', formatMaybeDateTime(status.lastFinish, '—')]
       ].forEach(function (row) {
         var line = el('div', 'kv');
         line.appendChild(el('span', '', row[0]));
-        line.appendChild(el('span', '', String(row[1] === undefined || row[1] === null ? '—' : row[1])));
+        line.appendChild(el('span', '', String(row[1] === undefined || row[1] === null || row[1] === '' ? '—' : row[1])));
         scanKv.appendChild(line);
       });
       if (status.lastError) {
@@ -2798,10 +2828,23 @@
     return location.pathname === '/share' || location.pathname.indexOf('/share/') === 0;
   }
 
+  /* An ALBUM shared link keeps the photos on link.album.assets; link.assets is
+     only the link's own asset list and stays an empty array for that type. It is
+     truthy all the same, so `link.assets || link.album.assets` never reached the
+     album and every shared album rendered "Nothing shared yet". */
+  function shareAssets(link) {
+    if (!link) return [];
+    var albumAssets = link.album && Array.isArray(link.album.assets) ? link.album.assets : null;
+    if (link.type === 'ALBUM' && albumAssets) return albumAssets;
+    if (Array.isArray(link.assets) && link.assets.length) return link.assets;
+    return albumAssets || [];
+  }
+
   async function renderSharePage() {
     var parts = location.pathname.split('/').filter(Boolean);
     var key = parts.length > 1 ? decodeURIComponent(parts[1]) : '';
     state.sharedKey = key;
+    state.sharePassword = '';
     state.shellBuilt = false;
 
     var app = $('#app');
@@ -2812,26 +2855,115 @@
       return;
     }
 
+    renderShareLoading();
+
+    try {
+      var link = await api('/shared-links/me?key=' + encodeURIComponent(key));
+      openShareLink(link);
+    } catch (err) {
+      // A protected link answers 401 even though the key is valid, so it is the
+      // password prompt — not "link unavailable" — that the visitor has to see.
+      if (err && err.status === 401 && key) {
+        renderShareUnlock(key, '');
+        return;
+      }
+      renderShareError(err.message || 'This share link is not available.');
+    }
+  }
+
+  function renderShareLoading() {
+    var app = $('#app');
+    app.className = 'share-page';
     app.replaceChildren();
     var loading = el('div', 'share-locked');
     loading.appendChild(el('span', 'spinner'));
     loading.appendChild(el('p', '', 'Opening shared library…'));
     app.appendChild(loading);
+  }
 
-    try {
-      var link = await api('/shared-links/me?key=' + encodeURIComponent(key));
-      state.sharedLink = link || {};
-      var assets = (link && link.assets) || (link && link.album && link.album.assets) || [];
-      if ((!assets || !assets.length) && link && link.albumId) {
-        try {
-          var album = await api('/albums/' + encodeURIComponent(link.albumId) + '?key=' + encodeURIComponent(key));
-          assets = (album && album.assets) || [];
-        } catch (e) { /* the link payload is authoritative */ }
+  function openShareLink(link) {
+    state.sharedLink = link || {};
+    renderShareContent(state.sharedLink, shareAssets(state.sharedLink));
+  }
+
+  /* renderShareUnlock is the password gate: POST /shared-links/login exchanges
+     the key and password for the link payload, which is exactly what the share
+     view needs, and the password is then repeated on every asset request. */
+  function renderShareUnlock(key, message) {
+    var app = $('#app');
+    app.className = 'share-page';
+    app.replaceChildren();
+
+    var box = el('div', 'share-locked');
+    var mark = el('div', 'brand-mark');
+    mark.appendChild(icon('photos'));
+    box.appendChild(mark);
+    box.appendChild(el('h1', '', 'This link is password protected'));
+    box.appendChild(el('p', '', 'Enter the password the owner shared with you.'));
+
+    var form = el('form', 'share-unlock');
+    var field = el('div', 'field');
+    var label = el('label', '', 'Password');
+    label.htmlFor = 'share-password';
+    var input = el('input', 'input');
+    input.type = 'password';
+    input.id = 'share-password';
+    input.name = 'password';
+    input.autocomplete = 'current-password';
+    input.required = true;
+    field.appendChild(label);
+    field.appendChild(input);
+    form.appendChild(field);
+
+    var error = el('p', 'share-error', message || '');
+    error.hidden = !message;
+    error.setAttribute('role', 'status');
+    form.appendChild(error);
+
+    var busy = false;
+    var unlock = actionButton('Unlock', 'key', function () { submit(); }, 'primary');
+    form.appendChild(unlock);
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      submit();
+    });
+    box.appendChild(form);
+    app.appendChild(box);
+
+    async function submit() {
+      var password = input.value;
+      if (!password) { input.focus(); return; }
+      if (busy) return;
+      busy = true;
+      unlock.disabled = true;
+      input.disabled = true;
+      error.hidden = true;
+      try {
+        var link = await api('/shared-links/login?key=' + encodeURIComponent(key), {
+          method: 'POST',
+          skipAuth: true,
+          json: { key: key, password: password }
+        });
+        state.sharePassword = password;
+        openShareLink(link);
+      } catch (err) {
+        busy = false;
+        unlock.disabled = false;
+        input.disabled = false;
+        // "shared link not found" means the key itself is gone, not the password.
+        if (err && err.status === 401 && /not found/i.test(err.message || '')) {
+          renderShareError(err.message);
+          return;
+        }
+        error.textContent = err && err.status === 401
+          ? 'Incorrect password. Try again.'
+          : (err && err.message) || 'Could not unlock this link.';
+        error.hidden = false;
+        input.select();
       }
-      renderShareContent(link || {}, assets || []);
-    } catch (err) {
-      renderShareError(err.message || 'This share link is not available.');
     }
+
+    input.focus();
   }
 
   function renderShareError(message) {
@@ -2860,7 +2992,7 @@
     brand.appendChild(mark);
     brand.appendChild(el('span', '', 'Stainich'));
     head.appendChild(brand);
-    head.appendChild(el('span', 'share-tag', 'Shared album'));
+    head.appendChild(el('span', 'share-tag', link.type === 'ALBUM' ? 'Shared album' : 'Shared photos'));
     if (assets.length && link.allowDownload !== false) head.appendChild(selectToggleButton());
     app.appendChild(head);
 
@@ -2868,6 +3000,8 @@
     var title = (link.album && link.album.albumName) || link.description || 'Shared photos';
     titleWrap.appendChild(el('h1', 'share-title', title));
     titleWrap.appendChild(el('p', 'share-sub', assets.length + ' item' + (assets.length === 1 ? '' : 's') + ' · Shared via Stainich'));
+    var blurb = (link.album && link.album.description) || link.description || '';
+    if (blurb && blurb !== title) titleWrap.appendChild(el('p', 'share-note', blurb));
     app.appendChild(titleWrap);
     document.title = title + ' · Stainich';
 
@@ -3407,6 +3541,7 @@
     state.shellBuilt = true;
     state.sharedKey = '';
     state.sharedLink = null;
+    state.sharePassword = '';
     document.body.classList.add('ready');
     var app = $('#app');
     app.className = 'shell';
@@ -3520,6 +3655,7 @@
     state.emptyEl = null;
     state.albumContext = null;
     state.sharedKey = '';
+    state.sharePassword = '';
     state.feedSeq++;
   }
 

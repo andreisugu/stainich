@@ -80,7 +80,21 @@ func TestStaticScriptsAndStyles(t *testing.T) {
 }
 
 func TestSPAFallback(t *testing.T) {
-	for _, target := range []string{"/albums/123", "/people/abc", "/share/key", "/search", "/favorites", "/trash", "/admin", "/memories"} {
+	// Every client route in static/app.js: a hard refresh or a shared deep link
+	// has to come back as the SPA shell, scripts and all.
+	targets := []string{
+		"/albums/123",
+		"/people/123",
+		"/share/test-key",
+		"/search",
+		"/favorites",
+		"/trash",
+		"/admin",
+		"/login",
+		"/memories",
+		"/archive",
+	}
+	for _, target := range targets {
 		t.Run(target, func(t *testing.T) {
 			rec := request(t, Handler(), http.MethodGet, target)
 			if rec.Code != http.StatusOK {
@@ -89,13 +103,75 @@ func TestSPAFallback(t *testing.T) {
 			if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
 				t.Errorf("GET %s: content-type = %q, want text/html", target, ct)
 			}
-			if !strings.Contains(rec.Body.String(), `id="app"`) {
+			body := rec.Body.String()
+			if !strings.Contains(body, `id="app"`) {
 				t.Errorf("GET %s: body is not the SPA shell", target)
+			}
+			// Rocket Loader rewrites <script src> unless every tag opts out, and
+			// the strict script-src CSP then blocks the rewritten type.
+			if !strings.Contains(body, `data-cfasync="false"`) {
+				t.Errorf("GET %s: body is missing data-cfasync=\"false\"", target)
 			}
 			if cc := rec.Header().Get("Cache-Control"); cc != "no-cache" {
 				t.Errorf("GET %s: cache-control = %q, want no-cache", target, cc)
 			}
 		})
+	}
+}
+
+// appJSGzipBudget caps the compressed UI payload. The whole single-page app is
+// fetched before the first photo appears on a phone link, so the number is a
+// test rather than a comment.
+const appJSGzipBudget = 45 * 1024
+
+func TestAppJSGzipStaysUnderBudget(t *testing.T) {
+	rec := getWithHeader(t, Handler(), http.MethodGet, "/app.js", "Accept-Encoding", "gzip")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /app.js: status = %d, want 200", rec.Code)
+	}
+	if enc := rec.Header().Get("Content-Encoding"); enc != "gzip" {
+		t.Fatalf("GET /app.js: content-encoding = %q, want gzip", enc)
+	}
+	size := rec.Body.Len()
+	t.Logf("app.js gzip = %d bytes (budget %d)", size, appJSGzipBudget)
+	if size == 0 {
+		t.Fatal("GET /app.js: empty gzip body")
+	}
+	if size > appJSGzipBudget {
+		t.Fatalf("app.js gzip = %d bytes, over the %d-byte budget", size, appJSGzipBudget)
+	}
+}
+
+// TestAppJSHasNoHTMLSinksOrEval guards the zero-XSS design: the client builds
+// every node with createElement and textContent, so no string ever reaches the
+// DOM as markup and nothing is evaluated at runtime.
+func TestAppJSHasNoHTMLSinksOrEval(t *testing.T) {
+	body := request(t, Handler(), http.MethodGet, "/app.js").Body.String()
+	if body == "" {
+		t.Fatal("GET /app.js: empty body")
+	}
+	for _, banned := range []string{
+		"innerHTML",
+		"outerHTML",
+		"insertAdjacentHTML",
+		"document.write",
+		"eval(",
+		"new Function",
+	} {
+		if strings.Contains(body, banned) {
+			t.Errorf("GET /app.js: contains %q, which the strict CSP and the zero-XSS design forbid", banned)
+		}
+	}
+	for _, required := range []string{
+		// The share page has to keep these constants: album links put their
+		// assets on album.assets, and the unlock flow posts the key + password.
+		"link.album.assets",
+		"/shared-links/login",
+		"sharePassword",
+	} {
+		if !strings.Contains(body, required) {
+			t.Errorf("GET /app.js: missing %q", required)
+		}
 	}
 }
 
