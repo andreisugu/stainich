@@ -19,6 +19,10 @@ type syncPlanProbe struct {
 	// and must order the groups; the memory link stream orders a fixed-size
 	// table. Everything else has to arrive in cursor order from an index.
 	allowTempBTee bool
+	// reject lists plan fragments that must not appear. It is how the stack
+	// streams keep their primary lookup off the owner's dated timeline index,
+	// which read the whole library once per stack.
+	reject []string
 }
 
 // libraryTables are the tables a sync page must never scan. A page is supposed
@@ -100,6 +104,7 @@ func TestSyncQueryPlans(t *testing.T) {
 			args:          []any{owner.ID, "", 500},
 			want:          []string{"USING INDEX idx_assets_stack"},
 			allowTempBTee: true,
+			reject:        []string{"idx_assets_owner_del_date_vis"},
 		},
 		{
 			name:          "ListPartnerStacksAfter/one partner",
@@ -107,6 +112,7 @@ func TestSyncQueryPlans(t *testing.T) {
 			args:          append(append([]any{}, one...), "", 500),
 			want:          []string{"USING INDEX idx_assets_stack"},
 			allowTempBTee: true,
+			reject:        []string{"idx_assets_owner_del_date_vis"},
 		},
 		{
 			name:  "ListAssetOcrAfter",
@@ -182,6 +188,11 @@ func TestSyncQueryPlans(t *testing.T) {
 		for _, want := range tc.want {
 			if !strings.Contains(plan, want) {
 				t.Errorf("%s: plan lost %q:\n%s", tc.name, want, plan)
+			}
+		}
+		for _, bad := range tc.reject {
+			if strings.Contains(plan, bad) {
+				t.Errorf("%s: plan fell back to %s:\n%s", tc.name, bad, plan)
 			}
 		}
 		for _, line := range strings.Split(plan, "\n") {

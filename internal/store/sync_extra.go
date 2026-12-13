@@ -388,18 +388,22 @@ func (s *Store) ListPartnerAssetExifsAfter(userID, afterUpdateID string, limit i
 // is the newest update_id among the members, which is why every stack mutation
 // (create, primary change, dissolve) bumps them.
 //
-// The primary is looked up by the partial index idx_assets_stack in both
-// subqueries, so this stays a walk of the stacked rows only, not the library.
-// INDEXED BY names that index explicitly: it is the only one that carries the
-// stack_id predicate, and a plan that lost it would take the group-by temp
-// B-tree over every asset the owner has.
+// Both the outer walk and the primary lookup name idx_assets_stack with INDEXED
+// BY. The partial index carries the stack_id predicate, so each is a walk of the
+// stacked rows only: without it the fallback primary lookup took
+// idx_assets_owner_del_date_vis and read the owner's whole dated timeline once
+// per stack to find the first member, which is a second per stack on a 221k
+// library. The stack_id IS NOT NULL and non-empty predicates are repeated
+// inside the subquery because that is what lets SQLite prove the partial index
+// applies.
 const stackSyncSelect = `SELECT a.stack_id, MIN(a.created_at), MAX(a.updated_at),
 		MAX(a.update_id) AS uid, a.owner_id,
 		COALESCE(
 			(SELECT sp.primary_asset_id FROM stack_primary sp
 				WHERE sp.stack_id = a.stack_id AND sp.owner_id = a.owner_id),
-			(SELECT m.id FROM assets m
-				WHERE m.owner_id = a.owner_id AND m.stack_id = a.stack_id AND m.deleted_at IS NULL
+			(SELECT m.id FROM assets m INDEXED BY idx_assets_stack
+				WHERE m.owner_id = a.owner_id AND m.stack_id = a.stack_id
+				  AND m.stack_id IS NOT NULL AND m.stack_id <> '' AND m.deleted_at IS NULL
 				ORDER BY m.file_created_at ASC, m.id ASC LIMIT 1)
 		) AS primary_asset_id
 	FROM assets a INDEXED BY idx_assets_stack
