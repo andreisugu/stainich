@@ -71,6 +71,11 @@ const (
 	// a build of the whole 221k library stays near half a megabyte instead of
 	// one allocation the size of the finished matrix.
 	clipMatrixBuildBatch = 1024
+
+	// clipMatrixNoVectors is the one disable reason a clip index rebuild lifts:
+	// it records an empty index, not a decision about memory. It is compared
+	// exactly, so the guardrail's reasons stay a one-way door.
+	clipMatrixNoVectors = "no vectors"
 )
 
 // clipMatrixLimit is where the resident path gives the memory back: 90% of the
@@ -181,7 +186,7 @@ func (s *Store) clipMatrixShape(ownerID string) (n, dims int, why string) {
 		return 0, 0, fmt.Sprintf("count failed: %v", err)
 	}
 	if n == 0 || dims == 0 {
-		return 0, 0, "no vectors"
+		return 0, 0, clipMatrixNoVectors
 	}
 	want := int64(n*dims) + int64(n*clipMatrixIDStride)
 	if rss := processRSS(); rss > 0 && rss+want > clipMatrixLimit {
@@ -559,8 +564,11 @@ func (s *Store) dropClipMatrix(ownerID, why string) {
 // the database. A rebuilt clip_index changes both the ids and the vectors, so
 // the in-process matrices and the on-disk images of them go stale together.
 //
-// Owners disabled by the guardrail stay disabled: that is a one-way door for the
-// life of the process, not a cache entry to be re-tried on the next search.
+// An owner disabled for having no vectors is re-enabled here: searching a library
+// before the first clip index was built is a normal cold start, and the rebuild
+// is exactly what makes that owner loadable. Every other reason is a guardrail
+// decision — the process is out of memory headroom, not out of vectors — and
+// stays a one-way door for the life of the process.
 func (s *Store) invalidateClipMatrices() {
 	if s.clipMat == nil {
 		return
@@ -568,6 +576,11 @@ func (s *Store) invalidateClipMatrices() {
 	s.clipMat.mu.Lock()
 	stale := s.clipMat.matrices
 	s.clipMat.matrices = map[string]*clipMatrix{}
+	for ownerID, why := range s.clipMat.disabled {
+		if why == clipMatrixNoVectors {
+			delete(s.clipMat.disabled, ownerID)
+		}
+	}
 	s.clipMat.mu.Unlock()
 	for _, mat := range stale {
 		mat.release()

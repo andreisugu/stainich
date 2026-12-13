@@ -18,6 +18,9 @@ Covered:
   * The CLIP worker's CLI: --types selects which half is required (never the
     visual encoder for clip-text), --size defaults to thumbnail, --threads and
     the --poll/--max-poll ceiling follow the documented defaults.
+  * The clip worker's claim loop finishes a job whose assetId is empty, and its
+    tokenizer re-encodes a piece missing from the vocab instead of raising or
+    emitting the characters of "</w>".
   * Encoders/Embedder hand onnxruntime a session bounded to one inter-op thread
     and a small intra-op pool; the unused half of CLIP is never loaded.
   * Detector letterboxes into one reused canvas instead of allocating per photo.
@@ -576,6 +579,143 @@ class FaceEmbedderTest(unittest.TestCase):
         self.assertEqual(embedder.size, 112)
         self.assertEqual(options.intra_op_num_threads, min(4, os.cpu_count() or 2))
         self.assertEqual(options.inter_op_num_threads, 1)
+
+
+# --------------------------------------------------------------------------
+# The CLIP tokenizer's unknown-piece fallback
+# --------------------------------------------------------------------------
+
+
+class ClipTokenizerTest(unittest.TestCase):
+    """A piece missing from the vocab must not crash the encoder, and must not
+    turn the end-of-word marker into four characters of text."""
+
+    # Present in the vocab below, so a fallback that walks the marker apart
+    # emits these ids instead of failing silently.
+    MARKER_IDS = {"<": 10, "/": 11, "w": 12, ">": 13}
+
+    def _tokenizer(self, merges=()):
+        vocab = {"<|startoftext|>": 1, "<|endoftext|>": 2, "a": 20, "b": 21}
+        vocab.update(self.MARKER_IDS)
+        directory = Path(self._tempdir())
+        vocab_path = directory / "vocab.json"
+        merges_path = directory / "merges.txt"
+        vocab_path.write_text(json.dumps(vocab), encoding="utf-8")
+        merges_path.write_text("#version: 0.2\n" + "".join(f"{a} {b}\n" for a, b in merges),
+                               encoding="utf-8")
+        return CLIP.Tokenizer(str(vocab_path), str(merges_path))
+
+    def _tempdir(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return tmp.name
+
+    def test_a_remapped_byte_is_re_encoded_not_indexed_by_ord(self):
+        tokenizer = self._tokenizer()
+        # U+4E2D is three UTF-8 bytes, and 173 has no entry in bytes_to_unicode,
+        # so it is remapped to a code point >= 256 and the piece built from it is
+        # absent from the vocab.
+        word = "".join(tokenizer.byte_encoder[b] for b in "\u4e2d".encode("utf-8"))
+        self.assertTrue(any(ord(ch) >= 256 for ch in word),
+                        "the fixture does not exercise a remapped byte")
+        # The old fallback raised KeyError here.
+        self.assertEqual(tokenizer.encode("\u4e2d"), [tokenizer.bos, tokenizer.eos])
+
+    def test_end_of_word_is_not_split_into_its_characters(self):
+        tokenizer = self._tokenizer(merges=[("a", "b" + CLIP.Tokenizer.END_OF_WORD)])
+        # The merge produces "ab</w>", which the vocab above does not contain, so
+        # the fallback runs on a piece carrying the end-of-word marker.
+        ids = tokenizer.encode("ab")
+        self.assertEqual(ids, [tokenizer.bos, 20, 21, tokenizer.eos])
+        for marker in self.MARKER_IDS.values():
+            self.assertNotIn(marker, ids)
+
+
+# --------------------------------------------------------------------------
+# The claim loop: a clip job with no asset id must still finish
+# --------------------------------------------------------------------------
+
+
+class _JobLoopHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def _reply(self, status, payload, content_type="application/json"):
+        body = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.server.requests.append(("GET", self.path))
+        self._reply(200, b"\xff\xd8\xff\xe0", content_type="image/jpeg")
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        self.rfile.read(length)
+        self.server.requests.append(("POST", self.path))
+        if self.path.endswith("/claim"):
+            self._reply(200, {"jobs": self.server.jobs})
+        else:
+            self._reply(200, {})
+
+
+class _JobLoopServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, jobs):
+        super().__init__(("127.0.0.1", 0), _JobLoopHandler)
+        self.jobs = jobs
+        self.requests = []
+
+    @property
+    def base(self):
+        return f"http://127.0.0.1:{self.server_address[1]}"
+
+
+class _StubEncoders:
+    """Stands in for the ONNX session: a fixed vector, no numpy in the loop."""
+
+    def __init__(self, *args, **kwargs):
+        self.args = args
+        self.kwargs = kwargs
+
+    def image_embedding(self, image_bytes):
+        return [0.5] * 4
+
+    def text_embedding(self, query):
+        return [0.25] * 4
+
+
+class ClipJobLoopTest(unittest.TestCase):
+    def test_a_clip_job_with_an_empty_asset_id_finishes(self):
+        jobs = [{"id": "job-1", "type": "clip", "assetId": "", "claimToken": "tok"}]
+        server = _JobLoopServer(jobs)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        directory = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: directory.exists() and None)
+        model = directory / "visual.onnx"
+        model.write_bytes(b"not a real onnx model")
+
+        env = {"PICLITE_KEY": "test-key", "PICLITE_KEY_FILE": ""}
+        with mock.patch.dict(os.environ, env), mock.patch.object(CLIP, "Encoders", _StubEncoders):
+            code = CLIP.main(["--url", server.base, "--types", "clip", "--once",
+                              "--image-model", str(model), "--worker-id", "loop-test"])
+
+        self.assertEqual(code, 0)
+        posts = [path for method, path in server.requests if method == "POST"]
+        # The run of the loop is the assertion: an uninitialized `query` raised
+        # NameError after the result had been posted, and the handler for that
+        # reported the finished job as failed.
+        self.assertIn("/api/jobs/job-1/result", posts)
+        self.assertNotIn("/api/jobs/job-1/fail", posts)
 
 
 # --------------------------------------------------------------------------

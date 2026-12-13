@@ -497,3 +497,78 @@ func TestPersonThumbnailServesTheCachedFaceCrop(t *testing.T) {
 		t.Fatalf("the cached crop differs from the first response (%d vs %d bytes)", len(second), len(first))
 	}
 }
+
+// TestPersonThumbnailCachedCropSkipsTheExifQuery: the avatar path used to load
+// the asset with its exif row only to serve a static file, so a People-tab load
+// cost two statements per face. The statement count is the guard, not the clock:
+// a cached hit may read the asset row (it owns and types the response) but must
+// not touch asset_exif. The uncropped fallback still answers, which is where the
+// orientation is actually needed.
+func TestPersonThumbnailCachedCropSkipsTheExifQuery(t *testing.T) {
+	log := installQueryCounter(t)
+	ts := newCacheTestServer(t)
+	token, userID := signUpAdmin(t, ts.srv.URL)
+
+	photo := w5JPEG(t, 90, 40, 20)
+	resp, body := w5MultipartUpload(t, ts.srv.URL+"/api/assets", token, "exif.jpg", time.Now().UTC(), photo, nil)
+	w5RequireStatus(t, "upload", resp, http.StatusCreated)
+	assetID := w5StringField(t, w5DecodeMap(t, body), "id")
+
+	personID := store.NewUUIDv4()
+	if err := ts.st.UpsertPerson(&store.Person{ID: personID, OwnerID: userID, Name: "Bob"}); err != nil {
+		t.Fatalf("upsert person: %v", err)
+	}
+	if err := ts.st.UpsertAssetFace(&store.AssetFace{
+		AssetID: assetID, PersonID: &personID, OwnerID: userID,
+		ImageWidth: 96, ImageHeight: 64,
+		BoundingBoxX1: 10, BoundingBoxY1: 10, BoundingBoxX2: 40, BoundingBoxY2: 40,
+		SourceType: "machine-learning", IsVisible: true,
+	}); err != nil {
+		t.Fatalf("upsert face: %v", err)
+	}
+	face, err := ts.st.GetFaceForPerson(userID, personID, "")
+	if err != nil || face == nil {
+		t.Fatalf("GetFaceForPerson: %v (%v)", err, face)
+	}
+
+	avatar := func(label string) {
+		t.Helper()
+		resp, body := w5Do(t, http.MethodGet, ts.srv.URL+"/api/people/"+personID+"/thumbnail", token, nil, nil)
+		w5RequireStatus(t, label+" person thumbnail", resp, http.StatusOK)
+		if len(body) < 2 || body[0] != 0xFF || body[1] != 0xD8 {
+			t.Fatalf("%s person thumbnail is not a JPEG", label)
+		}
+	}
+	exifQueries := func() []string {
+		var hits []string
+		for _, query := range log.statements() {
+			if strings.Contains(query, "asset_exif") {
+				hits = append(hits, query)
+			}
+		}
+		return hits
+	}
+
+	// A miss builds and caches the crop; it may read anything it needs.
+	avatar("first")
+	if _, ok := ts.thumbs.Exists(face.ID, "face"); !ok {
+		t.Fatalf("the face crop was not written to the thumbnail cache")
+	}
+	log.reset()
+	avatar("cached")
+	if hits := exifQueries(); len(hits) != 0 {
+		t.Fatalf("a cached avatar issued %d asset_exif statements: %v", len(hits), hits)
+	}
+
+	// The uncropped fallback: with the crop and the source thumbnail gone, the
+	// only answer left is the rendered thumbnail, which is where the exif row is
+	// fetched again.
+	if err := os.Remove(ts.thumbs.PathFor(face.ID, "face")); err != nil {
+		t.Fatalf("remove cached crop: %v", err)
+	}
+	if err := os.Remove(ts.thumbs.PathFor(assetID, "thumbnail")); err != nil {
+		t.Fatalf("remove cached thumbnail: %v", err)
+	}
+	log.reset()
+	avatar("uncropped")
+}

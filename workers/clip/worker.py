@@ -311,10 +311,20 @@ class Tokenizer:
             for piece in self._bpe(word):
                 piece_id = self.encoder.get(piece)
                 if piece_id is None:
-                    # Unknown run of bytes: fall back to per-character ids rather
-                    # than dropping the word from the query.
-                    for ch in piece:
-                        ids.append(self.encoder[self.byte_encoder[ord(ch)]])
+                    # Unknown piece: fall back to per-character ids rather than
+                    # dropping the word from the query. `piece` is already in the
+                    # byte_encoder alphabet, so it is re-encoded here, not from
+                    # ord(ch) -- a remapped byte (ord >= 256) has no byte key,
+                    # and "</w>" is a marker, not four characters.
+                    had_eow = piece.endswith(self.END_OF_WORD)
+                    body = piece[:-len(self.END_OF_WORD)] if had_eow else piece
+                    for idx, ch in enumerate(body):
+                        sym = ch + self.END_OF_WORD if (had_eow and idx == len(body) - 1) else ch
+                        cid = self.encoder.get(sym)
+                        if cid is None:
+                            cid = self.encoder.get(ch)
+                        if cid is not None:
+                            ids.append(cid)
                 else:
                     ids.append(piece_id)
         ids = ids[: self.context - 1] + [self.eos]
@@ -632,6 +642,10 @@ def main(argv=None):
             job_type = job.get("type", "")
             asset_id = job.get("assetId", "")
             claim_token = job.get("claimToken", "")
+            # Only clip-text sets this, and the log line below names the job
+            # either way: an initialized value keeps a clip job with an empty
+            # assetId from raising NameError after its result was already posted.
+            query = ""
             try:
                 if job_type == "clip-text":
                     # The server stores the query in the job payload.
@@ -647,7 +661,7 @@ def main(argv=None):
                             {"workerId": args.worker_id, "claimToken": claim_token,
                              "result": json.dumps({"embedding": vec})})
                 total += 1
-                log(f"done {job_type} {asset_id or query}: {len(vec)}-d")
+                log(f"done {job_type} {asset_id or query or jid}: {len(vec)}-d")
             except HTTPStatusError as e:
                 if e.code == 409:
                     log(f"claim lost on {jid}; conforming to the new owner")

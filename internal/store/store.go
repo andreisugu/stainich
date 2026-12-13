@@ -468,6 +468,13 @@ var schemaStatements = []string{
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_assets_checksum_unique ON assets(owner_id, checksum) WHERE checksum != '' AND deleted_at IS NULL`,
 	`CREATE INDEX IF NOT EXISTS idx_assets_owner_visibility_date ON assets(owner_id, visibility, deleted_at, file_created_at DESC, id DESC)`,
 	`CREATE INDEX IF NOT EXISTS idx_assets_owner_date_id ON assets(owner_id, file_created_at DESC, id DESC)`,
+	// Unfiltered and type-filtered metadata search: the equality columns come
+	// first, then the sort columns, then the one column the filter reads but the
+	// page does not return. Both COUNT(*) and the ORDER BY ... LIMIT page then
+	// run inside the index, so a cover query never opens a table row it does not
+	// return and never builds a temp b-tree to sort.
+	`CREATE INDEX IF NOT EXISTS idx_assets_owner_type_del_date_vis ON assets(owner_id, type, deleted_at, file_created_at DESC, id DESC, visibility)`,
+	`CREATE INDEX IF NOT EXISTS idx_assets_owner_del_date_vis ON assets(owner_id, deleted_at, file_created_at DESC, id DESC, visibility)`,
 	`CREATE INDEX IF NOT EXISTS idx_assets_owner_favorite_date ON assets(owner_id, is_favorite, deleted_at, file_created_at DESC, id DESC)`,
 	`CREATE INDEX IF NOT EXISTS idx_assets_device ON assets(owner_id, device_id)`,
 	`DROP INDEX IF EXISTS idx_assets_timeline_bucket`,

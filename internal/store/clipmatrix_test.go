@@ -416,3 +416,90 @@ func TestClipMatrixUnmapWaitsForRunningScan(t *testing.T) {
 	close(stop)
 	wg.Wait()
 }
+
+// TestClipMatrixRebuildReenablesEmptyOwner: a cold start searches before the
+// first clip index exists, which disables the resident path for that owner with
+// "no vectors". The rebuild that follows is exactly what makes the owner
+// loadable, so it has to lift that reason and the next search has to map the
+// matrix for real.
+func TestClipMatrixRebuildReenablesEmptyOwner(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "clip.db")
+	s := openFileStore(t, dbPath)
+	defer s.Close()
+	u, err := s.CreateUser("cold@example.com", "Cold", "password123", false, "")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	_, queries, _ := graphFixture(t, s, u.ID, 400, 16)
+
+	// No clip index yet: this is the cold-start search that used to disable the
+	// owner for the life of the process.
+	if _, ok := s.SmartSearchResident(u.ID, queries[0], 10); ok {
+		t.Fatalf("resident path served a query with no vectors indexed")
+	}
+	if why := s.clipMat.disabled[u.ID]; why != clipMatrixNoVectors {
+		t.Fatalf("disable reason = %q, want %q", why, clipMatrixNoVectors)
+	}
+
+	if _, err := s.BuildClipIndex(16, nil); err != nil {
+		t.Fatalf("build clip index: %v", err)
+	}
+	if why, disabled := s.clipMat.disabled[u.ID]; disabled {
+		t.Fatalf("the rebuild left the owner disabled (%q)", why)
+	}
+
+	ids, ok := s.SmartSearchResident(u.ID, queries[0], 10)
+	if !ok || len(ids) == 0 {
+		t.Fatalf("resident path still unavailable after the rebuild (%d ids)", len(ids))
+	}
+	mat := s.clipMat.matrices[u.ID]
+	if mat == nil {
+		t.Fatalf("no resident matrix after the rebuild")
+	}
+	if clipMatrixFileCache && mat.mapped == nil {
+		t.Fatalf("the re-enabled matrix is not a mapping of the cache file")
+	}
+	if _, err := os.Stat(clipMatrixCachePath(filepath.Dir(dbPath), u.ID)); err != nil {
+		t.Fatalf("the re-enabled search wrote no cache file: %v", err)
+	}
+}
+
+// TestClipMatrixRebuildKeepsGuardrailDisabled: the memory guardrail is not a
+// cache entry. An owner dropped because the process is out of headroom stays
+// dropped across a rebuild — the rebuild changes the vectors, not the cap, and
+// re-trying on the next search would walk straight back into the OOM the
+// guardrail exists to avoid.
+func TestClipMatrixRebuildKeepsGuardrailDisabled(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "clip.db")
+	s := openFileStore(t, dbPath)
+	defer s.Close()
+	u, err := s.CreateUser("capped@example.com", "Capped", "password123", false, "")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	_, queries, _ := graphFixture(t, s, u.ID, 400, 16)
+	if _, err := s.BuildClipIndex(16, nil); err != nil {
+		t.Fatalf("build clip index: %v", err)
+	}
+
+	restore := clipMatrixLimit
+	clipMatrixLimit = 1
+	if _, ok := s.SmartSearchResident(u.ID, queries[0], 10); ok {
+		t.Fatalf("resident path served a query under a one-byte cap")
+	}
+	clipMatrixLimit = restore
+	why := s.clipMat.disabled[u.ID]
+	if why == "" || why == clipMatrixNoVectors {
+		t.Fatalf("guardrail disable reason = %q, want a memory reason", why)
+	}
+
+	if _, err := s.BuildClipIndex(16, nil); err != nil {
+		t.Fatalf("rebuild clip index: %v", err)
+	}
+	if got := s.clipMat.disabled[u.ID]; got != why {
+		t.Fatalf("the rebuild changed the guardrail reason from %q to %q", why, got)
+	}
+	if _, ok := s.SmartSearchResident(u.ID, queries[0], 10); ok {
+		t.Fatalf("the rebuild re-enabled an owner the guardrail dropped")
+	}
+}

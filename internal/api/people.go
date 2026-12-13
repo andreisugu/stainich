@@ -392,7 +392,10 @@ func (h *Handler) handlePersonThumbnail(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusNotFound, "person has no thumbnail")
 		return
 	}
-	asset, err := h.st.GetAsset(face.AssetID)
+	// The row without its exif: a cached avatar answers with a static file, and
+	// the exif is only the orientation the uncropped fallback needs, which
+	// w5ServeThumbnail fetches itself on a miss.
+	asset, err := h.st.GetAssetForThumb(face.AssetID)
 	if err != nil || asset.OwnerID != auth.User.ID {
 		writeError(w, http.StatusNotFound, "person thumbnail not found")
 		return
