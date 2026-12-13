@@ -159,7 +159,7 @@ justify an ffmpeg dependency, and each was declined on purpose.
   address in the worker's help text, and the author's email in a curl example. A
   scan that skips the files most likely to quote a real host is not a scan.
 
-## 5. Smart search: the worker's model is still wrong (open)
+## 5. Smart search: the worker's model was wrong (fixed in the worker; a deployment rebuild may still be owed)
 
 The 30,233 vectors Stainich had stored were not in CLIP space, and they are gone:
 on 2026-12-11 the real ones were imported from the old Immich database with
@@ -167,25 +167,38 @@ on 2026-12-11 the real ones were imported from the old Immich database with
 now comes from CLIP. `docs/ml-parity.md` has the measurement (0.9990 against
 Immich's vector, -0.0100 against ours) and the importer's contract.
 
-**What is still wrong.** Every *new* embedding is written by
-`workers/clip/worker.py`, whose default ONNX export is
+**What was still wrong, and is now fixed in the worker.** Every *new* embedding is
+written by `workers/clip/worker.py`, whose default ONNX export used to be
 `Xenova/clip-vit-base-patch32` **quantised** — not the `ViT-B-32__openai` model
-Immich runs. So uploads and the queued `clip` jobs are still getting vectors in
-the wrong space, and every query cached in `clip_text_embeddings` before the
-worker is fixed was produced by the same wrong encoder.
+Immich runs, so uploads and the queued `clip` jobs were getting vectors in the
+wrong space.
 
-Fixing it is its own item and needs, in this order:
+`workers/clip/worker.py` now defaults to Immich's own export
+(`immich-app/ViT-B-32__openai`) for **both** towers: the text tower's `int32`
+token ids are read off the model instead of assuming `int64`, the image path
+resizes `INTER_CUBIC` and centre-crops exactly as `visual/preprocess_cfg.json`
+declares, and the staged files carry the model key in their names
+(`vit-b-32-openai-*`) so a `--model-dir` left over from the Xenova export is never
+silently reused. The worker also honours any dtype the loaded graph declares, so
+pointing a flag at the `fp16/` variant still works.
 
-1. Point the worker at `ViT-B-32__openai` (open_clip weights, fp32 or fp16) for
-   **both** towers; `--clip-model`/`--clip-pretrained` already exist for that,
-   but the ONNX text tower has to come from the same checkpoint as the image
-   tower — that pairing is exactly what the 0.9990/-0.0100 split tested.
-2. Prove it the way this item did: post one photo to Immich's ML container and
-   to the worker, and compare the two vectors. 0.999 against Immich's stored
-   vector is the bar; anything under 0.99 is a different space again.
-3. `DELETE FROM clip_text_embeddings` and re-run `stainich clip-index` once the
-   worker answers with the right model, so stale query vectors and stale
-   quantised rows cannot outlive the fix.
+**What an existing deployment still has to do.** Vectors and query embeddings
+written before this are in the old space, and no code change can tell them apart
+from good ones, so rebuild once:
+
+```sql
+DELETE FROM clip_text_embeddings;   -- cached query vectors from the wrong encoder
+```
+
+then re-run `stainich clip-index` over the library (or re-queue the `clip` jobs)
+so stored image vectors come from the same checkpoint. The importer path
+(`stainich import-ml`, `docs/ml-parity.md`) stays the reference for what a correct
+vector scores: 0.9990 against Immich's stored vector, where the quantised Xenova
+encoder scored -0.0100.
+
+The rest of the item, for the record: prove any replacement the same way — post
+one photo to Immich's ML container and to the worker and compare the two vectors;
+anything under 0.99 is a different space again.
 
 ## 6. Smart search: the bucket index needs replacing (decision pending)
 

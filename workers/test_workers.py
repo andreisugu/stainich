@@ -26,10 +26,10 @@ Covered:
     tokenizer re-encodes a piece missing from the vocab instead of raising or
     emitting the characters of "</w>".
   * The media-thumb worker: claim -> streamed original -> rendered sizes ->
-    `thumbnail?size=`/`preview?size=` upload -> complete, all over one reused
-    connection; a decode error reports /fail and leaves no spool file behind; an
-    original over --max-bytes is refused the same way; ffmpeg/Pillow argv and the
-    Pillow-to-ffmpeg fallback.
+    `thumbnail?size=` uploads carrying the claim in the query string -> `/result`,
+    all over one reused connection; a decode error reports /fail and leaves no
+    spool file behind; an original over --max-bytes is refused the same way;
+    ffmpeg/Pillow argv and the Pillow-to-ffmpeg fallback.
   * Encoders/Embedder hand onnxruntime a session bounded to one inter-op thread
     and a small intra-op pool; the unused half of CLIP is never loaded.
   * Detector letterboxes into one reused canvas instead of allocating per photo.
@@ -1147,22 +1147,27 @@ class ThumbJobLoopTest(unittest.TestCase):
         self.assertGreater(calls[0]["size"], 0)  # the original really was spooled
         self.assertEqual(calls[0]["sizes"], ("thumbnail", "preview"))
 
+        # The claim travels in the query string of the rendition uploads, because
+        # the body is the JPEG itself rather than a JSON envelope.
+        thumbnail_url = "/api/jobs/job-1/thumbnail?size=thumbnail&workerId=thumb-test&claimToken=tok"
+        preview_url = "/api/jobs/job-1/thumbnail?size=preview&workerId=thumb-test&claimToken=tok"
+
         self.assertEqual(server.paths(), [
-            ("POST", "/api/stainich/jobs/claim"),
+            ("POST", "/api/jobs/claim"),
             ("GET", "/api/assets/asset-1/original"),
-            ("POST", "/api/stainich/jobs/job-1/thumbnail?size=thumbnail"),
-            ("POST", "/api/stainich/jobs/job-1/thumbnail?size=preview"),
-            ("POST", "/api/stainich/jobs/job-1/complete"),
+            ("POST", thumbnail_url),
+            ("POST", preview_url),
+            ("POST", "/api/jobs/job-1/result"),
         ])
         self.assertEqual(server.connections, 1)  # one pooled socket for all five
 
-        thumbnail = server.bodies["/api/stainich/jobs/job-1/thumbnail?size=thumbnail"]
+        thumbnail = server.bodies[thumbnail_url]
         self.assertEqual(thumbnail, b"\xff\xd8\xff\xe0thumbnail")
         content_types = {path: kind for method, path, kind in server.requests
                          if "thumbnail?size=" in path}
         self.assertEqual(set(content_types.values()), {"image/jpeg"})
 
-        complete = json.loads(server.bodies["/api/stainich/jobs/job-1/complete"])
+        complete = json.loads(server.bodies["/api/jobs/job-1/result"])
         self.assertEqual(complete["result"], {"sizes": ["thumbnail", "preview"]})
         self.assertEqual(complete["claimToken"], "tok")
 
@@ -1177,10 +1182,10 @@ class ThumbJobLoopTest(unittest.TestCase):
         with mock.patch.object(THUMB, "render_job", render):
             self.assertEqual(self.run_worker(server), 0)
 
-        self.assertIn(("POST", "/api/stainich/jobs/job-1/fail"), server.paths())
-        self.assertNotIn(("POST", "/api/stainich/jobs/job-1/complete"), server.paths())
+        self.assertIn(("POST", "/api/jobs/job-1/fail"), server.paths())
+        self.assertNotIn(("POST", "/api/jobs/job-1/result"), server.paths())
         self.assertFalse([path for _m, path in server.paths() if "thumbnail?size=" in path])
-        failure = json.loads(server.bodies["/api/stainich/jobs/job-1/fail"])
+        failure = json.loads(server.bodies["/api/jobs/job-1/fail"])
         self.assertIn("ffmpeg wrote no frame", failure["error"])
         self.assertEqual(os.listdir(self.spool), [])
 
@@ -1193,8 +1198,8 @@ class ThumbJobLoopTest(unittest.TestCase):
         with mock.patch.object(THUMB, "render_job", render):
             self.assertEqual(self.run_worker(server, "--max-bytes", 64), 0)
 
-        self.assertIn(("POST", "/api/stainich/jobs/job-1/fail"), server.paths())
-        failure = json.loads(server.bodies["/api/stainich/jobs/job-1/fail"])
+        self.assertIn(("POST", "/api/jobs/job-1/fail"), server.paths())
+        failure = json.loads(server.bodies["/api/jobs/job-1/fail"])
         self.assertIn("max-bytes", failure["error"])
         self.assertEqual(os.listdir(self.spool), [])
 
@@ -1209,7 +1214,7 @@ class ThumbJobLoopTest(unittest.TestCase):
     def test_an_empty_queue_exits_without_a_failure(self):
         server = self.start_server(jobs=[])
         self.assertEqual(self.run_worker(server), 0)
-        self.assertEqual(server.paths(), [("POST", "/api/stainich/jobs/claim")])
+        self.assertEqual(server.paths(), [("POST", "/api/jobs/claim")])
 
 
 # Default sizes, spelled out here so the test does not read them off the module.

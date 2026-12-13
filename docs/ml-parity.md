@@ -34,11 +34,15 @@ vectors Immich computed are data.
 
 ## Where the bad vectors come from
 
-`workers/clip/worker.py` builds ONNX sessions from `Xenova/clip-vit-base-patch32`,
-and by default it loads the **quantised** encoder exports (`*_quantized.onnx`).
-Immich runs `ViT-B-32__openai` through open_clip in torch. Same architecture
-family, different weights, different preprocessing, different quantisation — and
-the result above.
+`workers/clip/worker.py` used to build ONNX sessions from
+`Xenova/clip-vit-base-patch32`, and by default it loaded the **quantised**
+encoder exports (`*_quantized.onnx`). Immich runs `ViT-B-32__openai` through
+open_clip in torch. Same architecture family, different weights, different
+preprocessing, different quantisation — and the result above.
+
+The worker's defaults are now that same `ViT-B-32__openai` export for both
+towers, so new embeddings are in Immich's space; §5 of `docs/release-todo.md`
+carries what an existing deployment still has to rebuild.
 
 This document does not fix the worker. It stops depending on it:
 
@@ -422,13 +426,13 @@ Two things this did not solve, both measured:
 
 Three things, in the order they matter.
 
-1. **New uploads still get embeddings from the wrong model.** Every `clip` job
-   after this import is still answered by `workers/clip/worker.py`, whose default
-   export is `Xenova/clip-vit-base-patch32` **quantised**. Those vectors are the
-   ones that matched Immich at -0.0100. Until that worker is pointed at
-   `ViT-B-32__openai` for both towers and proven the same way (post one photo to
-   both, compare: 0.999 is the bar), anything uploaded is embedded into the wrong
-   space and slowly undoes this import. `docs/release-todo.md` §5 carries it.
+1. **Vectors written before the worker was fixed are still in the wrong space.**
+   `workers/clip/worker.py` now defaults to `ViT-B-32__openai` for both towers,
+   so `clip` jobs from here on land in Immich's space, but everything the old
+   quantised encoder wrote (and every query it cached) matched Immich at -0.0100
+   and cannot be told apart afterwards. A deployment that ran the old worker has
+   to `DELETE FROM clip_text_embeddings` and rebuild the index once, which
+   `docs/release-todo.md` §5 carries.
 
 2. **Smart search now trades memory for recall, and the trade is live.** The
    resident matrix returns 9.8 of 10 exact neighbours at ~1 s per query and

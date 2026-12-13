@@ -371,6 +371,44 @@ func renderVideoPlaceholder(size string) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// WriteRendition stores bytes a worker already encoded as one of the cache's
+// variants, atomically, and charges them to the eviction sweeper. The bytes are
+// used verbatim, with no re-encode, because the worker's decoder, not this
+// process, is what made them; the cache's job is only to put them where Exists
+// will find them and to keep a concurrent reader from seeing a half-written
+// file.
+func (c *ThumbCache) WriteRendition(assetID, size string, data []byte) (string, error) {
+	path := c.PathFor(assetID, size)
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", fmt.Errorf("media: create rendition dir %s: %w", dir, err)
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-thumb-*")
+	if err != nil {
+		return "", fmt.Errorf("media: create temp rendition: %w", err)
+	}
+	name := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(name)
+		return "", fmt.Errorf("media: write rendition %s: %w", path, err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(name)
+		return "", fmt.Errorf("media: close temp rendition: %w", err)
+	}
+	if err := os.Chmod(name, 0o644); err != nil {
+		os.Remove(name)
+		return "", fmt.Errorf("media: chmod temp rendition: %w", err)
+	}
+	if err := os.Rename(name, path); err != nil {
+		os.Remove(name)
+		return "", fmt.Errorf("media: rename rendition into place: %w", err)
+	}
+	c.NotifyWrite(int64(len(data)))
+	return path, nil
+}
+
 func (c *ThumbCache) writeJPEG(path string, img image.Image) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {

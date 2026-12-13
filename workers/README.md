@@ -29,16 +29,29 @@ cannot decode itself.
   `GET /api/jobs/{id}/image?size=preview` serves the pixels,
   `GET /api/jobs/{id}/faces` serves detected faces for embedding.
 
-The media-thumb worker uses the same protocol under the `stainich` group, because
-it feeds server state rather than producing an ML result:
+The media-thumb worker speaks the same `/api/jobs/*` group as the ML workers. Only
+the answer differs: two files instead of a row.
 
 | Call | Purpose |
 |---|---|
-| `POST /api/stainich/jobs/claim` | claim `media-thumb` jobs (`limit: 1`) |
+| `POST /api/jobs/claim` | claim `media-thumb` jobs (`limit: 1`) |
 | `GET /api/assets/{assetId}/original` | the bytes, streamed to a temp file |
-| `POST /api/stainich/jobs/{id}/thumbnail?size=thumbnail` \| `?size=preview` | one raw JPEG each |
-| `POST /api/stainich/jobs/{id}/complete` | `{"result": {"sizes": [...]}}` |
-| `POST /api/stainich/jobs/{id}/fail` | `{"error": ...}` when nothing rendered |
+| `POST /api/jobs/{id}/thumbnail?size=thumbnail` or `size=preview`, plus `workerId` + `claimToken` | one raw JPEG each, written into the thumbnail cache |
+| `POST /api/jobs/{id}/result` | `{"workerId", "claimToken", "result": {"sizes": [...]}}` |
+| `POST /api/jobs/{id}/fail` | `{"workerId", "claimToken", "error": ...}` when nothing rendered |
+
+The rendition route takes the JPEG as the request body, so the claim that owns the
+job travels in the query string (`?workerId=&claimToken=`; `X-Worker-Id` and
+`X-Claim-Token` do the same). A claim that was reclaimed answers `409 claim_lost`
+and the upload is refused rather than overwriting the new owner's file.
+
+**How jobs get queued.** Nothing asks for them by hand: the server queues one
+`media-thumb` job per asset it cannot render itself — a video whose codec this
+build has no decoder for (HEVC, VP9, AVI, MTS), a build compiled without the video
+decoder at all, or a still in a format no registered decoder reads (HEIC, AVIF,
+JXL). The queue keeps one row per (type, asset), so a grid that scrolls past the
+same clip queues it once; once a rendition lands, the asset's remembered
+permanent failure is dropped and the next request serves the real thumbnail.
 
 ### What `thumb/worker.py` does per job
 

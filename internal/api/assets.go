@@ -6,8 +6,10 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
 	"io"
 	"log"
 	"net/http"
@@ -1117,6 +1119,15 @@ func (c *videoFailureCache) put(assetID string) {
 	c.entries[assetID] = now.Add(videoFailureCacheTTL)
 }
 
+// delete forgets one asset's failure. It is what makes a rendered thumbnail
+// visible: the worker that rendered it says so here, and the next request finds
+// the file instead of the remembered "never renders" answer.
+func (c *videoFailureCache) delete(assetID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.entries, assetID)
+}
+
 // w5PermanentVideoFailure reports whether a decode error is a property of the
 // file rather than of this attempt at it. The decoder names both cases it can
 // never recover from, so the message is the contract.
@@ -1127,6 +1138,30 @@ func w5PermanentVideoFailure(err error) bool {
 	message := err.Error()
 	return strings.Contains(message, "unsupported codec") ||
 		strings.Contains(message, "is not read by the demuxer")
+}
+
+// enqueueMediaThumb hands one asset to an offloaded worker, which has the video
+// and image decoders this process does not: the job carries the media type and
+// the file name so the worker picks its decoder without another request.
+//
+// It is best effort and bounded: a failure is logged and the caller carries on
+// with the placeholder it was going to serve anyway, and the queue keeps one row
+// per (type, asset), so a grid that scrolls past the same HEVC clip asks for it
+// once rather than once per tile.
+func (h *Handler) enqueueMediaThumb(asset *store.Asset) {
+	if h.st == nil || asset == nil || asset.ID == "" {
+		return
+	}
+	payload, err := json.Marshal(map[string]string{
+		"type":             asset.Type,
+		"originalFileName": asset.OriginalFileName,
+	})
+	if err != nil {
+		return
+	}
+	if err := h.st.EnqueueJobWithPayload("media-thumb", asset.ID, string(payload)); err != nil {
+		log.Printf("thumbnail: could not queue media-thumb for %s: %v", asset.ID, err)
+	}
 }
 
 // videoFrameThumbnail renders a thumbnail from the first frame of a video. It
@@ -1147,9 +1182,12 @@ func (h *Handler) videoFrameThumbnail(ctx context.Context, asset *store.Asset, s
 		return "", false
 	}
 	// failPermanent also remembers the outcome, so a grid full of HEVC clips
-	// costs one router read each rather than one per tile.
+	// costs one router read each rather than one per tile, and it is the one
+	// place that hands the clip to a worker: this build cannot decode it now,
+	// and no retry here ever will.
 	failPermanent := func(format string, args ...any) (string, bool) {
 		h.videoFailures.put(asset.ID)
+		h.enqueueMediaThumb(asset)
 		return fail(format, args...)
 	}
 	if h.dav == nil || asset.OriginalPath == "" {
@@ -1169,6 +1207,12 @@ func (h *Handler) videoFrameThumbnail(ctx context.Context, asset *store.Asset, s
 	}
 
 	if !vthumb.Enabled() {
+		// This build has no video decoder at all, so every frame would be the
+		// placeholder. Remembering it as a permanent failure is honest: the
+		// property belongs to the build, not to the attempt, and it keeps the
+		// queue from being asked once per tile.
+		h.videoFailures.put(asset.ID)
+		h.enqueueMediaThumb(asset)
 		return "", false
 	}
 	release, ok := w5AcquireDecode(ctx)
@@ -1348,6 +1392,14 @@ func (h *Handler) w5ServeThumbnail(w http.ResponseWriter, r *http.Request, asset
 		return
 	}
 	if err != nil {
+		// A container no registered decoder reads (HEIC, HEIF, AVIF, JXL) is
+		// exactly the work an offloaded worker can do, so the asset is queued
+		// once and the caller still gets its error. A different decode failure
+		// is this build failing at something it can do, and a worker would not
+		// help.
+		if errors.Is(err, image.ErrFormat) {
+			h.enqueueMediaThumb(asset)
+		}
 		writeError(w, http.StatusInternalServerError, "could not render thumbnail")
 		return
 	}

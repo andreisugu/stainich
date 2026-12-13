@@ -1,13 +1,17 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"image/jpeg"
+	"io"
 	"log"
 	"net/http"
 	"slices"
 	"strings"
 
+	"github.com/andreisugu/stainich/internal/media"
 	"github.com/andreisugu/stainich/internal/store"
 )
 
@@ -58,6 +62,12 @@ func (h *Handler) handleClaimJobs(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0, len(jobs))
 	for i := range jobs {
 		j := &jobs[i]
+		// The payload travels with the claim. Without it a worker that renders
+		// renditions cannot tell a video from a still without a second request.
+		var payload any = map[string]any{}
+		if j.Payload != "" {
+			_ = json.Unmarshal([]byte(j.Payload), &payload)
+		}
 		out = append(out, map[string]any{
 			"id":         j.ID,
 			"type":       j.Type,
@@ -65,6 +75,7 @@ func (h *Handler) handleClaimJobs(w http.ResponseWriter, r *http.Request) {
 			"attempts":   j.Attempts,
 			"claimToken": j.ClaimToken,
 			"leaseUntil": j.LeaseUntil,
+			"payload":    payload,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"jobs": out})
@@ -76,16 +87,16 @@ func (h *Handler) handleJobResult(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		WorkerID   string `json:"workerId"`
-		ClaimToken string `json:"claimToken"`
-		Result     string `json:"result"`
+		WorkerID   string          `json:"workerId"`
+		ClaimToken string          `json:"claimToken"`
+		Result     json.RawMessage `json:"result"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 	err := h.st.CompleteJob(r.PathValue("id"), strings.TrimSpace(req.WorkerID),
-		strings.TrimSpace(req.ClaimToken), req.Result)
+		strings.TrimSpace(req.ClaimToken), jobResultString(req.Result))
 	if errors.Is(err, store.ErrClaimLost) {
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"error": "Claim lost", "message": "another worker owns this job", "code": "claim_lost", "statusCode": 409,
@@ -101,6 +112,23 @@ func (h *Handler) handleJobResult(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// jobResultString turns the request's `result` into the opaque string the store
+// keeps. The ONNX workers send a JSON string (their payload is already
+// serialised); a worker whose answer is a small object, like the media-thumb
+// worker's {"sizes": [...]}, sends the object itself. Both name the same string,
+// so both are accepted rather than making every worker encode its own envelope.
+func jobResultString(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var quoted string
+	if err := json.Unmarshal(raw, &quoted); err == nil {
+		return quoted
+	}
+	return trimmed
 }
 
 func (h *Handler) handleJobFail(w http.ResponseWriter, r *http.Request) {
@@ -314,4 +342,143 @@ func (h *Handler) handleJobImage(w http.ResponseWriter, r *http.Request) {
 		size = "preview"
 	}
 	h.w5ServeThumbnail(w, r, asset, w5NormalizeThumbSize(size))
+}
+
+// mediaThumbMaxBytes bounds one uploaded rendition. Both renditions are JPEGs
+// whose long edge is at most 1440 px, so 4 MiB is generous; the cap is what
+// keeps a hostile body from filling the thumbnail cache in one request.
+const mediaThumbMaxBytes = 4 << 20
+
+// mediaThumbSizes are the variants the cache stores and every thumbnail route
+// serves. Anything else would be written to a file nothing reads back.
+var mediaThumbSizes = map[string]struct{}{"thumbnail": {}, "preview": {}}
+
+// jobClaimCredentials reads the claim a worker presents to a route that uploads
+// a body rather than a JSON result: the thumbnail route carries raw JPEG bytes,
+// so the claim travels in the query string or in headers.
+func jobClaimCredentials(r *http.Request) (workerID, claimToken string) {
+	query := r.URL.Query()
+	workerID = strings.TrimSpace(query.Get("workerId"))
+	if workerID == "" {
+		workerID = strings.TrimSpace(r.Header.Get("X-Worker-Id"))
+	}
+	claimToken = strings.TrimSpace(query.Get("claimToken"))
+	if claimToken == "" {
+		claimToken = strings.TrimSpace(r.Header.Get("X-Claim-Token"))
+	}
+	return workerID, claimToken
+}
+
+// handleJobThumbnail accepts one rendition a media-thumb worker rendered. The
+// bytes are the job's answer, so they land in the thumbnail cache where every
+// thumbnail route already looks, and the asset's remembered permanent failure is
+// dropped: the next grid request finds this file instead of the placeholder.
+//
+// The body is a raw JPEG rather than JSON because it is already a JPEG: a base64
+// envelope would cost a third more of the worker's uplink for no gain.
+func (h *Handler) handleJobThumbnail(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireWorker(w, r)
+	if auth == nil {
+		return
+	}
+	size := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("size")))
+	if size == "" {
+		size = "thumbnail"
+	}
+	if _, ok := mediaThumbSizes[size]; !ok {
+		writeError(w, http.StatusBadRequest, `size must be "thumbnail" or "preview"`)
+		return
+	}
+	jobID := r.PathValue("id")
+	job, err := h.st.GetJob(jobID)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && job == nil) {
+		writeError(w, http.StatusNotFound, "job not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not load job")
+		return
+	}
+	if job.Type != "media-thumb" {
+		writeError(w, http.StatusBadRequest, "job is not a media-thumb job")
+		return
+	}
+	// A rendition stored under a claim that has been reclaimed would overwrite
+	// the new owner's work with the stale worker's, so the claim is checked
+	// before a byte is buffered.
+	workerID, claimToken := jobClaimCredentials(r)
+	if err := h.st.VerifyJobClaim(jobID, workerID, claimToken); err != nil {
+		if errors.Is(err, store.ErrClaimLost) {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error": "Claim lost", "message": "another worker owns this job", "code": "claim_lost", "statusCode": 409,
+			})
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "could not verify claim")
+		return
+	}
+	if h.thumbs == nil {
+		writeError(w, http.StatusInternalServerError, "thumbnail cache not available")
+		return
+	}
+	// One byte over the limit is read on purpose: a body of exactly the limit has
+	// to be accepted, and a longer one has to be recognised as longer rather than
+	// silently truncated into a valid JPEG.
+	body, err := io.ReadAll(io.LimitReader(r.Body, mediaThumbMaxBytes+1))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "could not read thumbnail body")
+		return
+	}
+	if len(body) == 0 {
+		writeError(w, http.StatusBadRequest, "empty thumbnail body")
+		return
+	}
+	if len(body) > mediaThumbMaxBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "thumbnail is larger than 4 MiB")
+		return
+	}
+	// A real JPEG, not merely bytes claiming to be one: the file lands in the
+	// cache, where every later reader trusts it to be an image.
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(body))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "body is not a JPEG image")
+		return
+	}
+	if _, err := h.thumbs.WriteRendition(job.AssetID, size, body); err != nil {
+		log.Printf("jobs: store %s rendition for %s: %v", size, job.AssetID, err)
+		writeError(w, http.StatusInternalServerError, "could not store thumbnail")
+		return
+	}
+	h.videoFailures.delete(job.AssetID)
+	if size == "thumbnail" {
+		h.w5StoreWorkerThumbhash(job.AssetID, body, cfg.Width, cfg.Height)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"stored": true, "size": size, "bytes": len(body),
+	})
+}
+
+// w5StoreWorkerThumbhash fills in an asset's ThumbHash from a rendition a worker
+// rendered, and only when the asset has none. It is best effort: the blurred
+// placeholder a grid shows while a tile loads is worth having, but a failure here
+// must never turn a stored thumbnail into an error the worker would retry.
+func (h *Handler) w5StoreWorkerThumbhash(assetID string, body []byte, width, height int) {
+	if width <= 0 || height <= 0 {
+		return
+	}
+	asset, err := h.st.GetAsset(assetID)
+	if err != nil || asset == nil || asset.Thumbhash != "" {
+		return
+	}
+	img, err := jpeg.Decode(bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	hash := media.EncodeThumbHashBase64(img)
+	if hash == "" {
+		return
+	}
+	if err := h.st.UpdateThumbhash(assetID, hash); err != nil {
+		log.Printf("jobs: store thumbhash for %s: %v", assetID, err)
+	}
 }

@@ -45,6 +45,14 @@ func (s *Store) EnqueueJob(jobType, assetID string) error {
 	return s.enqueueJobTx(s.db, jobType, assetID, "")
 }
 
+// EnqueueJobWithPayload queues a job together with the payload its worker needs
+// to do it, e.g. the media type an offloaded rendition should be rendered as.
+// The payload travels to the worker in the claim response, so no extra request
+// is needed to learn it.
+func (s *Store) EnqueueJobWithPayload(jobType, assetID, payload string) error {
+	return s.enqueueJobTx(s.db, jobType, assetID, payload)
+}
+
 // enqueueJobTx queues inside an existing transaction (or *sql.DB).
 func (s *Store) enqueueJobTx(ex execer, jobType, assetID, payload string) error {
 	now := ts(time.Now().UTC())
@@ -591,6 +599,39 @@ func (s *Store) JobDepths(only string) ([]JobDepth, error) {
 	return out, rows.Err()
 }
 
+// VerifyJobClaim reports whether workerID still owns jobID's active claim: the
+// job is claimed, that worker took it with that token, and the lease has not run
+// out. A caller that lost the job to a reclaim gets ErrClaimLost and must
+// discard its local result, exactly as CompleteJob tells it; a job that is gone
+// gets ErrNotFound.
+//
+// It exists for the routes that upload a job's output *body* rather than a
+// result: those carry their claim in the query string or headers, and a
+// rendition must never be stored under a claim another worker now owns.
+func (s *Store) VerifyJobClaim(id, workerID, claimToken string) error {
+	if workerID == "" || claimToken == "" {
+		return ErrClaimLost
+	}
+	var status, claimedBy, leaseID, leaseUntil string
+	err := s.reader().QueryRow(`SELECT status, claimed_by, lease_id, lease_until
+		FROM jobs WHERE id = ?`, id).Scan(&status, &claimedBy, &leaseID, &leaseUntil)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("store: verify job claim: %w", err)
+	}
+	if status != "claimed" || claimedBy != workerID || leaseID != claimToken {
+		return ErrClaimLost
+	}
+	// An expired lease is handed to the next claimant at any moment, so the
+	// output it would answer is no longer this caller's to write.
+	if leaseUntil != "" && leaseUntil < ts(time.Now().UTC()) {
+		return ErrClaimLost
+	}
+	return nil
+}
+
 // jobNeedsResult reports whether a job type is meaningless without a result.
 func jobNeedsResult(jobType string) bool {
 	switch jobType {
@@ -604,10 +645,12 @@ func jobNeedsResult(jobType string) bool {
 // own table by the completing transaction. For those types the copy in
 // jobs.result is dead weight, so CompleteJob stores an empty string; clip-text
 // keeps its result because the embedding it carries is the answer a waiting
-// search reads back.
+// search reads back. media-thumb belongs here too: its output is the JPEG in the
+// thumbnail cache, and the `{"sizes": [...]}` it reports is a receipt no reader
+// looks at.
 func jobPersistsResult(jobType string) bool {
 	switch jobType {
-	case "clip", "ocr", "face", "face-embed":
+	case "clip", "ocr", "face", "face-embed", "media-thumb":
 		return true
 	}
 	return false

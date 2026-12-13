@@ -1924,6 +1924,18 @@ func (s *Store) UpdateThumbhashAndDims(assetID, thumbhash string, w, h int) erro
 	return s.requireAffected(res, "asset", assetID)
 }
 
+// UpdateThumbhash stores a ThumbHash computed from a rendition a worker
+// rendered. It touches the hash alone: the asset's width and height describe the
+// original, and a 250 px thumbnail must not overwrite them.
+func (s *Store) UpdateThumbhash(assetID, thumbhash string) error {
+	res, err := s.db.Exec(`UPDATE assets SET thumbhash = ?, updated_at = ?, update_id = ?
+		WHERE id = ?`, thumbhash, ts(time.Now().UTC()), NewUpdateID(), assetID)
+	if err != nil {
+		return fmt.Errorf("store: update thumbhash: %w", err)
+	}
+	return s.requireAffected(res, "asset", assetID)
+}
+
 func chunkStrings(vals []string, size int) [][]string {
 	if size <= 0 {
 		size = 100

@@ -385,6 +385,7 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("GET /api/jobs/{id}/image", h.handleJobImage)
 	mux.HandleFunc("GET /api/jobs/{id}/faces", h.handleJobFaces)
 	mux.HandleFunc("GET /api/jobs/{id}", h.handleJobDetail)
+	mux.HandleFunc("POST /api/jobs/{id}/thumbnail", h.handleJobThumbnail)
 	mux.HandleFunc("POST /api/jobs/{id}/result", h.handleJobResult)
 	mux.HandleFunc("POST /api/jobs/{id}/fail", h.handleJobFail)
 

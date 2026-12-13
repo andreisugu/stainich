@@ -10,12 +10,14 @@ them. The dependencies are the standard library plus `ffmpeg`; Pillow is used
 when it is installed because it decodes stills faster and honours EXIF
 orientation, and ffmpeg is the fallback for anything it cannot open.
 
-Job contract:
-  POST /api/stainich/jobs/claim         {"workerId", "types": ["media-thumb"], ...}
-  GET  /api/assets/{assetId}/original   the bytes, streamed to a temp file
-  POST /api/stainich/jobs/{id}/thumbnail?size=thumbnail|preview   (raw JPEG body)
-  POST /api/stainich/jobs/{id}/complete {"result": {"sizes": [...]}}
-  POST /api/stainich/jobs/{id}/fail     {"error": "..."}
+Job contract (the same `/api/jobs/*` group the ML workers use):
+  POST /api/jobs/claim                 {"workerId", "types": ["media-thumb"], ...}
+  GET  /api/assets/{assetId}/original  the bytes, streamed to a temp file
+  POST /api/jobs/{id}/thumbnail?size=thumbnail|preview&workerId=&claimToken=
+                                       one raw JPEG body per rendition
+  POST /api/jobs/{id}/result           {"workerId", "claimToken",
+                                        "result": {"sizes": [...]}}
+  POST /api/jobs/{id}/fail             {"workerId", "claimToken", "error": "..."}
 
 Config (env or --flags): STAINICH_URL / STAINICH_KEY(_FILE) / WORKER_ID / LEASE.
 """
@@ -192,12 +194,8 @@ VIDEO_EXTENSIONS = frozenset((
     ".h265",
 ))
 
-CLAIM_PATH = "/api/stainich/jobs/claim"
-HEARTBEAT_PATH = "/api/stainich/jobs/heartbeat"
-# The jobs group moved to /api/stainich in the same release that added this
-# worker. A server that still answers only the old heartbeat path is not a reason
-# to let a lease lapse mid-download, so the first 404 switches over for good.
-LEGACY_HEARTBEAT_PATH = "/api/jobs/heartbeat"
+CLAIM_PATH = "/api/jobs/claim"
+HEARTBEAT_PATH = "/api/jobs/heartbeat"
 
 
 def _retry(client, send):
@@ -287,6 +285,18 @@ def upload_jpeg(client, path, data, timeout=120):
         return len(data)
 
     return _retry(client, send)
+
+
+def thumbnail_path(job_id, size, worker_id, claim_token):
+    """The rendition upload URL, with the claim it belongs to.
+
+    The route takes a raw JPEG body rather than a JSON envelope, so the claim
+    travels in the query string; the server stores nothing under a claim that has
+    been reclaimed by another worker.
+    """
+    query = urllib.parse.urlencode({"size": size, "workerId": worker_id,
+                                    "claimToken": claim_token})
+    return f"/api/jobs/{urllib.parse.quote(str(job_id), safe='')}/thumbnail?{query}"
 
 
 def job_kind(payload):
@@ -447,28 +457,23 @@ def main(argv=None):
     signal.signal(signal.SIGTERM, stop)
 
     stop_heartbeat = threading.Event()
-    heartbeat_path = [HEARTBEAT_PATH]
 
     def heartbeat():
         interval = max(15, args.lease // 3)
         while not stop_heartbeat.wait(interval):
             try:
-                client.json("POST", heartbeat_path[0],
+                client.json("POST", HEARTBEAT_PATH,
                             {"workerId": args.worker_id, "leaseSeconds": args.lease})
-            except HTTPStatusError as e:
-                if e.code in (404, 405) and heartbeat_path[0] != LEGACY_HEARTBEAT_PATH:
-                    log(f"{heartbeat_path[0]} is not served; beating on {LEGACY_HEARTBEAT_PATH}")
-                    heartbeat_path[0] = LEGACY_HEARTBEAT_PATH
-                else:
-                    log(f"heartbeat failed: {e}")
             except Exception as e:
+                # A missed beat is not fatal: the lease is minutes long, so the
+                # next beat is what actually has to arrive.
                 log(f"heartbeat failed: {e}")
 
     threading.Thread(target=heartbeat, daemon=True).start()
 
     def report_failure(job_id, claim_token, message):
         try:
-            client.json("POST", f"/api/stainich/jobs/{job_id}/fail",
+            client.json("POST", f"/api/jobs/{job_id}/fail",
                         {"workerId": args.worker_id, "claimToken": claim_token,
                          "error": message})
             return True
@@ -544,10 +549,11 @@ def main(argv=None):
                     if not path:
                         continue
                     with open(path, "rb") as jpeg:
-                        upload_jpeg(client, f"/api/stainich/jobs/{jid}/thumbnail?size={name}",
+                        upload_jpeg(client, thumbnail_path(jid, name, args.worker_id,
+                                                           claim_token),
                                     jpeg.read())
                     sizes.append(name)
-                client.json("POST", f"/api/stainich/jobs/{jid}/complete",
+                client.json("POST", f"/api/jobs/{jid}/result",
                             {"workerId": args.worker_id, "claimToken": claim_token,
                              "result": {"sizes": sizes}})
                 total += 1
