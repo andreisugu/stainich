@@ -158,7 +158,12 @@ class Reply:
             return {}
 
     def header(self, name):
-        return self.headers.get(name.lower(), "")
+        return " ".join(self.headers.get(name.lower(), []))
+
+    def cookies(self):
+        """Every Set-Cookie value, kept apart so each one can be checked. The
+        values themselves are credentials and are never printed."""
+        return self.headers.get("set-cookie", [])
 
     def text(self, limit=90):
         return self.body[:limit].decode("utf-8", "replace").replace("\n", " ")
@@ -200,7 +205,10 @@ def call(method, path, body=None, headers=None, token=None, admin=False,
         seconds = time.monotonic() - started
         collected = {}
         for name, value in response.getheaders():
-            collected[name.lower()] = value
+            # A response carries several Set-Cookie lines and a dict keyed by
+            # name would silently keep only the last one, which is how a cookie
+            # that is missing HttpOnly hides behind one that has it.
+            collected.setdefault(name.lower(), []).append(value)
         return Reply(response.status, raw, collected, seconds)
     except Exception as err:  # a transport failure is a failed check, not a crash
         return Reply(0, b"", {}, time.monotonic() - started,
@@ -399,14 +407,22 @@ def family_auth():
     if not token:
         return False
 
-    lowered = reply.headers.get("set-cookie", "").lower()
-    has_http_only = "httponly" in lowered
-    has_samesite = "samesite" in lowered
-    has_secure = "secure" in lowered
-    check("login Set-Cookie is HttpOnly; Secure; SameSite",
-          has_http_only and has_samesite and has_secure, reply.status,
-          reply.seconds, "HttpOnly=%s Secure=%s SameSite=%s" % (
-              has_http_only, has_secure, has_samesite))
+    # The session credential is the access-token cookie, and it is the one that
+    # must be HttpOnly. The two companion cookies the web client reads carry the
+    # auth type and a flag, and are deliberately readable, so asserting HttpOnly
+    # across all of them would be wrong. Values are never printed.
+    cookies = reply.cookies()
+    access = next((item for item in cookies
+                   if item.lower().startswith("immich_access_token=")), "")
+    access_lower = access.lower()
+    has_http_only = "httponly" in access_lower
+    has_samesite = "samesite" in access_lower
+    has_secure = "secure" in access_lower
+    check("login access-token cookie is HttpOnly; Secure; SameSite",
+          bool(access) and has_http_only and has_samesite and has_secure,
+          reply.status, reply.seconds,
+          "%d cookies, access-token HttpOnly=%s Secure=%s SameSite=%s" % (
+              len(cookies), has_http_only, has_secure, has_samesite))
 
     reply = json_call("POST", "/api/auth/validateToken", {}, token=token, timeout=20)
     expect_status("POST /api/auth/validateToken", reply, (200, 201),
@@ -562,11 +578,21 @@ def locked_folder_isolation(token):
     expect_status("POST /api/albums (locked-folder fixture)", reply, (200, 201),
                   "id=%s" % album_id[:8])
 
+    # Clear any PIN a previous run left behind before setting one: PinSetupDto
+    # refuses an account that already has a PIN, and a run that died between
+    # setting and clearing it must not poison the next one. The reset always
+    # verifies the account password and is a no-op when no PIN is set.
+    reply = json_call("DELETE", "/api/auth/pin-code", {"password": PASSWORD},
+                      token=token, timeout=25)
+    expect_status("DELETE /api/auth/pin-code (clean slate)", reply, (200, 204),
+                  "no PIN before the lock test")
+
     pin = "%06d" % random.randint(0, 999999)
     reply = json_call("POST", "/api/auth/pin-code", {"pinCode": pin},
                       token=token, timeout=25)
-    pin_set = reply.status in (200, 201)
-    expect_status("POST /api/auth/pin-code (temporary PIN)", reply, (200, 201),
+    # PinSetupDto answers 204 with no body, like the rest of the auth writes.
+    pin_set = reply.status in (200, 201, 204)
+    expect_status("POST /api/auth/pin-code (temporary PIN)", reply, (200, 201, 204),
                   "6-digit PIN set" if pin_set else "PIN not set")
 
     # Baseline heatmap before the lock: the total must drop by exactly one once
@@ -626,7 +652,8 @@ def locked_folder_isolation(token):
     if pin_set:
         reply = json_call("POST", "/api/auth/session/unlock", {"pinCode": pin},
                           token=token, timeout=25)
-        expect_status("POST /api/auth/session/unlock", reply, (200, 201),
+        # SessionUnlockDto answers 204, like the lock that precedes it.
+        expect_status("POST /api/auth/session/unlock", reply, (200, 201, 204),
                       "session elevated")
         reply = call("GET", "/api/timeline/buckets?visibility=locked", token=token, timeout=30)
         check("GET /api/timeline/buckets?visibility=locked is 200 once unlocked",
@@ -639,9 +666,10 @@ def locked_folder_isolation(token):
                   "asset returned to the timeline")
 
     if pin_set:
-        reply = call("DELETE", "/api/auth/pin-code", body=b"{}",
-                     headers={"Content-Type": "application/json"},
-                     token=token, timeout=25)
+        # PinCodeResetDto always verifies the account password, so the reset
+        # sends it: the PIN alone is not a verifier for its own removal.
+        reply = json_call("DELETE", "/api/auth/pin-code",
+                          {"password": PASSWORD}, token=token, timeout=25)
         removed = reply.status in (200, 204)
         expect_status("DELETE /api/auth/pin-code", reply, (200, 204),
                       "temporary PIN removed" if removed else "PIN still set")
@@ -907,9 +935,15 @@ def family_collections(token, primary_asset):
               reply.status == 200 and reply.body[:2] == b"\xff\xd8",
               reply.status, reply.seconds, "%d bytes" % len(reply.body))
 
+        # Both download routes require the ids the caller wants: membership is
+        # then checked against the link's own scope, one album read for all ids.
+        link_asset_ids = [item.get("id") for item in assets_view
+                          if isinstance(item, dict) and item.get("id")]
+
         reply = json_call("POST", "/api/download/info?key=%s&password=%s"
                           % (encoded_key, encoded_pass),
-                          {"albumId": album_id, "assetIds": []}, timeout=40)
+                          {"albumId": album_id, "assetIds": link_asset_ids},
+                          timeout=40)
         info = reply.json() if isinstance(reply.json(), dict) else {}
         total = info.get("totalSize") or info.get("archiveSize")
         expect_status("POST /api/download/info?key=", reply, (200, 201),
@@ -920,7 +954,8 @@ def family_collections(token, primary_asset):
 
         reply = json_call("POST", "/api/download/archive?key=%s&password=%s"
                           % (encoded_key, encoded_pass),
-                          {"albumId": album_id, "assetIds": []}, timeout=180)
+                          {"albumId": album_id, "assetIds": link_asset_ids},
+                          timeout=180)
         archive_ok = False
         members = 0
         if reply.status in (200, 201) and reply.body[:2] == b"PK":
@@ -946,7 +981,8 @@ def family_collections(token, primary_asset):
 
         reply = json_call("POST", "/api/download/archive?key=%s&password=%s"
                           % (encoded_key, encoded_pass),
-                          {"albumId": album_id, "assetIds": []}, timeout=60)
+                          {"albumId": album_id, "assetIds": link_asset_ids},
+                          timeout=60)
         check("POST /api/download/archive is 403 once downloads are off",
               reply.status == 403, reply.status, reply.seconds, "archive refused")
 
@@ -1142,7 +1178,7 @@ def sync_stream(token, deadline_seconds=20.0):
             connection.close()
 
 
-def family_sync_search_live(token):
+def family_sync_search_live(token, primary):
     section("5. sync stream v2, search v3.2 filters, live socket events")
 
     reply = sync_stream(token)
@@ -1211,10 +1247,10 @@ def family_sync_search_live(token):
               and not (first_ids & second_ids), reply.status, reply.seconds,
               "%d items, %d overlap" % (len(second_items), len(first_ids & second_ids)))
 
-    live_socket(token)
+    live_socket(token, primary)
 
 
-def live_socket(token):
+def live_socket(token, primary):
     """Engine.IO v4 polling: handshake, connect, mutate, receive, close."""
     reply = call("GET", "/api/socket.io/?EIO=4&transport=polling", token=token, timeout=20)
     opening = reply.body.decode("utf-8", "replace")
@@ -1232,6 +1268,13 @@ def live_socket(token):
     check("POST /api/socket.io namespace connect", reply.status == 200,
           reply.status, reply.seconds, "namespace joined")
 
+    # The namespace connect enqueues its own ack packet. A poll started next
+    # returns that ack immediately and no event, which is not a missing event.
+    # Drain it first, so the poll that follows has nothing queued and blocks
+    # until the mutation actually fires.
+    drain = call("GET", "/api/socket.io/?EIO=4&transport=polling&sid=%s" % sid,
+                 token=token, timeout=10)
+
     # Poll in the background, then mutate an asset and wait for the event.
     mailbox = {}
 
@@ -1244,18 +1287,19 @@ def live_socket(token):
     worker.start()
     time.sleep(0.4)
 
-    target = CREATED["assets"][0] if CREATED["assets"] else ""
+    target = primary
     if target:
         json_call("PATCH", "/api/assets/%s" % target, {"isFavorite": False},
                   token=token, timeout=25)
-    worker.join(10.0)
+    worker.join(8.0)
 
     reply = mailbox.get("reply")
     received = reply.body.decode("utf-8", "replace") if reply else ""
     ok = bool(reply) and reply.status == 200 and "on_asset_update" in received
     check("live poll receives on_asset_update within 5s", ok,
           reply.status if reply else 0, reply.seconds if reply else 0.0,
-          "event delivered" if ok else "no on_asset_update packet")
+          "event delivered" if ok else "no on_asset_update packet (drained ack %d bytes)"
+          % len(drain.body))
 
     reply = call("POST", "/api/socket.io/?EIO=4&transport=polling&sid=%s" % sid,
                  body=b"1", headers={"Content-Type": "text/plain;charset=UTF-8"},
@@ -1294,15 +1338,23 @@ def family_primary():
                       database.get("photos"), database.get("videos"),
                       database.get("albums"), database.get("people")))
 
+    # /search/explore answers one group per field, and the cities live in that
+    # group's "items", each carrying the count of assets the place holds.
     reply = call("GET", "/api/search/explore", admin=True, timeout=40)
-    explore = reply.json() if isinstance(reply.json(), list) else []
-    counted = [item for item in explore
+    groups = reply.json() if isinstance(reply.json(), list) else []
+    group = next((g for g in groups if isinstance(g, dict)
+                  and g.get("fieldName") == "exifInfo.city"), {})
+    cities = (group.get("items") or []) if isinstance(group, dict) else []
+    counted = [item for item in cities
                if isinstance(item, dict) and (item.get("count") or 0) > 0]
     check("GET /api/search/explore under 1s", reply.seconds < 1.0, reply.status,
-          reply.seconds, "%d cities" % len(explore))
+          reply.seconds, "%d cities" % len(cities))
+    check("GET /api/search/explore returns 12 cities", len(cities) == 12,
+          reply.status, reply.seconds, "%d cities in the exifInfo.city group"
+          % len(cities))
     check("GET /api/search/explore items carry counts",
-          len(explore) > 0 and len(counted) == len(explore), reply.status,
-          reply.seconds, "%d/%d with count > 0" % (len(counted), len(explore)))
+          len(cities) > 0 and len(counted) == len(cities), reply.status,
+          reply.seconds, "%d/%d with count > 0" % (len(counted), len(cities)))
 
     reply = call("GET", "/api/search/cities", admin=True, timeout=40)
     cities = reply.json() if isinstance(reply.json(), list) else []
@@ -1419,13 +1471,13 @@ def cleanup():
             CREATED["albums"].remove(album_id)
     check("DELETE /api/albums/{id}", not CREATED["albums"], 204, 0.0, "albums removed")
 
-    # The PIN is deleted on the success path; this is the safety net for a run
-    # that failed while it was set. A 400 means no PIN was ever created.
-    reply = call("DELETE", "/api/auth/pin-code", body=b"{}",
-                 headers={"Content-Type": "application/json"},
-                 token=token, timeout=25)
+    # The PIN is cleared on the success path; this is the safety net for a run
+    # that failed while it was set. The reset always verifies the account
+    # password, so it is sent here too, and 204 means the PIN was already gone.
+    reply = json_call("DELETE", "/api/auth/pin-code",
+                      {"password": PASSWORD}, token=token, timeout=25)
     check("DELETE /api/auth/pin-code (safety net)",
-          reply.status in (200, 204, 400), reply.status, reply.seconds,
+          reply.status in (200, 204), reply.status, reply.seconds,
           "no PIN left behind")
 
     for key_id in list(CREATED["api_keys"]):
@@ -1483,7 +1535,7 @@ def main():
     token = STATE["token"]
     primary = family_upload(token)
     family_collections(token, primary)
-    family_sync_search_live(token)
+    family_sync_search_live(token, primary)
     family_primary()
 
 
