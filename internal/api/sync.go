@@ -343,6 +343,13 @@ func (h *Handler) handleSyncStream(w http.ResponseWriter, r *http.Request) {
 	// Every return path, cancellation included, flushes what is buffered and
 	// hands the buffer back to the pool.
 	defer out.close()
+	// Commit the response line before the first query runs. The app shows a
+	// spinner until the headers arrive, and the first page of a cold 221k-asset
+	// library can take a second: flushing now moves that wait onto the first
+	// entity line instead of onto the connection. Flushing before any bytes is
+	// safe under the gzip writer — it emits the gzip header and an empty sync
+	// block, which decodes to the empty prefix the stream then extends.
+	out.flush()
 
 	if sess.IsPendingSync && !body.Reset {
 		// Force the client to drop its cache; it acks SyncResetV1 and re-requests.
@@ -371,6 +378,12 @@ func (h *Handler) handleSyncStream(w http.ResponseWriter, r *http.Request) {
 		if err := h.streamSyncType(ctx, out, auth.User.ID, reqType, ackByType); err != nil {
 			// Client disconnected, shutdown, or the store failed; stop quietly.
 			return
+		}
+		// A type that ended on a partial batch must not sit in the buffer while
+		// the next type runs its own query. This is at most one flush per type,
+		// so the cadence inside a type is untouched.
+		if out.unsent > 0 {
+			out.flush()
 		}
 	}
 

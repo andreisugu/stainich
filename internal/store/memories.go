@@ -363,11 +363,16 @@ type MemoryAssetLink struct {
 	UpdateID string
 }
 
+// listMemoriesAfterSQL is one range of idx_memories_update per owner. The table
+// is small, but the plan is pinned with the rest of the stream so a later edit
+// cannot swap it for an owner scan.
+var listMemoriesAfterSQL = `SELECT ` + memorySelectColumns + ` FROM memories
+		WHERE owner_id = ? AND update_id > ? AND deleted_at IS NULL
+		ORDER BY update_id LIMIT ?`
+
 // ListMemoriesAfter returns the owner's memories changed after the checkpoint.
 func (s *Store) ListMemoriesAfter(ownerID, afterUpdateID string, limit int) ([]Memory, error) {
-	rows, err := s.reader().Query(`SELECT `+memorySelectColumns+` FROM memories
-		WHERE owner_id = ? AND update_id > ? AND deleted_at IS NULL
-		ORDER BY update_id LIMIT ?`, ownerID, afterUpdateID, limit)
+	rows, err := s.reader().Query(listMemoriesAfterSQL, ownerID, afterUpdateID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("store: list memories after: %w", err)
 	}
@@ -393,12 +398,17 @@ func (s *Store) ListMemoriesAfter(ownerID, afterUpdateID string, limit int) ([]M
 	return out, nil
 }
 
-// ListMemoryAssetsAfter returns the links of memories changed after the checkpoint.
-func (s *Store) ListMemoryAssetsAfter(ownerID, afterUpdateID string, limit int) ([]MemoryAssetLink, error) {
-	rows, err := s.reader().Query(`SELECT ma.memory_id, ma.asset_id, m.update_id
+// listMemoryAssetsAfterSQL pages the links of the memories past the cursor. Both
+// tables are bounded by what the user created, so the only thing pinned here is
+// that the cursor stays on idx_memories_update.
+var listMemoryAssetsAfterSQL = `SELECT ma.memory_id, ma.asset_id, m.update_id
 		FROM memory_assets ma JOIN memories m ON m.id = ma.memory_id
 		WHERE m.owner_id = ? AND m.update_id > ? AND m.deleted_at IS NULL
-		ORDER BY m.update_id, ma.asset_id LIMIT ?`, ownerID, afterUpdateID, limit)
+		ORDER BY m.update_id, ma.asset_id LIMIT ?`
+
+// ListMemoryAssetsAfter returns the links of memories changed after the checkpoint.
+func (s *Store) ListMemoryAssetsAfter(ownerID, afterUpdateID string, limit int) ([]MemoryAssetLink, error) {
+	rows, err := s.reader().Query(listMemoryAssetsAfterSQL, ownerID, afterUpdateID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("store: list memory assets after: %w", err)
 	}

@@ -173,11 +173,15 @@ func (s *Store) ListUserAfter(userID, afterUpdateID string) ([]User, error) {
 	return users, nil
 }
 
+// listAssetsAfterSQL pages an owner's changed assets. idx_assets_owner_update
+// serves both the owner and the cursor, so a page is one range walk.
+var listAssetsAfterSQL = `SELECT ` + assetSelectColumns + ` FROM assets a
+	WHERE a.owner_id = ? AND a.update_id > ?
+	ORDER BY a.update_id ASC LIMIT ?`
+
 // ListAssetsAfter streams an owner's changed assets, tombstones included.
 func (s *Store) ListAssetsAfter(ownerID, afterUpdateID string, limit int) ([]Asset, error) {
-	rows, err := s.reader().Query(`SELECT `+assetSelectColumns+` FROM assets a
-		WHERE a.owner_id = ? AND a.update_id > ?
-		ORDER BY a.update_id ASC LIMIT ?`, ownerID, afterUpdateID, limitOrAll(limit))
+	rows, err := s.reader().Query(listAssetsAfterSQL, ownerID, afterUpdateID, limitOrAll(limit))
 	if err != nil {
 		return nil, fmt.Errorf("store: list assets after: %w", err)
 	}
@@ -202,9 +206,14 @@ func (s *Store) ListAssetsAfter(ownerID, afterUpdateID string, limit int) ([]Ass
 
 // listAssetExifsAfterSQL pages the EXIF stream. It is a package variable so the
 // plan test can pin the join order SQLite must use.
+//
+// The cross join is the pin: SQLite may not reorder it, so the page is a cursor
+// walk of idx_asset_exif_update with one primary-key lookup per row. Reversed,
+// the same query scans every asset the owner has for each page and sorts the
+// matches into a temp B-tree.
 var listAssetExifsAfterSQL = `SELECT ` + exifSelectColumns + `
 	FROM asset_exif e INDEXED BY idx_asset_exif_update
-	JOIN assets a ON a.id = e.asset_id
+	CROSS JOIN assets a ON a.id = e.asset_id
 	WHERE a.owner_id = ? AND e.update_id > ?
 	ORDER BY e.update_id ASC LIMIT ?`
 
@@ -292,12 +301,18 @@ func (s *Store) ListAlbumUsersAfter(userID, afterUpdateID string) ([]AlbumUser, 
 	return out, nil
 }
 
+// listAlbumAssetsAfterSQL pages the album links visible to a user. The cursor
+// walk is on album_assets, the small table, and each album is one primary-key
+// lookup; the album access test stays a correlated probe of album_users.
+var listAlbumAssetsAfterSQL = `SELECT ` + albumAssetSelectColumns + `
+	FROM album_assets aa INDEXED BY idx_album_assets_update
+	CROSS JOIN albums al ON al.id = aa.album_id
+	WHERE al.deleted_at IS NULL AND ` + albumAccessSQL + ` AND aa.update_id > ?
+	ORDER BY aa.update_id ASC LIMIT ?`
+
 // ListAlbumAssetsAfter streams album-to-asset links visible to a user.
 func (s *Store) ListAlbumAssetsAfter(userID, afterUpdateID string, limit int) ([]AlbumAsset, error) {
-	rows, err := s.reader().Query(`SELECT `+albumAssetSelectColumns+`
-		FROM album_assets aa JOIN albums al ON al.id = aa.album_id
-		WHERE al.deleted_at IS NULL AND `+albumAccessSQL+` AND aa.update_id > ?
-		ORDER BY aa.update_id ASC LIMIT ?`, userID, userID, afterUpdateID, limitOrAll(limit))
+	rows, err := s.reader().Query(listAlbumAssetsAfterSQL, userID, userID, afterUpdateID, limitOrAll(limit))
 	if err != nil {
 		return nil, fmt.Errorf("store: list album assets after: %w", err)
 	}
@@ -358,11 +373,18 @@ func (s *Store) ListPeopleAfterLimit(ownerID, afterUpdateID string, limit int) (
 	return people, nil
 }
 
+// listAssetFacesAfterSQL pages an owner's changed faces. There is no owner
+// column index on asset_faces, so the cursor walk of idx_asset_faces_update is
+// the only order that stops at the page limit; INDEXED BY keeps the planner on
+// it instead of driving from assets, which would visit the whole library.
+var listAssetFacesAfterSQL = `SELECT ` + faceSelectColumns + ` FROM asset_faces f
+	INDEXED BY idx_asset_faces_update
+	WHERE f.owner_id = ? AND f.update_id > ?
+	ORDER BY f.update_id ASC LIMIT ?`
+
 // ListAssetFacesAfter streams an owner's changed faces.
 func (s *Store) ListAssetFacesAfter(ownerID, afterUpdateID string, limit int) ([]AssetFace, error) {
-	rows, err := s.reader().Query(`SELECT `+faceSelectColumns+` FROM asset_faces f
-		WHERE f.owner_id = ? AND f.update_id > ?
-		ORDER BY f.update_id ASC LIMIT ?`, ownerID, afterUpdateID, limitOrAll(limit))
+	rows, err := s.reader().Query(listAssetFacesAfterSQL, ownerID, afterUpdateID, limitOrAll(limit))
 	if err != nil {
 		return nil, fmt.Errorf("store: list faces after: %w", err)
 	}
@@ -385,18 +407,28 @@ func (s *Store) ListAssetFacesAfter(ownerID, afterUpdateID string, limit int) ([
 	return out, nil
 }
 
+// listSyncDeletesAfterSQL scopes the tombstone read to one owner, which is what
+// idx_sync_deletes_owner carries. The type is only in the text when the caller
+// asked for one: it is the middle column of that index, so dropping it keeps the
+// same range walk and skipping it would walk the whole table.
+func listSyncDeletesAfterSQL(withType bool) string {
+	where := []string{"owner_id = ?", "update_id > ?"}
+	if withType {
+		where = append(where, "entity_type = ?")
+	}
+	return `SELECT entity_type, entity_id, parent_id, owner_id,
+			deleted_at, update_id
+		FROM sync_deletes WHERE ` + strings.Join(where, " AND ") + `
+		ORDER BY update_id ASC`
+}
+
 // ListSyncDeletesAfter streams tombstones. An empty entityType means all types.
 func (s *Store) ListSyncDeletesAfter(ownerID, entityType, afterUpdateID string) ([]SyncDeleteRecord, error) {
-	where := []string{"owner_id = ?", "update_id > ?"}
 	args := []any{ownerID, afterUpdateID}
 	if entityType != "" {
-		where = append(where, "entity_type = ?")
 		args = append(args, entityType)
 	}
-	rows, err := s.reader().Query(`SELECT entity_type, entity_id, parent_id, owner_id,
-			deleted_at, update_id
-		FROM sync_deletes WHERE `+strings.Join(where, " AND ")+`
-		ORDER BY update_id ASC`, args...)
+	rows, err := s.reader().Query(listSyncDeletesAfterSQL(entityType != ""), args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: list sync deletes: %w", err)
 	}

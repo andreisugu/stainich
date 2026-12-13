@@ -262,14 +262,59 @@ func (s *Store) ListPartnersAfter(userID, afterUpdateID string, limit int) ([]Pa
 	return out, nil
 }
 
+// partnerOwnerIDs returns the ids of the users who shared their library with
+// this one. Every partner stream starts with it, because a user with no
+// partners has nothing to receive: returning before the query runs is what keeps
+// the ordinary single-user account off assets, asset_exif and sync_deletes
+// entirely instead of walking them to throw the rows away again.
+func (s *Store) partnerOwnerIDs(userID string) ([]string, error) {
+	rows, err := s.reader().Query(`SELECT owner_id FROM partners WHERE partner_id = ?`, userID)
+	if err != nil {
+		return nil, fmt.Errorf("store: list partner owners: %w", err)
+	}
+	var owners []string
+	for rows.Next() {
+		var ownerID string
+		if err := rows.Scan(&ownerID); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: list partner owners: %w", err)
+		}
+		owners = append(owners, ownerID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("store: list partner owners: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("store: list partner owners: %w", err)
+	}
+	return owners, nil
+}
+
+// partnerAssetsAfterSQL pages the shared owners as an IN list, so each partner
+// is a range of idx_assets_owner_update taken from the cursor. Joining partners
+// instead drove the page from idx_assets_update and tested the pairing once per
+// row, which walks the whole library when the user has no partners at all.
+func partnerAssetsAfterSQL(n int) string {
+	return `SELECT ` + assetSelectColumns + ` FROM assets a
+		WHERE a.owner_id IN (` + placeholders(n) + `) AND a.visibility <> 'locked'
+		  AND a.update_id > ?
+		ORDER BY a.update_id ASC LIMIT ?`
+}
+
 // ListPartnerAssetsAfter pages the assets partners shared with this user. Locked
 // assets never leave their owner's session, so they are excluded here rather
 // than filtered afterwards.
 func (s *Store) ListPartnerAssetsAfter(userID, afterUpdateID string, limit int) ([]Asset, error) {
-	rows, err := s.reader().Query(`SELECT `+assetSelectColumns+` FROM assets a
-		JOIN partners p ON p.owner_id = a.owner_id
-		WHERE p.partner_id = ? AND a.visibility <> 'locked' AND a.update_id > ?
-		ORDER BY a.update_id ASC LIMIT ?`, userID, afterUpdateID, limitOrAll(limit))
+	owners, err := s.partnerOwnerIDs(userID)
+	if err != nil {
+		return nil, err
+	}
+	if len(owners) == 0 {
+		return nil, nil
+	}
+	args := append(stringArgs(owners), afterUpdateID, limitOrAll(limit))
+	rows, err := s.reader().Query(partnerAssetsAfterSQL(len(owners)), args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: list partner assets after: %w", err)
 	}
@@ -292,14 +337,31 @@ func (s *Store) ListPartnerAssetsAfter(userID, afterUpdateID string, limit int) 
 	return out, nil
 }
 
+// partnerAssetExifsAfterSQL is the EXIF half of the partner stream. It walks
+// idx_asset_exif_update from the cursor and looks each asset up by primary key,
+// so the pairing is tested once per changed EXIF row rather than once per row of
+// the library: the cross join pins that order, and INDEXED BY keeps the planner
+// from deciding to drive from assets instead.
+func partnerAssetExifsAfterSQL(n int) string {
+	return `SELECT ` + exifSelectColumns + ` FROM asset_exif e INDEXED BY idx_asset_exif_update
+		CROSS JOIN assets a ON a.id = e.asset_id
+		WHERE a.owner_id IN (` + placeholders(n) + `) AND a.visibility <> 'locked'
+		  AND e.update_id > ?
+		ORDER BY e.update_id ASC LIMIT ?`
+}
+
 // ListPartnerAssetExifsAfter pages the EXIF rows of the partner assets above,
 // under the same locked-asset rule.
 func (s *Store) ListPartnerAssetExifsAfter(userID, afterUpdateID string, limit int) ([]AssetExif, error) {
-	rows, err := s.reader().Query(`SELECT `+exifSelectColumns+` FROM asset_exif e
-		JOIN assets a ON a.id = e.asset_id
-		JOIN partners p ON p.owner_id = a.owner_id
-		WHERE p.partner_id = ? AND a.visibility <> 'locked' AND e.update_id > ?
-		ORDER BY e.update_id ASC LIMIT ?`, userID, afterUpdateID, limitOrAll(limit))
+	owners, err := s.partnerOwnerIDs(userID)
+	if err != nil {
+		return nil, err
+	}
+	if len(owners) == 0 {
+		return nil, nil
+	}
+	args := append(stringArgs(owners), afterUpdateID, limitOrAll(limit))
+	rows, err := s.reader().Query(partnerAssetExifsAfterSQL(len(owners)), args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: list partner exifs after: %w", err)
 	}
@@ -328,6 +390,9 @@ func (s *Store) ListPartnerAssetExifsAfter(userID, afterUpdateID string, limit i
 //
 // The primary is looked up by the partial index idx_assets_stack in both
 // subqueries, so this stays a walk of the stacked rows only, not the library.
+// INDEXED BY names that index explicitly: it is the only one that carries the
+// stack_id predicate, and a plan that lost it would take the group-by temp
+// B-tree over every asset the owner has.
 const stackSyncSelect = `SELECT a.stack_id, MIN(a.created_at), MAX(a.updated_at),
 		MAX(a.update_id) AS uid, a.owner_id,
 		COALESCE(
@@ -337,7 +402,7 @@ const stackSyncSelect = `SELECT a.stack_id, MIN(a.created_at), MAX(a.updated_at)
 				WHERE m.owner_id = a.owner_id AND m.stack_id = a.stack_id AND m.deleted_at IS NULL
 				ORDER BY m.file_created_at ASC, m.id ASC LIMIT 1)
 		) AS primary_asset_id
-	FROM assets a
+	FROM assets a INDEXED BY idx_assets_stack
 	WHERE a.deleted_at IS NULL AND a.stack_id IS NOT NULL AND a.stack_id <> '' AND `
 
 // listStacksAfterSQL pages one owner's stacks.
@@ -346,27 +411,37 @@ var listStacksAfterSQL = stackSyncSelect + `a.owner_id = ?
 	HAVING MAX(a.update_id) > ?
 	ORDER BY uid ASC LIMIT ?`
 
-// listPartnerStacksAfterSQL pages the stacks owned by this user's partners.
-var listPartnerStacksAfterSQL = stackSyncSelect + `a.owner_id IN
-		(SELECT p.owner_id FROM partners p WHERE p.partner_id = ?)
+// partnerStacksAfterSQL pages the stacks owned by the partners above, one range
+// walk of idx_assets_stack per partner owner.
+func partnerStacksAfterSQL(n int) string {
+	return stackSyncSelect + `a.owner_id IN (` + placeholders(n) + `)
 	  AND a.visibility <> 'locked'
 	GROUP BY a.stack_id, a.owner_id
 	HAVING MAX(a.update_id) > ?
 	ORDER BY uid ASC LIMIT ?`
+}
 
 // ListStacksAfter streams an owner's changed stacks.
 func (s *Store) ListStacksAfter(ownerID, afterUpdateID string, limit int) ([]SyncStack, error) {
-	return s.listStacks(listStacksAfterSQL, ownerID, afterUpdateID, limit)
+	return s.listStacks(listStacksAfterSQL, []any{ownerID, afterUpdateID, limitOrAll(limit)})
 }
 
 // ListPartnerStacksAfter streams the stacks of the users who shared with this
 // one, under the same locked-asset rule as the partner assets.
 func (s *Store) ListPartnerStacksAfter(userID, afterUpdateID string, limit int) ([]SyncStack, error) {
-	return s.listStacks(listPartnerStacksAfterSQL, userID, afterUpdateID, limit)
+	owners, err := s.partnerOwnerIDs(userID)
+	if err != nil {
+		return nil, err
+	}
+	if len(owners) == 0 {
+		return nil, nil
+	}
+	args := append(stringArgs(owners), afterUpdateID, limitOrAll(limit))
+	return s.listStacks(partnerStacksAfterSQL(len(owners)), args)
 }
 
-func (s *Store) listStacks(query, ownerID, afterUpdateID string, limit int) ([]SyncStack, error) {
-	rows, err := s.reader().Query(query, ownerID, afterUpdateID, limitOrAll(limit))
+func (s *Store) listStacks(query string, args []any) ([]SyncStack, error) {
+	rows, err := s.reader().Query(query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: list stacks after: %w", err)
 	}
@@ -405,13 +480,23 @@ func (s *Store) listStacks(query, ownerID, afterUpdateID string, limit int) ([]S
 	return out, nil
 }
 
+// listAssetOcrAfterSQL walks idx_asset_ocr_update from the cursor and checks the
+// owner on the asset it lands on. Driving from assets instead scans every asset
+// the owner has and sorts the matches into a temp B-tree for each page, which on
+// a 221k-asset library is the difference between milliseconds and tens of
+// seconds per page.
+func listAssetOcrAfterSQL() string {
+	return `SELECT oc.asset_id, oc.lines, oc.update_id
+		FROM asset_ocr oc INDEXED BY idx_asset_ocr_update
+		CROSS JOIN assets a ON a.id = oc.asset_id
+		WHERE a.owner_id = ? AND oc.update_id > ?
+		ORDER BY oc.update_id ASC LIMIT ?`
+}
+
 // ListAssetOcrAfter pages an owner's OCR rows and expands each stored line list
 // into one AssetOcrV1 entity per line.
 func (s *Store) ListAssetOcrAfter(ownerID, afterUpdateID string, limit int) ([]AssetOcrEntry, error) {
-	rows, err := s.reader().Query(`SELECT oc.asset_id, oc.lines, oc.update_id
-		FROM asset_ocr oc JOIN assets a ON a.id = oc.asset_id
-		WHERE a.owner_id = ? AND oc.update_id > ?
-		ORDER BY oc.update_id ASC LIMIT ?`, ownerID, afterUpdateID, limitOrAll(limit))
+	rows, err := s.reader().Query(listAssetOcrAfterSQL(), ownerID, afterUpdateID, limitOrAll(limit))
 	if err != nil {
 		return nil, fmt.Errorf("store: list ocr after: %w", err)
 	}
@@ -461,13 +546,20 @@ func (s *Store) ListAssetOcrAfter(ownerID, afterUpdateID string, limit int) ([]A
 	return out, nil
 }
 
+// listAssetEditsAfterSQL is the same shape as the OCR stream: cursor walk on the
+// small table, owner checked on the asset it lands on.
+func listAssetEditsAfterSQL() string {
+	return `SELECT e.asset_id, e.edits, e.update_id
+		FROM asset_edits e INDEXED BY idx_asset_edits_update
+		CROSS JOIN assets a ON a.id = e.asset_id
+		WHERE a.owner_id = ? AND e.update_id > ?
+		ORDER BY e.update_id ASC LIMIT ?`
+}
+
 // ListAssetEditsAfter pages an owner's edit lists and expands each list into one
 // AssetEditV1 entity per action, in the order the app sent them.
 func (s *Store) ListAssetEditsAfter(ownerID, afterUpdateID string, limit int) ([]AssetEdit, error) {
-	rows, err := s.reader().Query(`SELECT e.asset_id, e.edits, e.update_id
-		FROM asset_edits e JOIN assets a ON a.id = e.asset_id
-		WHERE a.owner_id = ? AND e.update_id > ?
-		ORDER BY e.update_id ASC LIMIT ?`, ownerID, afterUpdateID, limitOrAll(limit))
+	rows, err := s.reader().Query(listAssetEditsAfterSQL(), ownerID, afterUpdateID, limitOrAll(limit))
 	if err != nil {
 		return nil, fmt.Errorf("store: list edits after: %w", err)
 	}
@@ -517,6 +609,17 @@ func (s *Store) ListAssetEditsAfter(ownerID, afterUpdateID string, limit int) ([
 	return out, nil
 }
 
+// listPartnerTombstonesAfterSQL reads the partnership tombstones from the
+// cursor. idx_sync_deletes_update is the only order that stops at the first
+// match, since the pairing is named by two different columns and neither leads
+// an index.
+var listPartnerTombstonesAfterSQL = `SELECT d.entity_type, d.entity_id, d.parent_id, d.owner_id,
+			d.deleted_at, d.update_id
+		FROM sync_deletes d INDEXED BY idx_sync_deletes_update
+		WHERE d.entity_type = 'PartnerDeleteV1' AND (d.entity_id = ? OR d.parent_id = ?)
+		  AND d.update_id > ?
+		ORDER BY d.update_id ASC`
+
 // ListPartnerTombstonesAfter streams the PartnerDeleteV1 rows a user is part of.
 //
 // A partnership tombstone names the pair rather than an owner, because the user
@@ -524,12 +627,7 @@ func (s *Store) ListAssetEditsAfter(ownerID, afterUpdateID string, limit int) ([
 // therefore matches when the user appears on either side, which no other
 // tombstone type can mis-hit.
 func (s *Store) ListPartnerTombstonesAfter(userID, afterUpdateID string) ([]SyncDeleteRecord, error) {
-	rows, err := s.reader().Query(`SELECT d.entity_type, d.entity_id, d.parent_id, d.owner_id,
-			d.deleted_at, d.update_id
-		FROM sync_deletes d
-		WHERE d.entity_type = 'PartnerDeleteV1' AND (d.entity_id = ? OR d.parent_id = ?)
-		  AND d.update_id > ?
-		ORDER BY d.update_id ASC`, userID, userID, afterUpdateID)
+	rows, err := s.reader().Query(listPartnerTombstonesAfterSQL, userID, userID, afterUpdateID)
 	if err != nil {
 		return nil, fmt.Errorf("store: list partner tombstones: %w", err)
 	}
@@ -560,18 +658,36 @@ func (s *Store) ListPartnerTombstonesAfter(userID, afterUpdateID string) ([]Sync
 	return out, nil
 }
 
+// partnerSyncDeletesAfterSQL reads the shared owners' tombstones as an IN list,
+// which is one idx_sync_deletes_owner range per partner and already in cursor
+// order. The join it replaces walked idx_sync_deletes_update and probed partners
+// for every tombstone in the table, partner or not.
+func partnerSyncDeletesAfterSQL(n int) string {
+	return `SELECT d.entity_type, d.entity_id, d.parent_id, d.owner_id,
+			d.deleted_at, d.update_id
+		FROM sync_deletes d
+		WHERE d.owner_id IN (` + placeholders(n) + `) AND d.entity_type = ?
+		  AND d.update_id > ?
+		ORDER BY d.update_id ASC`
+}
+
 // ListPartnerSyncDeletesAfter streams the tombstones for rows a partner owns.
 //
-// The recipient cannot join partners to find them: an AssetDeleteV1 tombstone is
+// The recipient cannot find them by its own id: an AssetDeleteV1 tombstone is
 // written under the owner's id, which is the partner's, and the partnership row
-// itself may already be gone. The join is therefore on the partners table only,
-// which is exactly the set of owners the user is allowed to see.
+// itself may already be gone. The owners partnerOwnerIDs returns are therefore
+// the whole set of ids the user is allowed to see, and a user with none of them
+// receives nothing without a single tombstone being read.
 func (s *Store) ListPartnerSyncDeletesAfter(userID, entityType, afterUpdateID string) ([]SyncDeleteRecord, error) {
-	rows, err := s.reader().Query(`SELECT d.entity_type, d.entity_id, d.parent_id, d.owner_id,
-			d.deleted_at, d.update_id
-		FROM sync_deletes d JOIN partners p ON p.owner_id = d.owner_id
-		WHERE p.partner_id = ? AND d.entity_type = ? AND d.update_id > ?
-		ORDER BY d.update_id ASC`, userID, entityType, afterUpdateID)
+	owners, err := s.partnerOwnerIDs(userID)
+	if err != nil {
+		return nil, err
+	}
+	if len(owners) == 0 {
+		return nil, nil
+	}
+	args := append(stringArgs(owners), entityType, afterUpdateID)
+	rows, err := s.reader().Query(partnerSyncDeletesAfterSQL(len(owners)), args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: list partner deletes: %w", err)
 	}

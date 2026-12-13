@@ -232,12 +232,21 @@ func (s *Store) DeleteBulkAssetMetadata(ownerID string, items []AssetMetadataDel
 	return nil
 }
 
+// listAssetMetadataAfterSQL walks idx_asset_metadata_update from the cursor and
+// checks the owner on the asset it lands on, so each page costs the changed
+// pairs plus one primary-key lookup each. Driving from assets instead scanned
+// every asset the owner has, then sorted the matches in a temp B-tree.
+func listAssetMetadataAfterSQL() string {
+	return `SELECT m.asset_id, m.key, m.value, m.updated_at, m.update_id
+		FROM asset_metadata m INDEXED BY idx_asset_metadata_update
+		CROSS JOIN assets a ON a.id = m.asset_id
+		WHERE a.owner_id = ? AND m.update_id > ?
+		ORDER BY m.update_id LIMIT ?`
+}
+
 // ListAssetMetadataAfter returns the pairs written after the checkpoint.
 func (s *Store) ListAssetMetadataAfter(ownerID, afterUpdateID string, limit int) ([]AssetMetadata, error) {
-	rows, err := s.reader().Query(`SELECT m.asset_id, m.key, m.value, m.updated_at, m.update_id
-		FROM asset_metadata m JOIN assets a ON a.id = m.asset_id
-		WHERE a.owner_id = ? AND m.update_id > ?
-		ORDER BY m.update_id LIMIT ?`, ownerID, afterUpdateID, limit)
+	rows, err := s.reader().Query(listAssetMetadataAfterSQL(), ownerID, afterUpdateID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("store: list asset metadata after: %w", err)
 	}

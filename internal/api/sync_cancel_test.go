@@ -81,16 +81,32 @@ func newSyncTestHandler(t *testing.T) (*Handler, *store.Store, string, string) {
 // bytes to the transport. That is the moment a real disconnect lands: the write
 // succeeded, the client is gone, and the next entity is where the handler has to
 // notice.
+//
+// The header flush at the top of handleSyncStream carries no bytes, so it is not
+// that moment: a client that dies before the first entity receives an empty
+// stream either way, and firing there would stop the walk before it started
+// instead of mid-page, which is the case worth testing.
 type cancelOnFlush struct {
 	http.ResponseWriter
 	cancel context.CancelFunc
 	mu     sync.Mutex
+	wrote  bool
 	fired  bool
+}
+
+func (c *cancelOnFlush) Write(p []byte) (int, error) {
+	n, err := c.ResponseWriter.Write(p)
+	c.mu.Lock()
+	if n > 0 {
+		c.wrote = true
+	}
+	c.mu.Unlock()
+	return n, err
 }
 
 func (c *cancelOnFlush) Flush() {
 	c.mu.Lock()
-	if !c.fired {
+	if c.wrote && !c.fired {
 		c.fired = true
 		c.cancel()
 	}
