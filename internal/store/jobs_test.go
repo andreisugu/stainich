@@ -319,3 +319,87 @@ func TestCompleteJobRefusesAnEmptyResult(t *testing.T) {
 		t.Fatalf("job status = %q after a refused empty result, want claimed so the lease retries it", stored.Status)
 	}
 }
+
+// TestCompleteJobStoresOnlyResultsNobodyElseHas: clip, face, face-embed and ocr
+// write their output into their own tables inside the completing transaction, so
+// the copy kept in jobs.result was dead weight — a live 221k-asset library held
+// 458.5 MiB of it. clip-text keeps its result, because that JSON is the cached
+// embedding a waiting search reads back through WaitJobResult.
+func TestCompleteJobStoresOnlyResultsNobodyElseHas(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+	_, asset := newJobTestAsset(t, s)
+
+	storedResult := func(jobID string) string {
+		t.Helper()
+		var result string
+		if err := s.reader().QueryRow(`SELECT result FROM jobs WHERE id = ?`, jobID).Scan(&result); err != nil {
+			t.Fatalf("read job result: %v", err)
+		}
+		return result
+	}
+
+	// clip: the embedding lands in asset_embeddings, so nothing reads the JSON.
+	if err := s.EnqueueJob("clip", asset.ID); err != nil {
+		t.Fatalf("enqueue clip: %v", err)
+	}
+	claimed, err := s.ClaimJobs("worker-a", []string{"clip"}, 1, 60)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("claim clip: %v (%d jobs)", err, len(claimed))
+	}
+	vec := make([]float32, centroidDims)
+	vec[3] = 1
+	clipBody, _ := json.Marshal(map[string]any{"embedding": vec})
+	if err := s.CompleteJob(claimed[0].ID, "worker-a", claimed[0].ClaimToken, string(clipBody)); err != nil {
+		t.Fatalf("complete clip: %v", err)
+	}
+	if got := storedResult(claimed[0].ID); got != "" {
+		t.Fatalf("clip job kept a %d-byte result, want none", len(got))
+	}
+	var blob []byte
+	if err := s.reader().QueryRow(`SELECT embedding FROM asset_embeddings WHERE asset_id = ?`,
+		asset.ID).Scan(&blob); err != nil {
+		t.Fatalf("dropping the result lost the embedding: %v", err)
+	}
+
+	// face: the bounding boxes land in asset_faces.
+	if err := s.EnqueueJob("face", asset.ID); err != nil {
+		t.Fatalf("enqueue face: %v", err)
+	}
+	claimed, err = s.ClaimJobs("worker-a", []string{"face"}, 1, 60)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("claim face: %v (%d jobs)", err, len(claimed))
+	}
+	if err := s.CompleteJob(claimed[0].ID, "worker-a", claimed[0].ClaimToken, faceResultJSON(t, true)); err != nil {
+		t.Fatalf("complete face: %v", err)
+	}
+	if got := storedResult(claimed[0].ID); got != "" {
+		t.Fatalf("face job kept a %d-byte result, want none", len(got))
+	}
+	if faces, err := s.ListFacesForAsset(asset.ID); err != nil || len(faces) != 1 {
+		t.Fatalf("faces = %d (%v), want the detected face", len(faces), err)
+	}
+
+	// clip-text: the result IS the answer, so it stays and WaitJobResult sees it.
+	jobID, err := s.EnqueueTextQuery("red bicycle")
+	if err != nil {
+		t.Fatalf("enqueue text query: %v", err)
+	}
+	claimed, err = s.ClaimJobs("worker-a", []string{"clip-text"}, 1, 60)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("claim clip-text: %v (%d jobs)", err, len(claimed))
+	}
+	if claimed[0].ID != jobID {
+		t.Fatalf("claimed job %q, want %q", claimed[0].ID, jobID)
+	}
+	if err := s.CompleteJob(jobID, "worker-a", claimed[0].ClaimToken, string(clipBody)); err != nil {
+		t.Fatalf("complete clip-text: %v", err)
+	}
+	if got := storedResult(jobID); got != string(clipBody) {
+		t.Fatalf("clip-text result = %q, want the embedding payload", got)
+	}
+	got, ok := s.WaitJobResult(jobID, 2*time.Second)
+	if !ok || got != string(clipBody) {
+		t.Fatalf("WaitJobResult = %q, %v; want the stored embedding", got, ok)
+	}
+}

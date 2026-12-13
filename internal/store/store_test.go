@@ -887,6 +887,52 @@ func TestSnapshotGzipBytes(t *testing.T) {
 	}
 }
 
+// TestSnapshotGzipToStreams: a backup of the live library is 590 MB of database,
+// so the snapshot must leave the store through the writer the caller supplies
+// instead of being assembled in memory first. The gzip stream has to be complete
+// and reusable as a database, and a write failure has to surface.
+func TestSnapshotGzipToStreams(t *testing.T) {
+	s := newTestStore(t)
+	u := mustUser(t, s, "snap-stream@example.com")
+	mustAsset(t, s, u.ID, "stream.jpg", time.Date(2024, 3, 3, 0, 0, 0, 0, time.UTC), "c-stream")
+
+	var buf bytes.Buffer
+	if err := s.SnapshotGzipTo(&buf); err != nil {
+		t.Fatalf("SnapshotGzipTo: %v", err)
+	}
+	if buf.Len() == 0 {
+		t.Fatal("empty snapshot stream")
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	data, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatalf("gunzip: %v", err)
+	}
+	if err := zr.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	if !bytes.HasPrefix(data, []byte("SQLite format 3\x00")) {
+		t.Fatalf("streamed snapshot is not a SQLite database: %q", data[:16])
+	}
+
+	// A writer that fails immediately must fail the backup instead of being
+	// retried into a bigger buffer.
+	if err := s.SnapshotGzipTo(failingWriter{}); err == nil {
+		t.Fatal("SnapshotGzipTo accepted a failing writer")
+	}
+}
+
+// failingWriter rejects every write, standing in for a full disk or a closed
+// upload stream.
+type failingWriter struct{}
+
+func (failingWriter) Write(p []byte) (int, error) {
+	return 0, errors.New("write refused")
+}
+
 func TestMonthCountsTrackAssetMutations(t *testing.T) {
 	s := newTestStore(t)
 	u := mustUser(t, s, "months@example.com")

@@ -137,7 +137,12 @@ func (s *Store) loadClipMatrix(ownerID string) (*clipMatrix, string) {
 			id += " "
 		}
 		copy(mat.ids[i*36:], id[:36])
-		copy(mat.vecs[i*dims:], decodeInt8(blob))
+		// Decoded straight into the matrix: decodeInt8 built a 512-byte slice per
+		// row, so a 221k-vector load allocated and threw away 221k of them.
+		vec := mat.vecs[i*dims : (i+1)*dims]
+		for j, b := range blob {
+			vec[j] = int8(b)
+		}
 		i++
 	}
 	if err := rows.Err(); err != nil {

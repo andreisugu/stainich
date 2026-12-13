@@ -11,6 +11,10 @@ import (
 func (s *Store) RunNamedJob(ownerID, name string) (int, error) {
 	switch name {
 	case "PersonCleanup":
+		// The people this removes are invisible to the clustering path, so its
+		// resident centroids are dropped first: an id that no longer exists would
+		// otherwise be handed to the next face it clusters.
+		s.invalidateCentroids(ownerID)
 		res, err := s.db.Exec(`DELETE FROM people WHERE owner_id = ?
 			AND NOT EXISTS (SELECT 1 FROM asset_faces f WHERE f.person_id = people.id AND f.deleted_at IS NULL)`,
 			ownerID)

@@ -199,6 +199,9 @@ func (s *Store) CompleteJob(id, workerID, claimToken, result string) error {
 	defer tx.Rollback()
 	var jobType, assetID, status, claimedBy, leaseID string
 	var applied int
+	// faceBatch carries the centroid writes this transaction made, for the
+	// resident cache; it is published only after the commit.
+	var faceBatch *centroidBatch
 	err = tx.QueryRow(`SELECT type, asset_id, status, claimed_by, lease_id, applied
 		FROM jobs WHERE id = ?`, id).Scan(&jobType, &assetID, &status, &claimedBy, &leaseID, &applied)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -266,17 +269,31 @@ func (s *Store) CompleteJob(id, workerID, claimToken, result string) error {
 		if err := json.Unmarshal([]byte(result), &results); err != nil {
 			return fmt.Errorf("store: invalid embedding result: %w", err)
 		}
-		if _, err := s.applyFaceEmbeddingsTx(tx, ownerIDForAsset(tx, assetID), results); err != nil {
+		_, batch, err := s.applyFaceEmbeddingsTx(tx, ownerIDForAsset(tx, assetID), results)
+		if err != nil {
 			return err
 		}
+		// The cluster centroids enter the resident cache only if this
+		// transaction commits; a rollback drops the batch on the floor.
+		faceBatch = batch
+	}
+	// The result is only worth storing when a caller waits on it. clip, face,
+	// face-embed and ocr have already written their output into their own
+	// tables inside this transaction, so copying the JSON into jobs.result
+	// duplicated it verbatim: a live 221k-asset library held 458.5 MiB of dead
+	// JSON that no reader ever looked at.
+	storedResult := result
+	if jobPersistsResult(jobType) {
+		storedResult = ""
 	}
 	if _, err := tx.Exec(`UPDATE jobs SET status = 'done', result = ?, applied = 1, updated_at = ? WHERE id = ?`,
-		result, ts(time.Now().UTC()), id); err != nil {
+		storedResult, ts(time.Now().UTC()), id); err != nil {
 		return fmt.Errorf("store: complete job: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store: complete job: %w", err)
 	}
+	s.publishCentroids(faceBatch)
 	// The search index is rebuilt after the commit: reindexAsset takes its own
 	// transaction and must not run on the connection this one just released.
 	if reindexOCR {
@@ -512,6 +529,19 @@ func (s *Store) JobDepths(only string) ([]JobDepth, error) {
 func jobNeedsResult(jobType string) bool {
 	switch jobType {
 	case "clip", "ocr", "face", "face-embed", "clip-text":
+		return true
+	}
+	return false
+}
+
+// jobPersistsResult reports whether a job's result is already written into its
+// own table by the completing transaction. For those types the copy in
+// jobs.result is dead weight, so CompleteJob stores an empty string; clip-text
+// keeps its result because the embedding it carries is the answer a waiting
+// search reads back.
+func jobPersistsResult(jobType string) bool {
+	switch jobType {
+	case "clip", "ocr", "face", "face-embed":
 		return true
 	}
 	return false

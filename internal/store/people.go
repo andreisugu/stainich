@@ -277,6 +277,24 @@ func (s *Store) GetPersonAssets(ownerID, personID string) ([]Asset, error) {
 	return assets, nil
 }
 
+// CountPersonAssets counts the visible assets a person appears in. It is one
+// indexed count over the person's faces: the alternative, listing their assets,
+// loads every row and its EXIF just to call len().
+func (s *Store) CountPersonAssets(ownerID, personID string) (int, error) {
+	if personID == "" {
+		return 0, nil
+	}
+	var n int
+	err := s.reader().QueryRow(`SELECT COUNT(DISTINCT af.asset_id)
+		FROM asset_faces af JOIN assets a ON a.id = af.asset_id
+		WHERE af.owner_id = ? AND af.person_id = ? AND af.deleted_at IS NULL
+		  AND a.deleted_at IS NULL AND a.visibility <> 'locked'`, ownerID, personID).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("store: count person assets: %w", err)
+	}
+	return n, nil
+}
+
 // MergePeopleInto folds several people into one: the first id survives, every
 // face from the others is reassigned to it, and the emptied people (plus their
 // cluster embeddings) are removed. It mirrors Immich's POST /people/merge, where
@@ -334,6 +352,11 @@ func (s *Store) MergePeopleInto(ownerID string, ids []string) ([]string, error) 
 			return nil, fmt.Errorf("store: merge people delete: %w", err)
 		}
 	}
+	// Dropped before the commit, not after: the writer connection is exclusive, so
+	// a clustering batch that starts once this transaction ends can only reload
+	// the committed rows. Invalidating afterwards would leave a window in which it
+	// loads the people this merge just removed.
+	s.invalidateCentroids(ownerID)
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("store: merge commit: %w", err)
 	}
@@ -370,6 +393,9 @@ func (s *Store) DeletePerson(ownerID, id string) error {
 		id, ownerID); err != nil {
 		return fmt.Errorf("store: delete person embeddings: %w", err)
 	}
+	// Same reasoning as the merge: invalidate while this transaction still owns the
+	// writer, so no batch can load the deleted person's centroid in between.
+	s.invalidateCentroids(ownerID)
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store: delete person commit: %w", err)
 	}

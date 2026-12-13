@@ -39,9 +39,15 @@ const monthCountsMarker = "asset_month_counts_v1"
 // writer. The mobile client keeps a long sync stream open while it renders
 // thumbnails, uploads assets, and refreshes /users/me; three connections let
 // those queue behind each other (observed 8.5s /users/me on a 0.5s query), so
-// keep enough headroom for the sync stream plus concurrent API reads. Each
-// connection costs about 1 MiB of page cache.
-const readPoolSize = 8
+// keep enough headroom for the sync stream plus concurrent API reads.
+//
+// The pool is the idle memory of this process, not an abstraction: smaps measured
+// 28 MiB of non-GC modernc.org/memory mappings across nine permanent SQLite
+// connections (eight readers plus the writer), and a reader keeps its page cache
+// for its whole life. Six readers with a 512 KiB cache each, all but two closing
+// after two idle minutes, cut that without putting the sync stream behind a
+// queue.
+const readPoolSize = 6
 
 var (
 	// ErrNotFound is returned when a requested record does not exist.
@@ -56,6 +62,7 @@ const timeLayout = "2006-01-02T15:04:05.000000000Z"
 // Store is a SQLite-backed PicLite database handle.
 type Store struct {
 	clipMat    *clipMatrixState // resident vector matrix, loaded on first search
+	centroids  *centroidCache   // resident person centroids per owner, loaded on first face-embed job
 	db         *sql.DB          // the single writer connection
 	rdb        *sql.DB          // bounded read pool; == db for in-memory databases
 	path       string
@@ -182,7 +189,7 @@ func Open(dbPath string) (*Store, error) {
 	s := &Store{db: db, path: dbPath, clipMat: &clipMatrixState{
 		matrices: map[string]*clipMatrix{},
 		disabled: map[string]string{},
-	}}
+	}, centroids: &centroidCache{owners: map[string]*centroidSet{}}}
 	if err := s.applyPragmas(); err != nil {
 		db.Close()
 		return nil, err
@@ -215,7 +222,11 @@ func (s *Store) openReaders(dbPath string) error {
 		return fmt.Errorf("store: open sqlite reader: %w", err)
 	}
 	rdb.SetMaxOpenConns(readPoolSize)
-	rdb.SetMaxIdleConns(readPoolSize)
+	// Two idle readers, not six: the rest close after two idle minutes instead of
+	// pinning their page cache for the life of the process. A connection that has
+	// to be reopened costs one open() on a file already in the page cache.
+	rdb.SetMaxIdleConns(2)
+	rdb.SetConnMaxIdleTime(2 * time.Minute)
 	rdb.SetConnMaxLifetime(0)
 	if err := rdb.Ping(); err != nil {
 		rdb.Close()
@@ -235,8 +246,11 @@ func dsnFor(dbPath string) (string, error) {
 // readDSN is the writer DSN minus everything a reader does not need, with a
 // smaller page cache and query_only as a guard: a read method that accidentally
 // writes fails loudly instead of quietly using the read pool.
+//
+// 512 KiB, not the writer's 4 MiB: a reader's cache only helps the rows one
+// request touches twice, and whatever it keeps is multiplied by the pool size.
 func readDSN(dbPath string) (string, error) {
-	return fileDSN(dbPath, 1000, false)
+	return fileDSN(dbPath, 512, false)
 }
 
 func fileDSN(dbPath string, cacheKiB int, writer bool) (string, error) {
@@ -1057,49 +1071,67 @@ func (s *Store) SetMeta(key, val string) error {
 	return nil
 }
 
-// SnapshotGzipBytes produces a consistent gzip-compressed SQLite snapshot via
-// VACUUM INTO, suitable for streaming to WebDAV backup storage.
-func (s *Store) SnapshotGzipBytes() ([]byte, error) {
+// snapshotCopyBuffer is the copy chunk a snapshot streams through: eight pages,
+// enough to amortise the syscalls and irrelevant next to the file it reads.
+const snapshotCopyBuffer = 64 << 10
+
+// SnapshotGzipTo streams a consistent gzip-compressed SQLite snapshot into w.
+//
+// VACUUM INTO writes a private copy of the database, and that file is gzipped
+// straight through w: the live library is 590 MB, so materialising it in memory
+// (or even holding the compressed bytes) was the whole cost of a backup on a
+// 1 GiB host. BestSpeed, not BestCompression, because the bottleneck is the
+// modem-link upload, not this CPU.
+func (s *Store) SnapshotGzipTo(w io.Writer) error {
 	dir := filepath.Dir(s.path)
 	if s.path == ":memory:" || strings.HasPrefix(s.path, "file:") || dir == "" || dir == "." {
 		dir = os.TempDir()
 	}
 	f, err := os.CreateTemp(dir, ".piclite-snapshot-*.db")
 	if err != nil {
-		return nil, fmt.Errorf("store: snapshot temp file: %w", err)
+		return fmt.Errorf("store: snapshot temp file: %w", err)
 	}
 	tmp := f.Name()
 	if cerr := f.Close(); cerr != nil {
 		os.Remove(tmp)
-		return nil, fmt.Errorf("store: snapshot temp file: %w", cerr)
+		return fmt.Errorf("store: snapshot temp file: %w", cerr)
 	}
 	// VACUUM INTO requires that the destination does not exist yet.
 	if err := os.Remove(tmp); err != nil {
-		return nil, fmt.Errorf("store: snapshot temp file: %w", err)
+		return fmt.Errorf("store: snapshot temp file: %w", err)
 	}
 	defer os.Remove(tmp)
 
 	quoted := "'" + strings.ReplaceAll(tmp, "'", "''") + "'"
 	if _, err := s.db.Exec(`VACUUM INTO ` + quoted); err != nil {
-		return nil, fmt.Errorf("store: vacuum into: %w", err)
+		return fmt.Errorf("store: vacuum into: %w", err)
 	}
 	snap, err := os.Open(tmp)
 	if err != nil {
-		return nil, fmt.Errorf("store: open snapshot: %w", err)
+		return fmt.Errorf("store: open snapshot: %w", err)
 	}
 	defer snap.Close()
 
-	var buf bytes.Buffer
-	zw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	zw, err := gzip.NewWriterLevel(w, gzip.BestSpeed)
 	if err != nil {
-		return nil, fmt.Errorf("store: gzip snapshot: %w", err)
+		return fmt.Errorf("store: gzip snapshot: %w", err)
 	}
-	if _, err := io.Copy(zw, snap); err != nil {
+	if _, err := io.CopyBuffer(zw, snap, make([]byte, snapshotCopyBuffer)); err != nil {
 		zw.Close()
-		return nil, fmt.Errorf("store: gzip snapshot: %w", err)
+		return fmt.Errorf("store: gzip snapshot: %w", err)
 	}
 	if err := zw.Close(); err != nil {
-		return nil, fmt.Errorf("store: gzip snapshot: %w", err)
+		return fmt.Errorf("store: gzip snapshot: %w", err)
+	}
+	return nil
+}
+
+// SnapshotGzipBytes is SnapshotGzipTo into memory, for callers that need the
+// bytes in hand (tests, and the restore path when the archive is small).
+func (s *Store) SnapshotGzipBytes() ([]byte, error) {
+	var buf bytes.Buffer
+	if err := s.SnapshotGzipTo(&buf); err != nil {
+		return nil, err
 	}
 	return buf.Bytes(), nil
 }

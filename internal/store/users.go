@@ -41,46 +41,61 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
-func scanUser(sc rowScanner) (*User, error) {
-	var (
-		u            User
-		isAdmin      int
-		hasProfile   int
-		shouldChange int
-		quota        sql.NullInt64
-		deletedAt    sql.NullString
-		profileAt    string
-		createdAt    string
-		updatedAt    string
-	)
-	err := sc.Scan(
-		&u.ID, &u.Email, &u.Name, &u.PasswordHash, &isAdmin, &u.StorageLabel,
-		&u.AvatarColor, &hasProfile, &u.ProfileImagePath, &profileAt, &quota,
-		&shouldChange, &deletedAt, &createdAt, &updatedAt, &u.UpdateID,
-	)
-	if err != nil {
-		return nil, err
+// userScanDest holds the destinations of one users row. database/sql allows a
+// single Scan per row, so a query that selects users columns beside another
+// table's (LookupAPIKey joins users) needs every destination in one list.
+type userScanDest struct {
+	u            User
+	isAdmin      int
+	hasProfile   int
+	shouldChange int
+	quota        sql.NullInt64
+	deletedAt    sql.NullString
+	profileAt    string
+	createdAt    string
+	updatedAt    string
+}
+
+// dest lists the destinations in userSelectColumns order.
+func (d *userScanDest) dest() []any {
+	return []any{
+		&d.u.ID, &d.u.Email, &d.u.Name, &d.u.PasswordHash, &d.isAdmin, &d.u.StorageLabel,
+		&d.u.AvatarColor, &d.hasProfile, &d.u.ProfileImagePath, &d.profileAt, &d.quota,
+		&d.shouldChange, &d.deletedAt, &d.createdAt, &d.updatedAt, &d.u.UpdateID,
 	}
-	u.IsAdmin = i2b(isAdmin)
-	u.HasProfileImage = i2b(hasProfile)
-	u.ShouldChangePassword = i2b(shouldChange)
-	if quota.Valid {
-		v := quota.Int64
+}
+
+func (d *userScanDest) user() (*User, error) {
+	u := &d.u
+	u.IsAdmin = i2b(d.isAdmin)
+	u.HasProfileImage = i2b(d.hasProfile)
+	u.ShouldChangePassword = i2b(d.shouldChange)
+	if d.quota.Valid {
+		v := d.quota.Int64
 		u.QuotaSizeInBytes = &v
 	}
-	if u.ProfileChangedAt, err = parseTime(profileAt); err != nil {
+	var err error
+	if u.ProfileChangedAt, err = parseTime(d.profileAt); err != nil {
 		return nil, err
 	}
-	if u.CreatedAt, err = parseTime(createdAt); err != nil {
+	if u.CreatedAt, err = parseTime(d.createdAt); err != nil {
 		return nil, err
 	}
-	if u.UpdatedAt, err = parseTime(updatedAt); err != nil {
+	if u.UpdatedAt, err = parseTime(d.updatedAt); err != nil {
 		return nil, err
 	}
-	if u.DeletedAt, err = nullTime(deletedAt); err != nil {
+	if u.DeletedAt, err = nullTime(d.deletedAt); err != nil {
 		return nil, err
 	}
-	return &u, nil
+	return u, nil
+}
+
+func scanUser(sc rowScanner) (*User, error) {
+	var d userScanDest
+	if err := sc.Scan(d.dest()...); err != nil {
+		return nil, err
+	}
+	return d.user()
 }
 
 func userInsertArgs(u *User) []any {
@@ -580,29 +595,42 @@ var apiKeyColumns = []string{
 
 var apiKeySelectColumns = withPrefix("k.", apiKeyColumns)
 
-func scanAPIKey(sc rowScanner) (*APIKey, error) {
-	var (
-		k       APIKey
-		perms   string
-		created string
-		updated string
-	)
-	if err := sc.Scan(&k.ID, &k.UserID, &k.Name, &k.KeyHash, &perms, &created, &updated); err != nil {
-		return nil, err
-	}
-	if perms != "" {
-		if err := json.Unmarshal([]byte(perms), &k.Permissions); err != nil {
+// apiKeyScanDest holds the destinations of one api_keys row, in
+// apiKeyColumns order, for the same single-Scan reason as userScanDest.
+type apiKeyScanDest struct {
+	k       APIKey
+	perms   string
+	created string
+	updated string
+}
+
+func (d *apiKeyScanDest) dest() []any {
+	return []any{&d.k.ID, &d.k.UserID, &d.k.Name, &d.k.KeyHash, &d.perms, &d.created, &d.updated}
+}
+
+func (d *apiKeyScanDest) key() (*APIKey, error) {
+	k := &d.k
+	if d.perms != "" {
+		if err := json.Unmarshal([]byte(d.perms), &k.Permissions); err != nil {
 			return nil, fmt.Errorf("store: decode api key permissions: %w", err)
 		}
 	}
 	var err error
-	if k.CreatedAt, err = parseTime(created); err != nil {
+	if k.CreatedAt, err = parseTime(d.created); err != nil {
 		return nil, err
 	}
-	if k.UpdatedAt, err = parseTime(updated); err != nil {
+	if k.UpdatedAt, err = parseTime(d.updated); err != nil {
 		return nil, err
 	}
-	return &k, nil
+	return k, nil
+}
+
+func scanAPIKey(sc rowScanner) (*APIKey, error) {
+	var d apiKeyScanDest
+	if err := sc.Scan(d.dest()...); err != nil {
+		return nil, err
+	}
+	return d.key()
 }
 
 // CreateAPIKey issues an API key and returns the raw value once.
@@ -646,20 +674,27 @@ func (s *Store) LookupAPIKey(rawKey string) (*APIKey, *User, error) {
 	if rawKey == "" {
 		return nil, nil, ErrNotFound
 	}
-	row := s.reader().QueryRow(`SELECT `+apiKeySelectColumns+` FROM api_keys k WHERE k.key_hash = ?`,
-		sha256Hex(rawKey))
-	key, err := scanAPIKey(row)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, nil, fmt.Errorf("store: lookup api key: %w", err)
-	}
-	u, err := s.GetUserByID(key.UserID)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
+	// One join, like LookupSession: the second query this used to issue was on
+	// every authenticated request with an API key.
+	var (
+		kd apiKeyScanDest
+		ud userScanDest
+	)
+	row := s.reader().QueryRow(`SELECT `+apiKeySelectColumns+`, `+userSelectColumns+`
+		FROM api_keys k JOIN users u ON u.id = k.user_id
+		WHERE k.key_hash = ?`, sha256Hex(rawKey))
+	if err := row.Scan(append(kd.dest(), ud.dest()...)...); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil, ErrNotFound
 		}
+		return nil, nil, fmt.Errorf("store: lookup api key: %w", err)
+	}
+	key, err := kd.key()
+	if err != nil {
+		return nil, nil, err
+	}
+	u, err := ud.user()
+	if err != nil {
 		return nil, nil, err
 	}
 	if u.DeletedAt != nil {

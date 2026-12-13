@@ -506,7 +506,11 @@ func (s *Store) BackfillJobs(jobType string, limit int) (queued, remaining int, 
 		  AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.asset_id = a.id AND j.type = ?
 			AND j.status IN ('queued','claimed'))`
 
-	rows, err := s.db.Query(`SELECT a.id FROM assets a `+where+
+	// The read pool, not the writer: selecting candidates can scan a while on a
+	// cold library, and holding the single writer connection for it stalls every
+	// job completion behind it. The rows are fully read before the insert
+	// transaction below begins.
+	rows, err := s.reader().Query(`SELECT a.id FROM assets a `+where+
 		` ORDER BY a.file_created_at DESC LIMIT ?`, jobType, limit)
 	if err != nil {
 		return 0, 0, fmt.Errorf("store: backfill select: %w", err)
@@ -634,14 +638,46 @@ func (s *Store) TextQueryEmbedding(query string, wait time.Duration) ([]float32,
 }
 
 // AssetsByIDs loads assets preserving the order of ids (smart-search ranking).
+//
+// Batched: a ranked page asks for up to two hundred ids, and reading them one
+// GetAsset at a time cost a row query plus an exif query per hit. Ids the owner
+// does not own, and trashed ids, are simply absent from the result.
 func (s *Store) AssetsByIDs(ownerID string, ids []string) ([]Asset, error) {
+	byID := make(map[string]Asset, len(ids))
+	for _, chunk := range chunkStrings(ids, batchChunk) {
+		q := `SELECT ` + assetSelectColumns + ` FROM assets a
+			WHERE a.owner_id = ? AND a.deleted_at IS NULL AND a.id IN (` + placeholders(len(chunk)) + `)`
+		args := append([]any{ownerID}, stringArgs(chunk)...)
+		rows, err := s.reader().Query(q, args...)
+		if err != nil {
+			return nil, fmt.Errorf("store: assets by ids: %w", err)
+		}
+		for rows.Next() {
+			a, err := scanAsset(rows)
+			if err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("store: assets by ids: %w", err)
+			}
+			byID[a.ID] = *a
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: assets by ids: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return nil, fmt.Errorf("store: assets by ids: %w", err)
+		}
+	}
 	out := make([]Asset, 0, len(ids))
 	for _, id := range ids {
-		a, err := s.GetAsset(id)
-		if err != nil || a == nil || a.OwnerID != ownerID || a.DeletedAt != nil {
+		a, ok := byID[id]
+		if !ok {
 			continue
 		}
-		out = append(out, *a)
+		out = append(out, a)
+	}
+	if err := s.attachExif(out); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

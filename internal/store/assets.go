@@ -519,6 +519,22 @@ func (s *Store) GetAsset(id string) (*Asset, error) {
 	return a, nil
 }
 
+// GetAssetForThumb loads one asset row and nothing else. The thumbnail path
+// serves from cache on a hit and only needs orientation on a miss, so it must not
+// pay for the second query GetAsset issues for the exif row: a warm thumbnail
+// grid reads one row per image.
+func (s *Store) GetAssetForThumb(id string) (*Asset, error) {
+	row := s.reader().QueryRow(`SELECT `+assetSelectColumns+` FROM assets a WHERE a.id = ?`, id)
+	a, err := scanAsset(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get asset for thumb %q: %w", id, err)
+	}
+	return a, nil
+}
+
 // GetAssetByPath loads an asset by its WebDAV-relative original path.
 func (s *Store) GetAssetByPath(origPath string) (*Asset, error) {
 	if origPath == "" {
@@ -633,6 +649,35 @@ func (s *Store) GetDeviceAssetIDs(ownerID, deviceID string) ([]string, error) {
 	return ids, nil
 }
 
+// GetDeviceAssetExternalIDs returns the identifiers an upload-duplication check
+// compares against: the device's own asset id when it recorded one, else the
+// server id. Clients ask for the whole set on every sync, so it is one query
+// rather than one row read per uploaded asset.
+func (s *Store) GetDeviceAssetExternalIDs(ownerID, deviceID string) ([]string, error) {
+	rows, err := s.reader().Query(`SELECT COALESCE(NULLIF(a.device_asset_id, ''), a.id) FROM assets a
+		WHERE a.owner_id = ? AND a.device_id = ? AND a.deleted_at IS NULL`, ownerID, deviceID)
+	if err != nil {
+		return nil, fmt.Errorf("store: device external ids: %w", err)
+	}
+	ids := make([]string, 0, 64)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: device external ids: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("store: device external ids: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("store: device external ids: %w", err)
+	}
+	return ids, nil
+}
+
 // BulkCheckChecksums maps already-stored checksums to asset ids for upload
 // deduplication.
 func (s *Store) BulkCheckChecksums(ownerID string, checksums []string) (map[string]string, error) {
@@ -677,6 +722,17 @@ func (s *Store) BulkCheckChecksums(ownerID string, checksums []string) (map[stri
 
 // assetWhere translates an AssetFilter into a WHERE clause and arguments.
 func assetWhere(f AssetFilter) (string, []any) {
+	where, args := assetWhereParts(f)
+	if len(where) == 0 {
+		return "", nil
+	}
+	return " WHERE " + strings.Join(where, " AND "), args
+}
+
+// assetWhereParts is assetWhere without the WHERE prefix or the join, so a query
+// that drives from another table (the person searches, which start at
+// asset_faces) can splice the same conditions onto its own FROM clause.
+func assetWhereParts(f AssetFilter) ([]string, []any) {
 	where := make([]string, 0, 12)
 	args := make([]any, 0, 12)
 	if f.OwnerID != "" {
@@ -765,10 +821,37 @@ func assetWhere(f AssetFilter) (string, []any) {
 		where = append(where, "a.visibility <> ?")
 		args = append(args, "locked")
 	}
-	if len(where) == 0 {
-		return "", nil
+	return where, args
+}
+
+// personAssetFrom drives a person's asset search from their faces. Counting or
+// scanning assets with a correlated face EXISTS is a pass over the whole
+// library, and scanning assets until ten match takes tens of seconds when the
+// person's photos are old; their face rows are a much smaller set.
+const personAssetFrom = ` FROM asset_faces af JOIN assets a ON a.id = af.asset_id`
+
+// personAssetWhere builds the WHERE clause of a person-driven search. The face
+// join supplies owner and person, and every other AssetFilter clause comes from
+// assetWhereParts, so a person page obeys the same filters as any other page:
+// without them, favourites, type, dates, text, city, country, trash and
+// visibility were silently ignored and a person search returned their whole
+// library slice.
+func personAssetWhere(f AssetFilter) (string, []any) {
+	// The face join already pins the owner and the person; leaving them in the
+	// filter would add a duplicate clause and duplicate arguments.
+	rest := f
+	rest.OwnerID = ""
+	rest.PersonID = ""
+	rest.PersonIDs = nil
+	where, args := assetWhereParts(rest)
+	where = append(where, "af.deleted_at IS NULL")
+	if f.IsTrashed == nil {
+		// A person page has always excluded the trash; the other queries leave
+		// that to IsTrashed, and the app always sets it.
+		where = append(where, "a.deleted_at IS NULL")
 	}
-	return " WHERE " + strings.Join(where, " AND "), args
+	return " WHERE af.owner_id = ? AND af.person_id = ? AND " + strings.Join(where, " AND "),
+		append([]any{f.OwnerID, f.PersonID}, args...)
 }
 
 // ftsMatchQuery turns free text into a safe FTS5 AND-of-prefixes expression.
@@ -821,12 +904,13 @@ func (s *Store) QueryAssets(f AssetFilter) ([]Asset, int, error) {
 		// The caller only wants the page; counting first costs more than the
 		// page itself when the filter has to materialise an id set.
 	} else if f.PersonID != "" {
-		// Counting every asset with a correlated face EXISTS is a full scan of
-		// the 221k-row library. The person's faces are a much smaller set.
-		if err := s.reader().QueryRow(`SELECT COUNT(DISTINCT af.asset_id) FROM asset_faces af
-			JOIN assets a ON a.id = af.asset_id
-			WHERE af.owner_id = ? AND af.person_id = ? AND af.deleted_at IS NULL
-			  AND a.deleted_at IS NULL AND a.visibility <> 'locked`, f.OwnerID, f.PersonID).Scan(&total); err != nil {
+		// Driven from the person's faces, with every other filter applied: this
+		// used to count a hardcoded pair of clauses and ignore the rest, and the
+		// clause it hardcoded had an unterminated string literal, so the whole
+		// count failed with a syntax error on every person search.
+		personWhere, personArgs := personAssetWhere(f)
+		if err := s.reader().QueryRow(`SELECT COUNT(DISTINCT af.asset_id)`+personAssetFrom+personWhere,
+			personArgs...).Scan(&total); err != nil {
 			return nil, 0, fmt.Errorf("store: count person assets: %w", err)
 		}
 	} else if err := s.reader().QueryRow(`SELECT COUNT(*) FROM assets a`+whereSQL, args...).Scan(&total); err != nil {
@@ -844,14 +928,13 @@ func (s *Store) QueryAssets(f AssetFilter) ([]Asset, int, error) {
 	var q string
 	var qargs []any
 	if f.PersonID != "" {
-		// Drive from the person's faces: scanning assets until 10 match can
-		// take tens of seconds when their photos are old.
-		q = `SELECT ` + assetSelectColumns + ` FROM asset_faces af
-			JOIN assets a ON a.id = af.asset_id
-			WHERE af.owner_id = ? AND af.person_id = ? AND af.deleted_at IS NULL
-			  AND a.deleted_at IS NULL AND a.visibility <> 'locked'
-			ORDER BY a.file_created_at ` + dir + `, a.id ` + dir + ` LIMIT ? OFFSET ?`
-		qargs = []any{f.OwnerID, f.PersonID, limit, offset}
+		// DISTINCT, not a plain select: an asset whose face was detected twice
+		// (or a person labelled on two faces of one photo) has several matching
+		// face rows and used to come back once per face.
+		personWhere, personArgs := personAssetWhere(f)
+		q = `SELECT DISTINCT ` + assetSelectColumns + personAssetFrom + personWhere +
+			` ORDER BY a.file_created_at ` + dir + `, a.id ` + dir + ` LIMIT ? OFFSET ?`
+		qargs = append(append([]any{}, personArgs...), limit, offset)
 	} else {
 		q = `SELECT ` + assetSelectColumns + ` FROM assets a` + whereSQL +
 			` ORDER BY a.file_created_at ` + dir + `, a.id ` + dir + ` LIMIT ? OFFSET ?`
@@ -1069,7 +1152,27 @@ func (s *Store) HardDeleteAssets(ownerID string, ids []string) ([]string, error)
 		}
 		in := placeholders(len(idsChunk))
 		args := stringArgs(idsChunk)
+		// Every table keyed by asset_id, and the two that hang off a face, is
+		// cleaned before the asset row goes. Not even the foreign keys cover all
+		// of them: face_landmarks, face_embeddings, asset_ocr, asset_embeddings,
+		// clip_index, clip_graph, jobs, memory_assets and activities reference an
+		// asset by column only, so a hard delete used to leave them behind as rows
+		// nothing could ever reach again.
 		for _, stmt := range []string{
+			`DELETE FROM face_landmarks WHERE face_id IN
+				(SELECT id FROM asset_faces WHERE asset_id IN (` + in + `))`,
+			`DELETE FROM face_embeddings WHERE face_id IN
+				(SELECT id FROM asset_faces WHERE asset_id IN (` + in + `))`,
+			`DELETE FROM asset_ocr WHERE asset_id IN (` + in + `)`,
+			`DELETE FROM asset_embeddings WHERE asset_id IN (` + in + `)`,
+			`DELETE FROM clip_index WHERE asset_id IN (` + in + `)`,
+			`DELETE FROM clip_graph WHERE asset_id IN (` + in + `)`,
+			`DELETE FROM jobs WHERE asset_id IN (` + in + `)`,
+			`DELETE FROM tag_asset WHERE asset_id IN (` + in + `)`,
+			`DELETE FROM memory_assets WHERE asset_id IN (` + in + `)`,
+			`DELETE FROM asset_edits WHERE asset_id IN (` + in + `)`,
+			`DELETE FROM asset_metadata WHERE asset_id IN (` + in + `)`,
+			`DELETE FROM activities WHERE asset_id IN (` + in + `)`,
 			`DELETE FROM album_assets WHERE asset_id IN (` + in + `)`,
 			`DELETE FROM shared_link_assets WHERE asset_id IN (` + in + `)`,
 			`DELETE FROM asset_faces WHERE asset_id IN (` + in + `)`,
