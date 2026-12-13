@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	xdraw "golang.org/x/image/draw"
 )
@@ -129,12 +130,17 @@ func (c *ThumbCache) GenerateFromReader(r io.Reader, assetID, size, orientation 
 // embedded preview; they keep the stored asset dimensions correct.
 func (c *ThumbCache) render(img image.Image, declaredW, declaredH int, assetID, size, orientation string) (path string, thumbhashB64 string, origW, origH int, err error) {
 	orientationValue := parseOrientation(orientation)
-	oriented := newOrientedImage(img, orientationValue)
-	b := oriented.Bounds()
+	b := img.Bounds()
 	if b.Dx() <= 0 || b.Dy() <= 0 {
 		return "", "", 0, 0, fmt.Errorf("media: image has empty bounds")
 	}
-	origW, origH = b.Dx(), b.Dy()
+	// The transposing orientations (5..8) turn the stored image on its side, so
+	// the display dimensions are the decoded ones swapped.
+	dispW, dispH := b.Dx(), b.Dy()
+	if orientationValue >= 5 {
+		dispW, dispH = b.Dy(), b.Dx()
+	}
+	origW, origH = dispW, dispH
 	if declaredW > 0 && declaredH > 0 {
 		origW, origH = declaredW, declaredH
 		if orientationValue >= 5 {
@@ -142,13 +148,8 @@ func (c *ThumbCache) render(img image.Image, declaredW, declaredH int, assetID, 
 		}
 	}
 
-	tw, th := fitWithin(b.Dx(), b.Dy(), thumbTarget(size))
-	dst := image.NewRGBA(image.Rect(0, 0, tw, th))
-	stddraw.Draw(dst, dst.Bounds(), image.NewUniform(color.White), image.Point{}, stddraw.Src)
-	// ApproxBiLinear scales directly from the decoded image with no temporary
-	// full-size buffer; BiLinear allocates ~O(source pixels) and was the bulk
-	// of both the latency and the memory peak on the 1 vCPU host.
-	xdraw.ApproxBiLinear.Scale(dst, dst.Bounds(), oriented, oriented.Bounds(), xdraw.Over, nil)
+	tw, th := fitWithin(dispW, dispH, thumbTarget(size))
+	dst := scaleOriented(img, orientationValue, tw, th)
 
 	path = c.PathFor(assetID, size)
 	if err = c.writeJPEG(path, dst); err != nil {
@@ -259,11 +260,50 @@ func (c *ThumbCache) GenerateFromVideoFrame(img image.Image, assetID, size, orie
 	return path, err
 }
 
+// placeholder card renders, one per distinct output size.
+//
+// The card is a deterministic function of the requested size, so it is rendered
+// once and the JPEG bytes are kept. Drawing it costs a 4.6MiB buffer, a million
+// float pixels and a JPEG encode on every call, and a video-heavy grid asks for
+// the same placeholder hundreds of times while the originals are unreadable.
+// A cached error is safe for the same reason: the render depends on nothing but
+// the size, so a failure is deterministic rather than transient.
+var (
+	placeholderThumbnail placeholderJPEG
+	placeholderPreview   placeholderJPEG
+)
+
+type placeholderJPEG struct {
+	once sync.Once
+	body []byte
+	err  error
+}
+
+func placeholderSlot(size string) *placeholderJPEG {
+	if sanitizeSize(size) == "preview" {
+		return &placeholderPreview
+	}
+	// Every other size name renders at the grid dimensions.
+	return &placeholderThumbnail
+}
+
 // RenderVideoPlaceholder returns the cinema card as JPEG bytes. It is never
 // written to the cache: a placeholder is what a caller gets when a real frame
 // could not be produced, and caching that outcome would keep it forever even
-// after the original became readable again. Drawing it costs a few milliseconds.
+// after the original became readable again. The render itself is memoized per
+// size, and each call returns its own copy so a caller cannot mutate the memo.
 func RenderVideoPlaceholder(size string) ([]byte, error) {
+	slot := placeholderSlot(size)
+	slot.once.Do(func() {
+		slot.body, slot.err = renderVideoPlaceholder(sanitizeSize(size))
+	})
+	if slot.err != nil {
+		return nil, slot.err
+	}
+	return append([]byte(nil), slot.body...), nil
+}
+
+func renderVideoPlaceholder(size string) ([]byte, error) {
 	w, h := videoDimensions(size)
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	for y := 0; y < h; y++ {
@@ -423,53 +463,80 @@ func parseOrientation(s string) int {
 	return 1
 }
 
-// orientedImage is a zero-copy view of an image with an EXIF orientation
-// applied. Resampling therefore happens in the display orientation directly.
-type orientedImage struct {
-	src image.Image
-	o   int
-}
-
-func newOrientedImage(src image.Image, o int) image.Image {
+// scaleOriented renders img as a tw×th RGBA thumbnail with the EXIF
+// orientation o (1..8) applied.
+//
+// The scaling has to happen on the concrete decoded image, not on an oriented
+// view of it: xdraw only takes its typed fast paths for a known concrete source
+// (*image.YCbCr, *image.RGBA, ...), and anything else falls back to the generic
+// color.Color path, which boxes a color per sample. On a 2000×1500 portrait that
+// was 188k allocations and ~5ms for a single 250px tile. So scale first, in the
+// source orientation, and then permute the much smaller result.
+func scaleOriented(img image.Image, o, tw, th int) *image.RGBA {
+	dst := image.NewRGBA(image.Rect(0, 0, tw, th))
 	if o < 2 || o > 8 {
-		return src
+		fillWhite(dst)
+		xdraw.ApproxBiLinear.Scale(dst, dst.Bounds(), img, img.Bounds(), xdraw.Over, nil)
+		return dst
 	}
-	return &orientedImage{src: src, o: o}
+	sw, sh := tw, th
+	if o >= 5 {
+		sw, sh = th, tw
+	}
+	small := image.NewRGBA(image.Rect(0, 0, sw, sh))
+	// White first: Over leaves untouched pixels alone, and a transparent PNG
+	// must composite onto white rather than onto zeroed black.
+	fillWhite(small)
+	xdraw.ApproxBiLinear.Scale(small, small.Bounds(), img, img.Bounds(), xdraw.Over, nil)
+	orientRGBA(dst, small, o)
+	return dst
 }
 
-func (o *orientedImage) ColorModel() color.Model { return o.src.ColorModel() }
-
-func (o *orientedImage) Bounds() image.Rectangle {
-	b := o.src.Bounds()
-	if o.o >= 5 {
-		return image.Rect(0, 0, b.Dy(), b.Dx())
-	}
-	return image.Rect(0, 0, b.Dx(), b.Dy())
+func fillWhite(dst *image.RGBA) {
+	stddraw.Draw(dst, dst.Bounds(), image.NewUniform(color.White), image.Point{}, stddraw.Src)
 }
 
-func (o *orientedImage) At(x, y int) color.Color {
-	b := o.src.Bounds()
-	w, h := b.Dx(), b.Dy()
-	var sx, sy int
-	switch o.o {
+// orientRGBA writes src to dst with the EXIF orientation o applied. dst must be
+// the same size as src for o 2..4 and the transpose of it for o 5..8. It works
+// on the pixel slices directly so the transform never touches the color.Color
+// interface.
+func orientRGBA(dst, src *image.RGBA, o int) {
+	sb, db := src.Bounds(), dst.Bounds()
+	w, h := sb.Dx(), sb.Dy()
+	for y := 0; y < db.Dy(); y++ {
+		for x := 0; x < db.Dx(); x++ {
+			sx, sy := orientedSourcePixel(x, y, w, h, o)
+			si := src.PixOffset(sb.Min.X+sx, sb.Min.Y+sy)
+			di := dst.PixOffset(db.Min.X+x, db.Min.Y+y)
+			dst.Pix[di+0] = src.Pix[si+0]
+			dst.Pix[di+1] = src.Pix[si+1]
+			dst.Pix[di+2] = src.Pix[si+2]
+			dst.Pix[di+3] = src.Pix[si+3]
+		}
+	}
+}
+
+// orientedSourcePixel maps a display pixel back to its source pixel for the EXIF
+// orientation o, where (w, h) are the source dimensions. It is the single
+// definition of the orientation mapping.
+func orientedSourcePixel(x, y, w, h, o int) (sx, sy int) {
+	switch o {
 	case 2:
-		sx, sy = w-1-x, y
+		return w - 1 - x, y
 	case 3:
-		sx, sy = w-1-x, h-1-y
+		return w - 1 - x, h - 1 - y
 	case 4:
-		sx, sy = x, h-1-y
+		return x, h - 1 - y
 	case 5:
-		sx, sy = y, x
+		return y, x
 	case 6:
-		sx, sy = y, h-1-x
+		return y, h - 1 - x
 	case 7:
-		sx, sy = w-1-y, h-1-x
+		return w - 1 - y, h - 1 - x
 	case 8:
-		sx, sy = w-1-y, x
-	default:
-		sx, sy = x, y
+		return w - 1 - y, x
 	}
-	return o.src.At(b.Min.X+sx, b.Min.Y+sy)
+	return x, y
 }
 
 func drawPlayGlyph(img *image.RGBA, cx, cy, r float64) {

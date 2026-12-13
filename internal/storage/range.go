@@ -16,7 +16,7 @@ import (
 // index in moov and its first frame a few hundred kilobytes in, and an MKV keeps
 // both at the front.
 //
-// It is deliberately small: fixed 1 MiB blocks, a handful cached, and a total
+// It is deliberately small: fixed 256 KiB blocks, a handful cached, and a total
 // byte budget that fails loudly rather than reading a file nobody meant to read.
 type RangedReader struct {
 	client *Client
@@ -34,7 +34,11 @@ type RangedReader struct {
 }
 
 const (
-	rangedBlockSize     = 1 << 20
+	// rangedBlockSize is deliberately small: every resident block is memory the
+	// video decode in flight cannot use, and a decoder walks the file in small
+	// sequential runs, so 256KiB blocks cost few extra requests and cap the
+	// reader at 2MiB instead of 8MiB.
+	rangedBlockSize     = 256 << 10
 	rangedCachedBlocks  = 8
 	defaultRangeLimit   = 8 << 20
 	rangeRequestTimeout = "the server ignores Range requests"

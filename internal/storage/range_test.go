@@ -123,6 +123,44 @@ func TestRangedReaderRefusesToReadUnbounded(t *testing.T) {
 	}
 }
 
+// TestRangedReaderReadsAcrossBlocks: a read larger than one block has to stitch
+// them together at the right offsets, which is the arithmetic a smaller block
+// size exercises far more often.
+func TestRangedReaderReadsAcrossBlocks(t *testing.T) {
+	payload := make([]byte, 3_200_000)
+	for i := range payload {
+		payload[i] = byte(i * 31)
+	}
+	srv, _ := rangeServer(t, payload, true)
+	client, err := NewClient(srv.URL, "u", "p", "", "", 0)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	reader, err := client.OpenRange(context.Background(), "video.mp4")
+	if err != nil {
+		t.Fatalf("OpenRange: %v", err)
+	}
+	defer reader.Close()
+
+	// Start and end deliberately off a block boundary, and long enough to cross
+	// four of them.
+	const off = 1000
+	buf := make([]byte, 1<<20)
+	n, err := reader.ReadAt(buf, off)
+	if err != nil {
+		t.Fatalf("ReadAt: %v", err)
+	}
+	if n != len(buf) {
+		t.Fatalf("read %d bytes, want %d", n, len(buf))
+	}
+	if !bytes.Equal(buf, payload[off:off+int64(len(buf))]) {
+		t.Fatal("straddling read returned the wrong bytes")
+	}
+	if reader.BytesFetched() > int64(len(buf))+4*rangedBlockSize {
+		t.Fatalf("fetched %d bytes for a %d byte read", reader.BytesFetched(), len(buf))
+	}
+}
+
 // TestOpenRangeNeedsServerSupport: without byte ranges the caller must be told,
 // so it can fall back to a plain read instead of issuing doomed requests.
 func TestOpenRangeNeedsServerSupport(t *testing.T) {

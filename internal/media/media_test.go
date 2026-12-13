@@ -506,30 +506,6 @@ func TestThumbCacheAppliesOrientation(t *testing.T) {
 	}
 }
 
-func TestOrientedImageMapping(t *testing.T) {
-	src := image.NewRGBA(image.Rect(0, 0, 2, 1))
-	src.Set(0, 0, color.RGBA{R: 255, A: 255})
-	src.Set(1, 0, color.RGBA{B: 255, A: 255})
-
-	o6 := newOrientedImage(src, 6)
-	if b := o6.Bounds(); b.Dx() != 1 || b.Dy() != 2 {
-		t.Fatalf("orientation 6 bounds = %v", b)
-	}
-	if r, _, _ := rgbAt(o6, 0, 0); r < 200 {
-		t.Fatalf("orientation 6 top = red? got r=%d", r)
-	}
-	if _, _, bb := rgbAt(o6, 0, 1); bb < 200 {
-		t.Fatalf("orientation 6 bottom = blue? got b=%d", bb)
-	}
-	o8 := newOrientedImage(src, 8)
-	if _, _, bb := rgbAt(o8, 0, 0); bb < 200 {
-		t.Fatalf("orientation 8 top = blue? got b=%d", bb)
-	}
-	if o1 := newOrientedImage(src, 1); o1.Bounds() != src.Bounds() {
-		t.Fatalf("orientation 1 bounds changed: %v", o1.Bounds())
-	}
-}
-
 // TestRenderVideoPlaceholder: the card is returned as bytes and never written to
 // the cache, so an outage that forced a placeholder does not freeze it forever.
 func TestRenderVideoPlaceholder(t *testing.T) {
