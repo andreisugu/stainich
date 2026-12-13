@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	xdraw "golang.org/x/image/draw"
 )
@@ -49,8 +50,26 @@ var ErrImageTooLarge = errors.New("media: image exceeds the decode pixel budget"
 
 // ThumbCache stores generated JPEG thumbnails under a sharded directory so a
 // single folder never holds tens of thousands of files.
+//
+// The cache is unbounded unless a caller sets a limit with SetMaxBytes; the
+// eviction mechanics live in evict.go.
 type ThumbCache struct {
 	dir string
+
+	maxBytes atomic.Int64
+
+	// pruneMu serialises directory sweeps. An explicit Prune waits on it, a
+	// background sweep only ever claims it with TryLock, so at most one
+	// automatic walk can run at a time.
+	pruneMu sync.Mutex
+
+	bytesSincePrune   atomic.Int64
+	lastPruneUnixNano atomic.Int64
+	// pruneThreshold and pruneMinInterval retune the background trigger. Zero
+	// means "derive from maxBytes" and "every 5 minutes"; tests lower both so a
+	// sweep is reachable without tens of megabytes of writes.
+	pruneThreshold   atomic.Int64
+	pruneMinInterval atomic.Int64
 }
 
 // NewThumbCache returns a cache rooted at dir.
@@ -69,6 +88,10 @@ func (c *ThumbCache) PathFor(assetID, size string) string {
 }
 
 // Exists reports whether a variant is already cached.
+//
+// It performs a single stat and nothing else: touching the file to refresh its
+// mtime would turn every cache hit on the grid into a metadata write, and the
+// mtime is the eviction order, so a hit must not reorder the cache either.
 func (c *ThumbCache) Exists(assetID, size string) (string, bool) {
 	p := c.PathFor(assetID, size)
 	st, err := os.Stat(p)
@@ -344,7 +367,8 @@ func (c *ThumbCache) writeJPEG(path string, img image.Image) error {
 		return fmt.Errorf("media: create temp thumb: %w", err)
 	}
 	name := tmp.Name()
-	if err := jpeg.Encode(tmp, img, &jpeg.Options{Quality: thumbJPEGQuality}); err != nil {
+	cw := &countingWriter{w: tmp}
+	if err := jpeg.Encode(cw, img, &jpeg.Options{Quality: thumbJPEGQuality}); err != nil {
 		tmp.Close()
 		os.Remove(name)
 		return fmt.Errorf("media: encode jpeg %s: %w", path, err)
@@ -361,7 +385,23 @@ func (c *ThumbCache) writeJPEG(path string, img image.Image) error {
 		os.Remove(name)
 		return fmt.Errorf("media: rename thumb into place: %w", err)
 	}
+	// Charge the cache the bytes that just landed, so the background sweep sees
+	// real growth rather than an estimate.
+	c.NotifyWrite(cw.n)
 	return nil
+}
+
+// countingWriter tracks how many bytes reached the file so the cache is charged
+// exactly the encoded thumbnail, without a second stat after the rename.
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (cw *countingWriter) Write(p []byte) (int, error) {
+	n, err := cw.w.Write(p)
+	cw.n += int64(n)
+	return n, err
 }
 
 func thumbTarget(size string) int {
