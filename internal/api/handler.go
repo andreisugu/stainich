@@ -91,6 +91,7 @@ func New(deps Deps) *Handler {
 		thumbs:            deps.Thumbs,
 		scan:              deps.Scanner,
 		geo:               deps.Geo,
+		oidc:              deps.OIDC,
 		webUI:             deps.WebUI,
 		mux:               newRouteMux(),
 		allowedOrigins:    map[string]struct{}{},
@@ -206,8 +207,8 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("POST /api/oauth/authorize", h.handleOAuthAuthorize)
 	mux.HandleFunc("POST /api/oauth/mobile-redirect", h.handleOAuthMobileRedirect)
 	mux.HandleFunc("GET /api/oauth/mobile-redirect", h.handleOAuthMobileRedirectGet)
-	mux.HandleFunc("POST /api/oauth/callback", h.handleOAuthNotEnabled)
-	mux.HandleFunc("POST /api/oauth/link", h.handleOAuthNotEnabled)
+	mux.HandleFunc("POST /api/oauth/callback", h.handleOAuthCallback)
+	mux.HandleFunc("POST /api/oauth/link", h.handleOAuthLink)
 	mux.HandleFunc("POST /api/oauth/unlink", h.handleOAuthUnlink)
 	mux.HandleFunc("POST /api/oauth/backchannel-logout", h.handleOAuthBackchannelLogout)
 

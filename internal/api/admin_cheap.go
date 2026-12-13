@@ -269,11 +269,19 @@ func (h *Handler) handleAdminCreateNotification(w http.ResponseWriter, r *http.R
 	writeJSON(w, http.StatusOK, note)
 }
 
-// handleAdminUnlinkAllOAuth answers a call this server can honour: nothing is ever
-// linked, so unlinking everyone is a successful no-op.
+// handleAdminUnlinkAllOAuth drops every OAuth binding at once. Accounts keep
+// their passwords and passkeys, so nobody is locked out by it; with no provider
+// configured there is nothing linked and the call is a successful no-op.
 func (h *Handler) handleAdminUnlinkAllOAuth(w http.ResponseWriter, r *http.Request) {
 	if auth := h.requireAdmin(w, r); auth == nil {
 		return
+	}
+	if h.oidc != nil {
+		if _, err := h.st.ClearUserOAuthIDs(); err != nil {
+			writeError(w, http.StatusInternalServerError, "Could not unlink every account")
+			return
+		}
+		h.authCache.clear()
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

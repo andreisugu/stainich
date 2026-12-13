@@ -27,6 +27,7 @@ import (
 	"github.com/andreisugu/stainich/internal/config"
 	"github.com/andreisugu/stainich/internal/importer"
 	"github.com/andreisugu/stainich/internal/media"
+	"github.com/andreisugu/stainich/internal/oidc"
 	"github.com/andreisugu/stainich/internal/scanner"
 	"github.com/andreisugu/stainich/internal/storage"
 	"github.com/andreisugu/stainich/internal/store"
@@ -215,6 +216,25 @@ func openDAV(cfg *config.Config, sec *config.Secrets) (*storage.Client, error) {
 	return dav, nil
 }
 
+// openOIDC builds the OpenID Connect client for the configured provider. Nil,
+// nil means no provider is configured: nothing is constructed, no discovery is
+// fetched and the /api/oauth routes keep refusing.
+func openOIDC(cfg *config.Config) (*oidc.Client, error) {
+	if !cfg.OAuth.Enabled {
+		return nil, nil
+	}
+	client, err := oidc.New(oidc.Config{
+		IssuerURL:    cfg.OAuth.IssuerURL,
+		ClientID:     cfg.OAuth.ClientID,
+		ClientSecret: cfg.GetOAuthClientSecret(),
+		Scope:        cfg.OAuthScope(),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("oauth: %w", err)
+	}
+	return client, nil
+}
+
 // ---------------- serve ----------------
 
 func runServe(args []string) error {
@@ -265,6 +285,13 @@ func runServe(args []string) error {
 		defer geo.Close()
 		sc.SetGeocoder(geo)
 	}
+	// The OpenID Connect client exists only when a provider is configured: with
+	// oauth.enabled false nothing is built, so the feature costs no memory and
+	// the /api/oauth routes keep refusing instead of pretending.
+	oidcClient, err := openOIDC(cfg)
+	if err != nil {
+		return err
+	}
 	handler := api.New(api.Deps{
 		Config:  cfg,
 		Secrets: sec,
@@ -273,6 +300,7 @@ func runServe(args []string) error {
 		Thumbs:  thumbs,
 		Scanner: sc,
 		Geo:     geo,
+		OIDC:    oidcClient,
 		WebUI:   web.Handler(),
 	})
 

@@ -3226,6 +3226,11 @@
       card.appendChild(passkeyBtn);
     }
 
+    // Single sign-on, when this deployment has a provider. The button is added
+    // only after the server says it has one, so a server without OAuth shows no
+    // sign-in option it cannot honour.
+    if (!setup) loadOAuthButton(card, error);
+
     card.appendChild(el('p', 'auth-hint', setup
       ? 'The same account works in the official Immich v3.4.2 mobile app.'
       : 'Sessions are kept with a cookie and a Bearer token on this device.'));
@@ -3295,6 +3300,49 @@
 
   function renderSetup(message) {
     renderAuth('setup', message || '');
+  }
+
+  // oauthButtonText comes from /server/config, which init() already fetched;
+  // empty means no provider is configured.
+  var oauthButtonText = '';
+
+  async function loadOAuthButton(card, error) {
+    var features = null;
+    try { features = await api('/server/features', { skipAuth: true }); } catch (e) { return; }
+    if (!features || features.oauth !== true) return;
+    var btn = el('button', 'btn btn-ghost');
+    btn.type = 'button';
+    btn.appendChild(icon('key'));
+    btn.appendChild(el('span', 'btn-label', oauthButtonText || 'Login with OAuth'));
+    btn.addEventListener('click', async function () {
+      error.classList.remove('show');
+      btn.disabled = true;
+      try {
+        var res = await api('/oauth/authorize', {
+          method: 'POST',
+          skipAuth: true,
+          json: { redirectUri: location.origin + '/login' }
+        });
+        if (!res || !res.url) throw new Error('The server did not return a sign-in URL.');
+        location.assign(res.url);
+      } catch (err) {
+        error.textContent = err.message || 'Could not start the single sign-on.';
+        error.classList.add('show');
+        btn.disabled = false;
+      }
+    });
+    card.appendChild(btn);
+  }
+
+  // oauthCallbackParams reports the provider's redirect back to the login page,
+  // which arrives as ?code=...&state=...; the path without the query is where the
+  // browser is left afterwards.
+  function oauthCallbackParams() {
+    var path = location.pathname;
+    if (path !== '/login' && path !== '/') return null;
+    var params = new URLSearchParams(location.search);
+    if (!params.get('code') || !params.get('state')) return null;
+    return { url: location.href, path: path };
   }
 
   async function completeAuth(res) {
@@ -3545,6 +3593,24 @@
       renderSetup();
       return;
     }
+    oauthButtonText = (config && config.oauthButtonText) || '';
+
+    // The provider redirects back here with the code and state. Exchange them
+    // for a session, then leave the address bar on the plain login path so a
+    // reload cannot replay a code that was already spent.
+    var oauth = oauthCallbackParams();
+    if (oauth) {
+      try {
+        var oauthRes = await api('/oauth/callback', { method: 'POST', skipAuth: true, json: { url: oauth.url } });
+        history.replaceState({}, '', oauth.path);
+        await completeAuth(oauthRes);
+      } catch (err) {
+        history.replaceState({}, '', oauth.path);
+        renderLogin((err && err.message) || 'Single sign-on failed.');
+      }
+      return;
+    }
+
     if (!state.token) {
       renderLogin();
       return;

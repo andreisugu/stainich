@@ -98,6 +98,18 @@ and no external assets.
   answers an empty credential list, exactly as an account with no passkeys does.
   A regression test fails the build if the advertised level and the registered
   passkey routes ever disagree.
+- **Optional single sign-on, stdlib only.** Setting `oauth.enabled` turns on the
+  OpenID Connect authorization-code flow with PKCE against any provider:
+  discovery, JWKS, RS256/ES256/ES384 ID-token verification and the UserInfo
+  top-up, all from the standard library. The client secret lives in the 0600
+  `secrets.yml`, and a public client that relies on PKCE alone needs none. With
+  the block off — the default — the process builds no OIDC client at all, so the
+  feature costs no memory and `/server/features` reports `oauth` false rather
+  than offering a button it cannot honour. Linking is conservative: an identity
+  is bound to an account by its `sub`, an existing account is matched by e-mail
+  only when the provider marks the address verified, and creating one for an
+  unknown identity needs `oauth.auto_register`. Unlinking refuses an account
+  that would be left with no password, no passkey and no provider.
 - **No transcoding.** There is no ffmpeg and no HLS. Videos play as stored; a
   separate pre-encoded tree (`encoded_video_prefix`) is served when present.
   Nothing is converted on demand. A build with `-tags vthumb` additionally

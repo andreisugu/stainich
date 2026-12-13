@@ -50,6 +50,36 @@ const (
 	MaxScanWorkers     = 32
 )
 
+// Defaults for the optional OpenID Connect sign-in. The scope is the set every
+// provider understands, and the button text is what the Web UI and the mobile
+// app show when the operator configures nothing else.
+const (
+	DefaultOAuthScope      = "openid email profile"
+	DefaultOAuthButtonText = "Login with OAuth"
+)
+
+// OAuthConfig turns on sign-in through an external OpenID Connect provider. It
+// holds no secret: the client secret lives in secrets.yml, and a public client
+// that relies on PKCE alone needs none at all.
+type OAuthConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// IssuerURL is the provider's issuer identifier, e.g.
+	// "https://id.example.com"; discovery is read from it.
+	IssuerURL string `yaml:"issuer_url"`
+	ClientID  string `yaml:"client_id"`
+	// Scope defaults to DefaultOAuthScope.
+	Scope string `yaml:"scope"`
+	// ButtonText defaults to DefaultOAuthButtonText.
+	ButtonText string `yaml:"button_text"`
+	// AutoRegister creates an account for an OAuth identity that matches no
+	// existing user. Off by default: an open provider would otherwise let any
+	// of its users into this server.
+	AutoRegister bool `yaml:"auto_register"`
+	// AutoLaunch sends a browser straight to the provider instead of showing
+	// the password form first.
+	AutoLaunch bool `yaml:"auto_launch"`
+}
+
 // LibraryConfig maps a WebDAV directory into Stainich.
 type LibraryConfig struct {
 	Name       string `yaml:"name"`
@@ -104,6 +134,10 @@ type Config struct {
 	// for external library roots that Immich recorded as host paths.
 	PathPrefixes map[string]string `yaml:"path_prefixes"`
 
+	// OAuth is the optional OpenID Connect sign-in. Disabled by default: with
+	// it off this server holds no OIDC client, no state store and no secret.
+	OAuth OAuthConfig `yaml:"oauth,omitempty"`
+
 	mu         sync.RWMutex
 	secrets    Secrets
 	streamKey  string
@@ -115,6 +149,9 @@ type Secrets struct {
 	WebDAVUser    string `yaml:"webdav_user"`
 	WebDAVPass    string `yaml:"webdav_pass"`
 	InternalToken string `yaml:"internal_token,omitempty"`
+	// OAuthClientSecret is the registered client secret. Optional: a public
+	// client that relies on PKCE alone registers none.
+	OAuthClientSecret string `yaml:"oauth_client_secret,omitempty"`
 }
 
 func Load(path string) (*Config, error) {
@@ -313,6 +350,10 @@ func (c *Config) validate() error {
 		return err
 	}
 
+	if err := c.validateOAuth(); err != nil {
+		return err
+	}
+
 	for i := range c.Libraries {
 		c.Libraries[i].Prefix = strings.Trim(strings.TrimSpace(c.Libraries[i].Prefix), "/")
 	}
@@ -333,6 +374,63 @@ func (c *Config) validate() error {
 		}
 	}
 	return nil
+}
+
+// validateOAuth normalises the OpenID Connect settings and refuses an enabled
+// block that names no provider or no client. An issuer URL is required because
+// discovery is read from it, and a client id is required because every provider
+// asks for one; a client secret is not, since PKCE alone is enough for a public
+// client.
+func (c *Config) validateOAuth() error {
+	c.OAuth.IssuerURL = strings.TrimRight(strings.TrimSpace(c.OAuth.IssuerURL), "/")
+	c.OAuth.ClientID = strings.TrimSpace(c.OAuth.ClientID)
+	c.OAuth.Scope = strings.TrimSpace(c.OAuth.Scope)
+	c.OAuth.ButtonText = strings.TrimSpace(c.OAuth.ButtonText)
+	if c.OAuth.Scope == "" {
+		c.OAuth.Scope = DefaultOAuthScope
+	}
+	if c.OAuth.ButtonText == "" {
+		c.OAuth.ButtonText = DefaultOAuthButtonText
+	}
+	if !c.OAuth.Enabled {
+		return nil
+	}
+	if c.OAuth.IssuerURL == "" {
+		return errors.New("oauth.enabled requires oauth.issuer_url")
+	}
+	if c.OAuth.ClientID == "" {
+		return errors.New("oauth.enabled requires oauth.client_id")
+	}
+	return nil
+}
+
+// OAuthButtonText returns the sign-in button label, defaulting to
+// DefaultOAuthButtonText so a hand-built Config still renders a label.
+func (c *Config) OAuthButtonText() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if text := strings.TrimSpace(c.OAuth.ButtonText); text != "" {
+		return text
+	}
+	return DefaultOAuthButtonText
+}
+
+// OAuthScope returns the requested scope, defaulting to DefaultOAuthScope.
+func (c *Config) OAuthScope() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if scope := strings.TrimSpace(c.OAuth.Scope); scope != "" {
+		return scope
+	}
+	return DefaultOAuthScope
+}
+
+// GetOAuthClientSecret returns the client secret from the secrets file. Empty
+// is the normal case for a public client that relies on PKCE alone.
+func (c *Config) GetOAuthClientSecret() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return strings.TrimSpace(c.secrets.OAuthClientSecret)
 }
 
 // validateStorageSource requires exactly one backend: a WebDAV host or a local

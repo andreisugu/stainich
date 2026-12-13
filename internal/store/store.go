@@ -461,7 +461,8 @@ var schemaStatements = []string{
 		deleted_at           TEXT,
 		created_at           TEXT NOT NULL,
 		updated_at           TEXT NOT NULL,
-		update_id            TEXT NOT NULL
+		update_id            TEXT NOT NULL,
+		oauth_id             TEXT NOT NULL DEFAULT ''
 	)`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email)`,
 	`CREATE INDEX IF NOT EXISTS idx_users_update_id ON users(update_id)`,
@@ -1248,6 +1249,17 @@ func (s *Store) migrate() error {
 	// alter existing tables, so add them idempotently for older databases.
 	if err := s.ensureColumn("users", "pin_code_hash", "TEXT"); err != nil {
 		return err
+	}
+	if err := s.ensureColumn("users", "oauth_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	// The index reads the column the ALTER above may have just added, so it
+	// cannot live in schemaStatements: on an older database that would create
+	// the index before the column exists and kill the service on start. Partial,
+	// because every unlinked account holds the same empty string.
+	if _, err := s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_oauth_id
+		ON users(oauth_id) WHERE oauth_id <> ''`); err != nil {
+		return fmt.Errorf("store: migrate index: %w", err)
 	}
 	if err := s.ensureColumn("shared_links", "slug", "TEXT"); err != nil {
 		return err

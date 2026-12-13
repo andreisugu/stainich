@@ -453,9 +453,14 @@ func (h *Handler) streamAuthUsers(ctx context.Context, out *syncStream, userID s
 		if usageErr != nil {
 			photoBytes, videoBytes = 0, 0
 		}
-		oauth := any("")
+		// AuthUserV1 carries oauthId as a string, AuthUserV2 as nullable, so an
+		// unlinked account is "" in one and null in the other.
+		oauth := any(u.OAuthID)
 		if v2 {
 			oauth = nil
+			if u.OAuthID != "" {
+				oauth = u.OAuthID
+			}
 		}
 		data := map[string]any{
 			"id":                u.ID,

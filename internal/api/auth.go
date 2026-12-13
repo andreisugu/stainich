@@ -577,14 +577,6 @@ func (h *Handler) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, userAdminToDTO(user, h.userUsageBytes(user.ID)))
 }
 
-func (h *Handler) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
-	writeError(w, http.StatusBadRequest, "OAuth is not enabled")
-}
-
-func (h *Handler) handleOAuthMobileRedirect(w http.ResponseWriter, r *http.Request) {
-	w.WriteHeader(http.StatusNoContent)
-}
-
 // ---- Sessions ----
 
 func (h *Handler) handleListSessions(w http.ResponseWriter, r *http.Request) {

@@ -15,7 +15,7 @@ var userColumns = []string{
 	"id", "email", "name", "password_hash", "is_admin", "storage_label",
 	"avatar_color", "has_profile_image", "profile_image_path",
 	"profile_changed_at", "quota_size_in_bytes", "should_change_password",
-	"deleted_at", "created_at", "updated_at", "update_id",
+	"deleted_at", "created_at", "updated_at", "update_id", "oauth_id",
 }
 
 var userSelectColumns = withPrefix("u.", userColumns)
@@ -62,6 +62,7 @@ func (d *userScanDest) dest() []any {
 		&d.u.ID, &d.u.Email, &d.u.Name, &d.u.PasswordHash, &d.isAdmin, &d.u.StorageLabel,
 		&d.u.AvatarColor, &d.hasProfile, &d.u.ProfileImagePath, &d.profileAt, &d.quota,
 		&d.shouldChange, &d.deletedAt, &d.createdAt, &d.updatedAt, &d.u.UpdateID,
+		&d.u.OAuthID,
 	}
 }
 
@@ -104,7 +105,7 @@ func userInsertArgs(u *User) []any {
 		u.AvatarColor, b2i(u.HasProfileImage), u.ProfileImagePath,
 		ts(u.ProfileChangedAt), nullInt64Ptr(u.QuotaSizeInBytes),
 		b2i(u.ShouldChangePassword), tsPtr(u.DeletedAt), ts(u.CreatedAt),
-		ts(u.UpdatedAt), u.UpdateID,
+		ts(u.UpdatedAt), u.UpdateID, u.OAuthID,
 	}
 }
 
@@ -120,6 +121,9 @@ func (s *Store) insertUser(u *User, ignoreConflict bool) error {
 		"should_change_password = excluded.should_change_password, " +
 		"deleted_at = excluded.deleted_at, updated_at = excluded.updated_at, " +
 		"update_id = excluded.update_id"
+	// oauth_id is deliberately absent from the update list: a link is made by
+	// SetUserOAuthID on this server, and re-importing a dump that never carried
+	// one must not silently unlink every account.
 	if ignoreConflict {
 		clause = "ON CONFLICT DO NOTHING"
 	}
@@ -274,6 +278,86 @@ func (s *Store) GetUserByEmail(email string) (*User, error) {
 	}
 	if err != nil {
 		return nil, fmt.Errorf("store: get user by email: %w", err)
+	}
+	return u, nil
+}
+
+// GetUserByOAuthID loads the account bound to an OpenID Connect subject. A
+// soft-deleted account resolves to nothing, so a disabled user cannot sign in
+// through the provider any more than through the password form.
+func (s *Store) GetUserByOAuthID(oauthID string) (*User, error) {
+	oauthID = strings.TrimSpace(oauthID)
+	if oauthID == "" {
+		return nil, ErrNotFound
+	}
+	row := s.reader().QueryRow(`SELECT `+userSelectColumns+`
+		FROM users u WHERE u.oauth_id = ? AND u.deleted_at IS NULL`, oauthID)
+	u, err := scanUser(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get user by oauth id: %w", err)
+	}
+	return u, nil
+}
+
+// SetUserOAuthID binds an account to an OpenID Connect subject, or clears the
+// binding when oauthID is empty. The partial unique index on oauth_id refuses a
+// subject that is already bound, so two accounts cannot claim one identity.
+func (s *Store) SetUserOAuthID(userID, oauthID string) error {
+	res, err := s.db.Exec(`UPDATE users SET oauth_id = ?, updated_at = ?, update_id = ?
+		WHERE id = ?`, strings.TrimSpace(oauthID), ts(time.Now().UTC()), NewUpdateID(), userID)
+	if err != nil {
+		return fmt.Errorf("store: set user oauth id: %w", err)
+	}
+	return s.requireAffected(res, "user", userID)
+}
+
+// ClearUserOAuthIDs unbinds every account at once, which is what the admin
+// "unlink all" button means. It returns how many links were removed.
+func (s *Store) ClearUserOAuthIDs() (int64, error) {
+	res, err := s.db.Exec(`UPDATE users SET oauth_id = '', updated_at = ?, update_id = ?
+		WHERE oauth_id <> ''`, ts(time.Now().UTC()), NewUpdateID())
+	if err != nil {
+		return 0, fmt.Errorf("store: clear user oauth ids: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("store: clear user oauth ids: %w", err)
+	}
+	return n, nil
+}
+
+// CreateUserOAuth registers an account that has no password: the only way in is
+// the OpenID Connect identity it is bound to. The password hash stays empty on
+// purpose, which AuthenticateUser already reads as "no password login".
+func (s *Store) CreateUserOAuth(email, name, oauthID string) (*User, error) {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if email == "" {
+		return nil, errors.New("store: email is required")
+	}
+	if name = strings.TrimSpace(name); name == "" {
+		name = email
+		if at := strings.IndexByte(name, '@'); at > 0 {
+			name = name[:at]
+		}
+	}
+	now := time.Now().UTC()
+	u := &User{
+		ID:               NewUUIDv4(),
+		Email:            email,
+		Name:             name,
+		IsAdmin:          false,
+		AvatarColor:      avatarColorFor(email),
+		ProfileChangedAt: now,
+		CreatedAt:        now,
+		UpdatedAt:        now,
+		UpdateID:         NewUpdateID(),
+		OAuthID:          strings.TrimSpace(oauthID),
+	}
+	if err := s.insertUser(u, false); err != nil {
+		return nil, err
 	}
 	return u, nil
 }
@@ -486,7 +570,7 @@ func (s *Store) LookupSession(rawToken string) (*Session, *User, error) {
 		&sess.AppVersion, &pending, &elevated, &created, &updated,
 		&u.ID, &u.Email, &u.Name, &u.PasswordHash, &isAdmin, &u.StorageLabel,
 		&u.AvatarColor, &hasProf, &u.ProfileImagePath, &profAt, &quota, &should,
-		&pinHash, &deleted, &userCr, &userUp, &u.UpdateID,
+		&pinHash, &deleted, &userCr, &userUp, &u.UpdateID, &u.OAuthID,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, ErrNotFound

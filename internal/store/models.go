@@ -90,6 +90,9 @@ type User struct {
 	CreatedAt            time.Time  `json:"createdAt"`
 	UpdatedAt            time.Time  `json:"updatedAt"`
 	UpdateID             string     `json:"updateId"`
+	// OAuthID is the subject of the OpenID Connect identity bound to this
+	// account, or empty when no provider is linked.
+	OAuthID string `json:"oauthId"`
 }
 
 // Session represents a logged-in mobile or web session (tracked for Sync Stream v2 checkpoints).

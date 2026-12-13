@@ -27,12 +27,43 @@ server_name: "Stainich"
 # allowed_origins:
 #   - "https://photos.example.com"
 
+# --- OpenID Connect sign-in (optional) ----------------------------------
+# Sign in through an external OpenID Connect provider instead of, or beside,
+# the local password form. The flow is the authorization code flow with PKCE,
+# verified against the provider's discovery document and JWKS, and it uses only
+# the Go standard library. With `enabled: false` (the default) this server
+# builds no OIDC client at all, so the feature costs no memory and no requests.
+#
+# The client secret is NOT set here: put `oauth_client_secret` in the 0600
+# secrets file. A public client that relies on PKCE alone registers none, so the
+# secret is optional.
+#
+# Register the callback URL `public_url` + `/login` with the provider, and
+# `app.immich:///oauth-callback` for the mobile app.
+# oauth:
+#   enabled: true
+#   # Provider issuer identifier; discovery is read from
+#   # <issuer_url>/.well-known/openid-configuration
+#   issuer_url: "https://id.example.com"
+#   client_id: "stainich"
+#   # Requested scope. Default: "openid email profile"
+#   scope: "openid email profile"
+#   # Label on the sign-in button in the Web UI. Default: "Login with OAuth"
+#   button_text: "Login with OAuth"
+#   # Create an account for an OAuth identity that matches no existing user.
+#   # Off by default on purpose: with an open provider, turning this on lets
+#   # every one of that provider's users into this library.
+#   auto_register: false
+#   # Send the browser straight to the provider instead of showing the
+#   # password form first. Off by default.
+#   auto_launch: false
+
 # --- Storage ------------------------------------------------------------
 # Holds the SQLite database, the thumbnail cache and avatars.
 data_dir: "/var/lib/stainich"
-# YAML with webdav_user, webdav_pass and optional internal_token. Needed only
-# for a WebDAV host: a storage_path deployment has no credentials to read, so
-# leave this out there.
+# YAML with webdav_user, webdav_pass, optional internal_token and optional
+# oauth_client_secret. The OAuth secret is only read when the oauth block below
+# is enabled, and a public PKCE-only client leaves it out.
 secrets_file: "/etc/stainich/secrets.yml"
 # Where the media trees live. Set exactly one of webdav_base_url and
 # storage_path; both or neither fails startup with a message naming the keys.

@@ -74,13 +74,20 @@ func (h *Handler) handleServerConfig(w http.ResponseWriter, r *http.Request) {
 	if h.cfg != nil && h.cfg.TrashDays > 0 {
 		trashDays = h.cfg.TrashDays
 	}
+	// The label is empty unless a provider is configured: the app renders the
+	// button only when the text is there, so an unconfigured server shows no
+	// sign-in option it cannot honour.
+	oauthButtonText := ""
+	if h.oidc != nil && h.cfg != nil {
+		oauthButtonText = h.cfg.OAuthButtonText()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"isInitialized":    initialized,
 		"isOnboarded":      true,
 		"trashDays":        trashDays,
 		"userDeleteDelay":  7,
 		"externalDomain":   "",
-		"oauthButtonText":  "",
+		"oauthButtonText":  oauthButtonText,
 		"loginPageMessage": "",
 		"publicUsers":      false,
 		"mapDarkStyleUrl":  "",
@@ -114,8 +121,8 @@ func (h *Handler) handleServerFeatures(w http.ResponseWriter, r *http.Request) {
 		"configFile":          false,
 		"reverseGeocoding":    h.geo != nil,
 		"importFaces":         false,
-		"oauth":               false,
-		"oauthAutoLaunch":     false,
+		"oauth":               h.oidc != nil,
+		"oauthAutoLaunch":     h.oidc != nil && h.cfg != nil && h.cfg.OAuth.AutoLaunch,
 		"sidecar":             true,
 		"email":               false,
 		"ocr":                 true,
