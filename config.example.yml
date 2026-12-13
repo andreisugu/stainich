@@ -11,13 +11,21 @@ listen_addr: "127.0.0.1:2283"
 public_url: "https://photos.example.com"
 server_name: "PicLite"
 # Addresses (an IP or a CIDR, one per entry) allowed to speak for the visitor
-# through X-Forwarded-For. Empty means no proxy is trusted and the header is
-# ignored, which is right when clients reach PicLite directly. Behind a proxy,
-# list only the proxy itself, never a whole private range: every address in it
-# could then set the header. The chain is read right-to-left, so a visitor
-# cannot choose their own address by sending X-Forwarded-For.
+# through X-Forwarded-For, CF-Connecting-IP and X-Forwarded-Proto. Empty means no
+# proxy is trusted and those headers are ignored, which is right when clients
+# reach PicLite directly. Behind a proxy, list only the proxy itself, never a
+# whole private range: every address in it could then set the header. The
+# forwarded chain is read right-to-left, so a visitor cannot choose their own
+# address by sending X-Forwarded-For, and X-Forwarded-Proto: https from a listed
+# peer is what marks auth cookies Secure.
 # trusted_proxies:
 #   - "127.0.0.1/32"
+# Browser origins allowed to make credentialed cross-origin calls, in addition
+# to same-origin requests and the origin of public_url. An unlisted Origin gets
+# neither CORS header. Needed only for a separate web front end, not for the
+# bundled UI or the mobile app.
+# allowed_origins:
+#   - "https://photos.example.com"
 
 # --- Storage ------------------------------------------------------------
 # Holds the SQLite database, the thumbnail cache and avatars.

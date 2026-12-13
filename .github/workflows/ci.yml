@@ -35,8 +35,17 @@ jobs:
       - name: go test
         run: CGO_ENABLED=0 go test ./...
 
+      - name: go test (vthumb)
+        run: CGO_ENABLED=0 go test -tags vthumb ./...
+
       - name: go build
         run: CGO_ENABLED=0 go build -trimpath ./cmd/piclite
+
+      - name: go build (vthumb)
+        run: CGO_ENABLED=0 go build -tags vthumb -trimpath ./cmd/piclite
+
+      - name: workers-test
+        run: python3 -m unittest discover -s workers -p 'test_*.py' -v
 
   cross-build:
     name: "Cross-build linux/${{ matrix.goarch }}"

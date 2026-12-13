@@ -17,7 +17,7 @@ in a local SQLite database. No Postgres, no Redis, no ML container, no ffmpeg.
   scanner. The only runtime dependency is a WebDAV host you already run.
 - An Immich-compatible front door: login, API keys, timeline, albums, people,
   shared links, search, trash, upload and the v2 sync stream.
-- A frugal server: one binary of about 12.9 MiB stripped (13.6 MiB with the
+- A frugal server: one binary of about 13.2 MiB stripped (14.0 MiB with the
   opt-in video-thumbnail decoder), a self-imposed memory ceiling, and SQLite in
   WAL mode as the only database.
 
@@ -40,9 +40,11 @@ a zero-buffer proxy or as short-lived signed `302` redirects to a host of your
 choosing. Both are first class; the mode is chosen in config and can be
 overridden per request.
 
-**Thumbnails.** `250px` and `1080px` JPEGs are rendered lazily in pure Go from
-the original, cached under `data_dir`, and bounded by a soft size limit. Video
-entries get a generated placeholder, not a frame grab.
+**Thumbnails.** `250px` and `1440px` JPEGs are rendered lazily in pure Go from
+the original, cached under `data_dir`, and bounded by a soft size limit. A
+`-tags vthumb` build also extracts a first-keyframe H.264 video thumbnail,
+rotated to the track's matrix; untagged builds, and footage in a codec that
+decoder cannot read, serve a memoized placeholder card instead.
 
 **Metadata.** EXIF and ThumbHash are extracted in pure Go at scan and upload
 time, so no external image tooling is needed.
@@ -104,11 +106,12 @@ and no external assets.
   `404`, or expect fields this server does not send.
 - **No email, OAuth, reverse geocoding or config editing** through the API.
   Settings live in `config.yml` and the server must be restarted. XMP sidecars
-  are read on upload but never written back.
+  are read on upload and optionally written back when `sidecar_write_back:
+  true`.
 
 ## Requirements
 
-- Go 1.22.2 or newer to build (the module declares `go 1.22.2`).
+- Go 1.25.0 or newer to build (the module declares `go 1.25.0`).
 - Linux `amd64` or `arm64` for the binaries built here; other targets should
   work with `CGO_ENABLED=0`.
 - A WebDAV host with read/write access to the trees you configure, reachable
@@ -236,12 +239,10 @@ about 0.7 MiB (741,376 bytes measured) and the `gen2brain/h264` + `demux`
 modules. It carries an H.264 patent caveat, which is why it is not in the
 default build; run `go mod tidy` with `GOFLAGS=-tags=vthumb` or the modules are
 pruned again. The Makefile adds `-trimpath -ldflags="-s -w"`. With those flags
-the build measures 13,553,848 bytes without the tag (`linux/amd64`, 12.9 MiB),
-and 14,303,416 bytes (13.6 MiB, `linux/amd64`) or 13,369,528 bytes (12.7 MiB,
+the build measures 13,893,816 bytes without the tag (`linux/amd64`, 13.25 MiB),
+and 14,643,384 bytes (13.97 MiB, `linux/amd64`) or 13,697,208 bytes (13.06 MiB,
 `linux/arm64`) with it, against the 16 MiB design budget in `ARCHITECTURE.md`.
-The `github.com/andreisugu/piclite` module path is what those figures are
-measured on; the move from `chaonius/piclite` cost 20,480 bytes in the tagged
-build, because a longer import path is a longer string in the symbol table.
+All three figures are `go build -trimpath -ldflags="-s -w"` on Go 1.25.5.
 
 **Memory.** The process sets `GOGC=50` and a 96 MiB soft Go memory limit at
 startup, so it does not need `GOMEMLIMIT` in the environment. With an empty
@@ -288,11 +289,18 @@ biggest video. `public_url` must be the origin clients actually use, because
 URLs handed to the app are built from it.
 
 If that proxy is the only thing in front of PicLite, list it in
-`trusted_proxies`. The header is ignored from any other peer, because anyone can
-send `X-Forwarded-For`: without that list a remote caller could claim a LAN
-address and be handed the split-horizon stream URL. The chain is read
-right-to-left, skipping proxies you listed, so a visitor-chosen prefix cannot
-win.
+`trusted_proxies`. `X-Forwarded-For` is ignored from any other peer, because
+anyone can send it: without that list a remote caller could claim a LAN address
+and be handed the split-horizon stream URL. The chain is read right-to-left,
+skipping proxies you listed, so a visitor-chosen prefix cannot win. The same
+list gates `CF-Connecting-IP`, the single-hop value a tunnel sets, and
+`X-Forwarded-Proto: https`, which is what makes auth cookies `Secure` behind a
+TLS-terminating proxy.
+
+A browser origin other than `public_url` needs `allowed_origins`. Credentialed
+CORS is limited to same-origin requests, the origin of `public_url` and the
+entries listed there; an unlisted `Origin` gets neither CORS header, rather than
+the reflected origin older builds echoed.
 
 **SQLite.** WAL mode, one pooled connection, explicit `rows.Close()` before
 nested queries. Do not point a second process at the same database file. Back up

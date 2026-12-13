@@ -1,11 +1,12 @@
-# Wave 1 and Wave 2: performance, memory and security hardening
+# Wave 1, Wave 2 and Wave 3: performance, memory and security hardening
 
-Between `8fc9cc3` and `622123d` the service went from answering a person search
+Between `8fc9cc3` and `760bfb7` the service went from answering a person search
 with HTTP 500 while holding roughly 218 MiB resident, to answering the same
-search in a tenth of a second while holding 56.8 MiB. Two waves of changes made
-that difference: Wave 1 repaired the query that was broken and reclaimed the
-space the database was wasting, Wave 2 bounded the work a request, a burst or a
-backup could set in motion.
+search in a tenth of a second while holding 56.8 MiB. Three waves of changes
+made that difference: Wave 1 repaired the query that was broken and reclaimed
+the space the database was wasting, Wave 2 bounded the work a request, a burst
+or a backup could set in motion, Wave 3 put the searches on covering indexes and
+moved the clip matrix out of the heap onto a mapped file.
 
 The host has not changed: 2 cores, roughly 952 MB of RAM, `MemoryMax` at
 402,653,184 bytes, one 1.4 GB SQLite file, and a phone-shaped client that keeps a
@@ -255,17 +256,89 @@ The suite is standard library only, mocks nothing about HTTP, and runs with:
 python3 -m unittest discover -s workers -p 'test_*.py'
 ```
 
-44 tests, all passing.
+44 tests, all passing. Wave 3 fixed two worker bugs the wave left behind; the
+suite is 47 tests now.
+
+## Wave 3: the cold start closes
+
+Commits `590cfe5`, `760bfb7`. Same host, same 1.4 GB database, measured over the
+same public tunnel.
+
+### The search the covering indexes fixed
+
+The query Wave 1 and Wave 2 left visible in "Still slow, on purpose" was reading
+`asset_exif` and `asset` per row to answer a filter that touched only indexed
+columns. Two composite indexes now carry every column the filter and the sort
+read:
+
+- `idx_assets_owner_type_del_date_vis` for the typed search,
+- `idx_assets_owner_del_date_vis` for the untyped one.
+
+`EXPLAIN QUERY PLAN` is pinned in the store tests, so a plan that stops saying
+`COVERING INDEX` fails the build rather than silently regressing latency. Live,
+on a 193,310-image library:
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| `POST /api/search/metadata`, `type: "IMAGE"`, cold | 60 s timeout (17 s warm) | 8.31 s cold |
+| same, warm | 17 s | 0.86–1.7 s |
+| same, unfiltered over 216,416 assets, warm | — | 1.11–1.94 s under 15% CPU |
+
+The cold number is still seconds, but it is a sequential read of a covering
+index instead of a timeout, and the CPU stays near idle throughout.
+
+### The clip matrix is a mapped file
+
+The matrix the smart-search path scans was being reloaded from SQLite on every
+restart: 255 s of query time attached to the process heap. It now lives in
+`clip-matrix-<owner>.bin` in `data_dir`, built atomically on the deployment host
+(temporary file, `fsync`, rename) in 21.6 s for 221,027 × 512 int8 vectors —
+115.5 MiB — and `mmap`ed read-only by every process that needs it.
+
+The point is where those bytes are charged. After a rebuild the process held
+`RssFile` at 121,452 kB while `RssAnon` stayed at 69,764 kB (68.1 MiB): the
+matrix is page cache the kernel can drop under pressure, not anonymous memory
+the OOM killer counts. Warm smart-search queries answered in 2.1–4.7 s with zero
+OOM kills and zero dropped connections across the rebuild.
+
+Two guards keep it honest. `invalidateClipMatrices` clears the persisted
+`"no vectors"` disabled state once `BuildClipIndex` finds vectors again, so a
+library that gained embeddings is not stuck on the metadata fallback forever;
+the RSS-cap guardrail stays one-way, refusing a rebuild on a host that cannot
+afford one, rather than flapping.
+
+### Cached avatars no longer touch EXIF
+
+`handlePersonThumbnail` resolved the person to an asset through the full asset
+path, which loaded `asset_exif` for an image whose avatar bytes were already on
+disk. It now goes through `GetAssetForThumb`: zero `asset_exif` queries on a
+cached avatar hit, 0.09 s for a cached avatar live.
+
+### Two worker bugs
+
+`workers/clip/worker.py` raised `NameError` on a claim whose `assetId` was
+empty, losing the job instead of reporting it, and `Tokenizer.encode` raised
+`KeyError` on a piece missing from the vocabulary and emitted the characters of
+the `</w>` marker as tokens when it did not. Both are fixed and covered: 47
+Python worker tests pass.
+
+### The public path, end to end
+
+Verified against the public tunnel rather than loopback: a public range request
+returns `HTTP/2 206 Partial Content` served by the in-process zero-buffer
+`ProxyStream`, with no redirect to a private address; `/api/system-config`
+surfaces the `externalDomain` clients actually reach; and the CORS allowlist
+refuses an unlisted origin over public HTTPS instead of reflecting it.
 
 ## Still slow, on purpose
 
-One known slow query remains after both waves: an unfiltered
-`POST /api/search/metadata` with `type: "IMAGE"` over roughly 193,000 images is
-still slow on a cold page cache. The waves fixed the queries that were broken or
-scanned unnecessarily; this one is legitimately reading a large result set, and
-the fix is a maintained index or a cache, which is new state and not a
-mechanical change. It is left visible here rather than hidden behind a cache
-that would only make the warm case look solved.
+After three waves, no search path is unindexed. What remains slow is
+legitimately expensive work: a cold `POST /api/search/metadata` over the whole
+library still costs seconds (8.31 s measured above), because it reads a large
+result set off a cold page cache, and smart search on a cold matrix costs
+seconds to attach 115.5 MiB of mapped vectors. Both are bounded work with a
+predictable cost, not a scan that should have been an index lookup, and both
+improve on their own once the cache is warm.
 
 ## Re-measuring
 
