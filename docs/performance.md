@@ -242,6 +242,85 @@ failed units, and `/api/stainich/stats` still reads 198,181 photos / 23,134 vide
 402,653,184 — this endpoint set does not touch the CLIP matrix or the thumbnails,
 so the box grows into the cap with real browsing, as before.
 
+## `/api/sync/stream`: page from the cursor instead of through the library
+
+The Android client of this deployment has no sync checkpoints at all, so every
+sync it starts is a full-library one with an empty cursor. `EXPLAIN QUERY PLAN`
+on the live 221,315-asset database showed two shapes that could not survive that:
+
+- three streams drove their join from `assets`. `AssetOcrV1`, `AssetEditsV1` and
+  `AssetMetadataV1` scanned every asset the owner has, probed the small table per
+  row, and sorted the matches into a temp B-tree — for every 64-row page.
+- three others joined `partners` into a walk of `assets`, `asset_exif`,
+  `sync_deletes` and the stacked rows. `partners` is empty here, so those pages
+  read 221k asset rows and 221k EXIF rows to return nothing.
+
+The owner and partner pages now take the changed rows from the cursor and check
+ownership on the row they land on. `partnerOwnerIDs` runs first for every partner
+stream and lets it return without a query when the list is empty, which is the
+whole partner cost on this deployment. `INDEXED BY` plus `CROSS JOIN` pin the
+order in the four small-table streams; the same two clauses, with the partial
+index's predicates repeated inside the subquery, fixed the stack primary-asset
+lookup as well, which had been reading the owner's dated timeline once per stack.
+
+Page one of each stream, limit 500, empty cursor, live read-only:
+
+| Query | Before | After |
+|---|---|---|
+| `ListAssetOcrAfter` | 5,600 ms | 117 ms |
+| `ListAssetExifsAfter` | 2,217 ms | 185 ms |
+| `ListAssetEditsAfter` (0 rows) | 607 ms | 1.8 ms |
+| `ListAssetMetadataAfter` (0 rows) | 172 ms | 0.9 ms |
+| `ListPartnerAssetsAfter` (0 partners, 0 rows) | 7,502 ms | no query issued |
+| `ListPartnerAssetExifsAfter` (0 partners, 0 rows) | 6,068 ms | no query issued |
+| `ListStacksAfter` | 15,772 ms | 19 ms |
+| `ListPartnerStacksAfter` | 2,881 ms | 45 ms |
+| stack primary-asset subquery | 1,238 ms per stack | 1.25 ms per stack |
+
+The streams, run to the end with a cursor chain (live read-only, 500-row pages):
+
+| Type | Rows | Pages | Total |
+|---|---|---|---|
+| `AssetsV2` | 221,314 | 443 | 8.9 s (worst page 152 ms) |
+| `AssetExifsV1` | 221,313 | 443 | 10.2 s (worst page 272 ms) |
+| `AssetFacesV2` | 124,839 | 250 | 2.9 s (worst page 191 ms) |
+| `AssetOcrV1` | 30,680 | 62 | 1.4 s (worst page 74 ms) |
+| `AlbumToAssetsV1` | 9,709 | 20 | 102 ms (worst page 55 ms) |
+
+Assets and EXIF were already index-driven before this change; their numbers are
+the floor the rest now meets, and they are what a first sync mostly spends.
+
+End to end, a full-types `POST /api/sync/stream` against a private copy of the
+live database, answered by the previous build (`8771fb4`) and by this one, both
+gzip, client on loopback:
+
+| Build | Result |
+|---|---|
+| before | 180 s, still inside `AssetExifsV1` (221,314 assets and 105,990 of 221,313 EXIF rows); `AssetOcrV1`, the faces and every partner stream never started |
+| after | complete in 153.9 s, 114 MB gzipped, headers at 71 ms |
+
+The response line is also flushed before the first query now, so the app stops
+waiting for 64 entities to see the connection is live, and once more between
+types when a batch ended partially filled. On the same harness an
+`AssetOcrV1`-only stream showed headers at 77 ms with its first page still ahead
+of it, and a `StacksV1`-only stream finished in 220 ms with headers at 5 ms.
+That half is new-build-only: the pre-fix binary's stream requests hung in the
+scratch copy after the copy had been served by the new build, so there is no
+paired reading for it.
+
+`TestSyncQueryPlans` pins all of this offline: every cursor query must name its
+index, must not scan a library-sized table, and must not sort its page unless a
+cross-owner order or a group-by makes one unavoidable. It reproduces the old
+`AssetOcrV1` plan exactly (`SEARCH a USING COVERING INDEX
+idx_assets_owner_folder` + `USE TEMP B-TREE FOR ORDER BY`) when the two clauses
+are removed.
+
+No migration, no new index, no new dependency. Restart readiness measured
+3,073 ms on the first install of the fix and 3,128 ms on the stack follow-up,
+both to the first `{"res":"pong"}`, `NRestarts=0`, no failed units; twenty
+minutes later the unit read `MemoryCurrent=143,179,776` with `VmRSS` 28,968 kB
+against a `MemoryMax` of 402,653,184.
+
 ## Re-measuring
 
 ```sh
