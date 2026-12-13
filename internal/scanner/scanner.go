@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/andreisugu/stainich/internal/config"
+	"github.com/andreisugu/stainich/internal/geodata"
 	"github.com/andreisugu/stainich/internal/media"
 	"github.com/andreisugu/stainich/internal/storage"
 	"github.com/andreisugu/stainich/internal/store"
@@ -66,6 +67,10 @@ type Scanner struct {
 	dav     WebDAV
 	cfg     *config.Config
 	workers int
+	// geo is the optional reverse geocoder that names a geotagged file on save.
+	// It is read under mu because SetGeocoder runs from the CLI or a reload
+	// while a periodic scan may already be walking.
+	geo Geocoder
 
 	running atomic.Bool
 
@@ -94,6 +99,30 @@ func New(st Store, dav WebDAV, cfg *config.Config) *Scanner {
 
 // Workers reports the bounded pool size used for file reads.
 func (s *Scanner) Workers() int { return s.workers }
+
+// Geocoder turns a coordinate pair into a place name and reports whether there
+// is a place within its own radius. *geodata.Index is the production
+// implementation; the interface keeps the scanner testable without a geodata
+// file on disk.
+type Geocoder interface {
+	ReverseGeocode(lat, lon float64) (geodata.Place, bool)
+}
+
+// SetGeocoder installs the optional reverse geocoder. A nil value turns naming
+// off again. It is separate from New so deployments without a geodata file pay
+// nothing and no existing caller has to change.
+func (s *Scanner) SetGeocoder(geo Geocoder) {
+	s.mu.Lock()
+	s.geo = geo
+	s.mu.Unlock()
+}
+
+// geocoder returns the installed geocoder, if any.
+func (s *Scanner) geocoder() Geocoder {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.geo
+}
 
 // Status returns a race-free snapshot of the current scan state.
 func (s *Scanner) Status() Status {
@@ -545,6 +574,14 @@ func (s *Scanner) processFile(ctx context.Context, run *scanRun, job fileJob) {
 	if meta.Height > 0 {
 		height := meta.Height
 		exif.ExifImageHeight = &height
+	}
+	// A geotagged file gains its place name here rather than in a second pass,
+	// so a fresh import is already searchable by city. The geocoder is optional:
+	// with none, the EXIF row keeps the coordinates and no place name.
+	if geo := s.geocoder(); geo != nil && exif.Latitude != nil && exif.Longitude != nil {
+		if place, ok := geo.ReverseGeocode(*exif.Latitude, *exif.Longitude); ok {
+			exif.City, exif.State, exif.Country = place.City, place.State, place.Country
+		}
 	}
 	asset.Exif = exif
 

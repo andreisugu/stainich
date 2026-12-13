@@ -74,6 +74,7 @@ type Place struct {
 type Index struct {
 	db          *sql.DB
 	path        string
+	builtAt     string
 	count       int
 	maxRadiusKM float64
 	// lookups caches the statement text per neighbourhood size, keyed by cell
@@ -127,6 +128,7 @@ func Open(dbPath string) (*Index, error) {
 	return &Index{
 		db:          db,
 		path:        dbPath,
+		builtAt:     metaValue(db, "built_at"),
 		count:       count,
 		maxRadiusKM: defaultMaxRadiusKM,
 	}, nil
@@ -159,6 +161,16 @@ func (ix *Index) Path() string {
 		return ""
 	}
 	return ix.path
+}
+
+// BuiltAt is the RFC 3339 timestamp the builder recorded for this file, or ""
+// when the file predates the meta table. The API reports it as the last update
+// time of the reverse-geocoding dataset.
+func (ix *Index) BuiltAt() string {
+	if ix == nil {
+		return ""
+	}
+	return ix.builtAt
 }
 
 // The lookup is one statement over a list of cell pairs, not one statement per
@@ -382,6 +394,17 @@ func cityCount(db *sql.DB) (int, error) {
 		return 0, err
 	}
 	return n, nil
+}
+
+// metaValue reads one geodata_meta entry, returning "" when the table or the
+// key is absent: provenance is a nicety, not a reason to refuse an otherwise
+// readable file.
+func metaValue(db *sql.DB, key string) string {
+	var value string
+	if err := db.QueryRow(`SELECT value FROM geodata_meta WHERE "key" = ?`, key).Scan(&value); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(value)
 }
 
 // readOnlyDSN builds the file: URI. The pragmas travel in the DSN because the

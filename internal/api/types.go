@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/andreisugu/stainich/internal/config"
+	"github.com/andreisugu/stainich/internal/geodata"
 	"github.com/andreisugu/stainich/internal/media"
 	"github.com/andreisugu/stainich/internal/scanner"
 	"github.com/andreisugu/stainich/internal/storage"
@@ -50,7 +51,11 @@ type Deps struct {
 	Storage *storage.Client
 	Thumbs  *media.ThumbCache
 	Scanner *scanner.Scanner
-	WebUI   http.Handler // optional embedded Web UI served for non-/api paths
+	// Geo is the optional offline reverse geocoder. Nil means this server has
+	// no geodata file: the map endpoints then refuse and the feature flag says
+	// so, instead of answering with empty place names.
+	Geo   *geodata.Index
+	WebUI http.Handler // optional embedded Web UI served for non-/api paths
 }
 
 // Handler serves all Immich v3.4.2 /api/* endpoints and delegates non-API paths
@@ -71,6 +76,7 @@ type Handler struct {
 	dav            *storage.Client
 	thumbs         *media.ThumbCache
 	scan           *scanner.Scanner
+	geo            *geodata.Index
 	webUI          http.Handler
 	mux            *routeMux
 	usageCache     usageCacheMap

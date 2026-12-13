@@ -2,7 +2,10 @@ package api
 
 import (
 	"errors"
+	"math"
 	"net/http"
+	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/andreisugu/stainich/internal/store"
@@ -190,11 +193,20 @@ func (h *Handler) handleValidateLibrary(w http.ResponseWriter, r *http.Request) 
 
 // ---- state endpoints ----
 
+// handleReverseGeocodingState reports the geodata file the server is answering
+// lookups from: the app shows the imported file name and its build time on the
+// admin page. With no index loaded both stay empty, which is the same shape the
+// client decodes for a server that has never imported a dataset.
 func (h *Handler) handleReverseGeocodingState(w http.ResponseWriter, r *http.Request) {
 	if auth := h.requireUser(w, r); auth == nil {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"lastImportFileName": "", "lastUpdate": ""})
+	fileName, lastUpdate := "", ""
+	if h.geo != nil {
+		fileName = filepath.Base(h.geo.Path())
+		lastUpdate = h.geo.BuiltAt()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"lastImportFileName": fileName, "lastUpdate": lastUpdate})
 }
 
 func (h *Handler) handleVersionCheckState(w http.ResponseWriter, r *http.Request) {
@@ -204,13 +216,57 @@ func (h *Handler) handleVersionCheckState(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{"checkedAt": nil, "releaseVersion": nil})
 }
 
-// handleReverseGeocode refuses instead of inventing coordinates: no geocoder is
-// configured, and answering with empty strings would look like a real lookup.
+// handleReverseGeocode answers the map's "which city is this point in?" lookup
+// from the offline index.
+//
+// The response is Immich's MapReverseGeocodeResponseDto array: one entry for a
+// hit and an empty array for open water, because the app renders no label for
+// an empty list but would render "null" for a null entry. Without an index the
+// route refuses instead of inventing an answer, so a client can tell "not
+// configured" from "nothing nearby".
 func (h *Handler) handleReverseGeocode(w http.ResponseWriter, r *http.Request) {
 	if auth := h.requireUser(w, r); auth == nil {
 		return
 	}
-	writeError(w, http.StatusBadRequest, "Reverse geocoding is not configured on this server")
+	if h.geo == nil {
+		writeError(w, http.StatusBadRequest, "Reverse geocoding is not configured on this server")
+		return
+	}
+	lat, err := geoQueryCoord(r, "lat", 90)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	lon, err := geoQueryCoord(r, "lon", 180)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	out := []map[string]any{}
+	if place, ok := h.geo.ReverseGeocode(lat, lon); ok {
+		out = append(out, map[string]any{
+			"city":    strOrNil(place.City),
+			"state":   strOrNil(place.State),
+			"country": strOrNil(place.Country),
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// geoQueryCoord parses one coordinate query parameter and rejects what a
+// missing GPS fix or a bad filter produces: absent, unparseable, NaN, infinite,
+// or outside the sphere.
+func geoQueryCoord(r *http.Request, name string, limit float64) (float64, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get(name))
+	if raw == "" {
+		return 0, errors.New(name + " is required")
+	}
+	value, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value < -limit || value > limit {
+		return 0, errors.New(name + " must be a number between -" +
+			strconv.FormatFloat(limit, 'f', 0, 64) + " and " + strconv.FormatFloat(limit, 'f', 0, 64))
+	}
+	return value, nil
 }
 
 func (h *Handler) handleAdminRestoreUser(w http.ResponseWriter, r *http.Request) {

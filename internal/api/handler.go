@@ -76,6 +76,7 @@ func New(deps Deps) *Handler {
 		dav:            deps.Storage,
 		thumbs:         deps.Thumbs,
 		scan:           deps.Scanner,
+		geo:            deps.Geo,
 		webUI:          deps.WebUI,
 		mux:            newRouteMux(),
 		allowedOrigins: map[string]struct{}{},

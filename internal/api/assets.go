@@ -395,6 +395,15 @@ func (h *Handler) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 	if sidecarFields.Longitude != nil {
 		exif.Longitude = sidecarFields.Longitude
 	}
+	// The place name is derived from the coordinates the upload carries, after
+	// the sidecar overrides, so a curator who corrected the position gets the
+	// name of the corrected position. A server without a geodata file leaves
+	// all three empty and the map shows bare pins, which is honest.
+	if h.geo != nil && exif.City == "" && exif.Latitude != nil && exif.Longitude != nil {
+		if place, ok := h.geo.ReverseGeocode(*exif.Latitude, *exif.Longitude); ok {
+			exif.City, exif.State, exif.Country = place.City, place.State, place.Country
+		}
+	}
 	exif.FileSizeInByte = &size
 	asset.Exif = exif
 

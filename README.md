@@ -114,10 +114,16 @@ and no external assets.
 - **Version pinning.** The server reports Immich 3.4.2. An app that targets a
   different API generation may call routes that do not exist here and get a
   `404`, or expect fields this server does not send.
-- **No email, OAuth, reverse geocoding or config editing** through the API.
-  Settings live in `config.yml` and the server must be restarted. XMP sidecars
-  are read on upload and optionally written back when `sidecar_write_back:
-  true`.
+- **No email, OAuth or config editing** through the API. Settings live in
+  `config.yml` and the server must be restarted. XMP sidecars are read on upload
+  and optionally written back when `sidecar_write_back: true`.
+- **Reverse geocoding is offline and optional.** `stainich geodata-update` builds
+  a SQLite gazetteer of city coordinates; with that file present, uploads, scans
+  and `stainich geodata-backfill` name a geotagged asset, and
+  `/api/server/features` reports `reverseGeocoding: true`. Without it the server
+  makes no lookup at all and the map shows bare pins: nothing is downloaded at
+  runtime beyond the explicit update, and no city list is held in memory (the
+  index is read page by page, ~13 MiB on disk for the 200k-city dump).
 
 ## Requirements
 
@@ -199,6 +205,8 @@ stainich user list      --config ...
 stainich apikey add     --config ... --email ... --name ...
 stainich backup         --config ... [--out /path/or/webdav/path]
 stainich migrate        --config ...
+stainich geodata-update [--config ... | --data-dir ...] [--dataset cities500|cities5000]
+stainich geodata-backfill --config ... [--batch N] [--limit N] [--dry-run]
 stainich restore        [--config ... | --data-dir ...] [--file backup[.gz]]
 stainich apply-staged-restore [--data-dir ... | --config ...]
 stainich version
@@ -215,6 +223,18 @@ stainich version
   writes it locally or uploads it to the WebDAV backup path.
 - `migrate` opens the database, applies the schema statements and exits. Use it
   to check a config and a data directory before starting the service.
+- `geodata-update` downloads the public GeoNames dump and builds
+  `<data_dir>/geodata.db`, the offline reverse geocoder. `--dataset cities5000`
+  trades village coverage for half the file. The build writes to a temporary
+  file and renames it into place, so a running server keeps answering from the
+  old dataset until the swap. `serve` and `scan` use the file when it exists and
+  skip reverse geocoding when it does not; there is nothing to enable in
+  `config.yml`.
+- `geodata-backfill` names the geotagged assets that have no city yet: it walks
+  `asset_exif` in chunks, resolves each coordinate and writes `city`/`state`/
+  `country` back, which the `asset_city_counts` triggers fold into the place
+  browser immediately. Interrupting it is safe; the rows already written stay
+  written. `--dry-run` reports the counts without writing.
 - `restore` swaps a backup into place with the service stopped: it verifies the
   file, keeps the outgoing database as `restore-backup-<time>.db`, clears
   maintenance mode in the restored copy and exits. Without `--file` it takes the

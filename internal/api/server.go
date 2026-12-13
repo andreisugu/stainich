@@ -96,6 +96,11 @@ func (h *Handler) handleServerConfig(w http.ResponseWriter, r *http.Request) {
 // POST /api/assets/bulk-upload-check before sending bytes, which is exactly
 // what Stainich answers. With it false a re-backup uploads every file in full
 // only for the server to discard the duplicate.
+//
+// reverseGeocoding follows the geodata index rather than a constant: the app
+// shows place names on the map only when this is true, and it is true only when
+// a geodata.db was loaded, so a deployment without one never promises names it
+// cannot resolve.
 func (h *Handler) handleServerFeatures(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"passwordLogin":       true,
@@ -107,7 +112,7 @@ func (h *Handler) handleServerFeatures(w http.ResponseWriter, r *http.Request) {
 		"smartSearch":         true,
 		"duplicateDetection":  true,
 		"configFile":          false,
-		"reverseGeocoding":    false,
+		"reverseGeocoding":    h.geo != nil,
 		"importFaces":         false,
 		"oauth":               false,
 		"oauthAutoLaunch":     false,

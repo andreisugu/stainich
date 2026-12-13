@@ -66,6 +66,10 @@ func main() {
 		err = runClipGraph(os.Args[2:])
 	case "migrate":
 		err = runMigrate(os.Args[2:])
+	case "geodata-update":
+		err = runGeodataUpdate(os.Args[2:])
+	case "geodata-backfill":
+		err = runGeodataBackfill(os.Args[2:])
 	case "restore":
 		err = runRestore(os.Args[2:])
 	case "apply-staged-restore":
@@ -107,6 +111,8 @@ Usage:
   stainich clip-graph     --config ... [--m N] [--ef-construction N] [--quiet]
   stainich backup         --config ... [--secrets ...] [--out /path/or/webdav/path]
   stainich migrate        --config ...
+  stainich geodata-update [--config ... | --data-dir ...] [--dataset cities500|cities5000]
+  stainich geodata-backfill --config ... [--data-dir ...] [--batch N] [--limit N] [--dry-run]
   stainich restore        [--config ... | --data-dir ...] [--file /path/to/backup[.gz]]
   stainich apply-staged-restore [--data-dir ... | --config ...]
   stainich version
@@ -122,6 +128,9 @@ Notes:
   must be stopped. apply-staged-restore applies restore-pending.json, which the
   admin API writes; the unit runs it before ExecStart. --file defaults to the
   newest backup in <data_dir>/backups and accepts gzipped dumps.
+  geodata-update builds <data_dir>/geodata.db from the public GeoNames dump;
+  serve and scan use it when it exists and skip reverse geocoding when it does
+  not. geodata-backfill names the geotagged assets that have no city yet.
 `, versionLine())
 }
 
@@ -240,6 +249,17 @@ func runServe(args []string) error {
 		thumbs.SetMaxBytes(int64(cfg.ThumbCacheMaxGB) << 30)
 	}
 	sc := scanner.New(st, dav, cfg)
+	// Reverse geocoding is on only when the operator has built the dataset: the
+	// file is 13 MiB on disk and nothing is paged in until the first lookup, so
+	// a deployment without it pays no memory and no I/O.
+	geo, err := openGeodata(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	if geo != nil {
+		defer geo.Close()
+		sc.SetGeocoder(geo)
+	}
 	handler := api.New(api.Deps{
 		Config:  cfg,
 		Secrets: sec,
@@ -247,6 +267,7 @@ func runServe(args []string) error {
 		Storage: dav,
 		Thumbs:  thumbs,
 		Scanner: sc,
+		Geo:     geo,
 		WebUI:   web.Handler(),
 	})
 
@@ -347,6 +368,12 @@ func runScan(args []string) error {
 	defer dav.CloseIdleConnections()
 
 	sc := scanner.New(st, dav, cfg)
+	if geo, err := openGeodata(cfg.DataDir); err != nil {
+		return err
+	} else if geo != nil {
+		defer geo.Close()
+		sc.SetGeocoder(geo)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
