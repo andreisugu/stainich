@@ -32,6 +32,13 @@ type w5SearchRequest struct {
 	Size             int      `json:"size"`
 	Order            string   `json:"order"`
 	WithExif         bool     `json:"withExif"`
+	// Cursor is the v3.2 spelling of a page: the client sends back the
+	// nextCursor it was given, which is a page number as a string.
+	Cursor string `json:"cursor"`
+	// Filter is the v3.2 nested criteria object. Its entries are either a bare
+	// value or an operator object ({"eq": v}, {"in": [...]}, {"gte": v},
+	// {"lte": v}), and each one fills in what the flat field above left unset.
+	Filter map[string]any `json:"filter"`
 }
 
 func (h *Handler) w5SearchFilter(auth *AuthContext, req *w5SearchRequest) store.AssetFilter {
@@ -73,12 +80,24 @@ func (h *Handler) w5SearchFilter(auth *AuthContext, req *w5SearchRequest) store.
 		notTrashed := false
 		filter.IsTrashed = &notTrashed
 	}
-	if len(req.PersonIDs) > 0 {
+	if len(req.PersonIDs) == 1 {
 		filter.PersonID = req.PersonIDs[0]
+	} else if len(req.PersonIDs) > 1 {
+		// "Any of these people", not "the first one": a multi-select in the app
+		// sent five ids and searched one.
+		filter.PersonIDs = append([]string(nil), req.PersonIDs...)
 	}
 	filter.TakenAfter = w5ParseTimePtr(req.TakenAfter)
 	filter.TakenBefore = w5ParseTimePtr(req.TakenBefore)
 	filter.Page = req.Page
+	if filter.Page < 1 && strings.TrimSpace(req.Cursor) != "" {
+		// v3.2 paginates by handing back the nextCursor it was given, which is a
+		// page number as a string. A flat page field still wins when it is set,
+		// so a client that sends both keeps its old meaning.
+		if page, err := strconv.Atoi(strings.TrimSpace(req.Cursor)); err == nil && page > 0 {
+			filter.Page = page
+		}
+	}
 	if filter.Page < 1 {
 		filter.Page = 1
 	}
@@ -89,11 +108,212 @@ func (h *Handler) w5SearchFilter(auth *AuthContext, req *w5SearchRequest) store.
 	if filter.Size > 1000 {
 		filter.Size = 1000
 	}
+	h.w5ApplyNestedFilter(&filter, req)
+	if auth.IsSharedLink() {
+		h.w5ScopeSearchToShare(&filter, auth.SharedLink)
+	}
 	return filter
 }
 
+// w5NestedFilterValue finds key in a v3.2 nested filter and returns the value it
+// carries, unwrapping the operator object the spec allows in place of a bare
+// value: {"eq": v} and {"in": [v...]} name a value, {"gte": v} and {"lte": v}
+// name a bound. An unknown operator reports nothing rather than guessing.
+func w5NestedFilterValue(filter map[string]any, key string) any {
+	if len(filter) == 0 {
+		return nil
+	}
+	raw, ok := filter[key]
+	if !ok {
+		return nil
+	}
+	if op, isOp := raw.(map[string]any); isOp {
+		for _, name := range []string{"eq", "in", "gte", "lte"} {
+			if value, has := op[name]; has {
+				return value
+			}
+		}
+		return nil
+	}
+	return raw
+}
+
+// w5FilterStrings reads one filter entry as a list of non-empty strings.
+func w5FilterStrings(raw any) []string {
+	switch value := raw.(type) {
+	case string:
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			return []string{trimmed}
+		}
+	case []any:
+		out := make([]string, 0, len(value))
+		for _, item := range value {
+			if text, ok := item.(string); ok {
+				if trimmed := strings.TrimSpace(text); trimmed != "" {
+					out = append(out, trimmed)
+				}
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// w5FilterString reads one filter entry as a single string.
+func w5FilterString(raw any) string {
+	if values := w5FilterStrings(raw); len(values) > 0 {
+		return values[0]
+	}
+	return ""
+}
+
+// w5FilterBool reads one filter entry as a bool, accepting the string spellings
+// a query-string-derived document produces.
+func w5FilterBool(raw any) *bool {
+	switch value := raw.(type) {
+	case bool:
+		out := value
+		return &out
+	case string:
+		switch strings.ToLower(strings.TrimSpace(value)) {
+		case "true", "1":
+			out := true
+			return &out
+		case "false", "0":
+			out := false
+			return &out
+		}
+	}
+	return nil
+}
+
+// w5ApplyNestedFilter folds the v3.2 nested filter into the flat filter.
+//
+// It only fills in what the flat request left unset, so both spellings work and
+// a client that sends the old one is unaffected. The trash, the locked folder and
+// the archive flag keep the meaning they already had: isArchived and isTrashed
+// are translated exactly as the flat fields are.
+func (h *Handler) w5ApplyNestedFilter(filter *store.AssetFilter, req *w5SearchRequest) {
+	nested := req.Filter
+	if len(nested) == 0 {
+		return
+	}
+	if filter.City == "" {
+		filter.City = w5FilterString(w5NestedFilterValue(nested, "city"))
+	}
+	if filter.Country == "" {
+		filter.Country = w5FilterString(w5NestedFilterValue(nested, "country"))
+	}
+	if filter.Make == "" {
+		filter.Make = w5FilterString(w5NestedFilterValue(nested, "make"))
+	}
+	if filter.Model == "" {
+		filter.Model = w5FilterString(w5NestedFilterValue(nested, "model"))
+	}
+	if filter.Type == "" {
+		if kind := strings.ToUpper(w5FilterString(w5NestedFilterValue(nested, "type"))); kind == "IMAGE" || kind == "VIDEO" {
+			filter.Type = kind
+		}
+	}
+	if filter.Visibility == "" && req.IsArchived == nil {
+		if visibility := strings.ToLower(w5FilterString(w5NestedFilterValue(nested, "visibility"))); visibility != "" {
+			filter.Visibility = visibility
+		}
+	}
+	if req.IsArchived == nil {
+		if archived := w5FilterBool(w5NestedFilterValue(nested, "isArchived")); archived != nil {
+			if *archived {
+				filter.Visibility = "archive"
+			} else if filter.Visibility == "" {
+				filter.Visibility = "timeline"
+			}
+		}
+	}
+	if req.IsFavorite == nil {
+		if favorite := w5FilterBool(w5NestedFilterValue(nested, "isFavorite")); favorite != nil {
+			filter.IsFavorite = favorite
+		}
+	}
+	if req.IsTrashed == nil {
+		if trashed := w5FilterBool(w5NestedFilterValue(nested, "isTrashed")); trashed != nil {
+			filter.IsTrashed = trashed
+		}
+	}
+	if req.TakenAfter == "" {
+		if value := w5FilterString(w5NestedFilterValue(nested, "takenAfter")); value != "" {
+			filter.TakenAfter = w5ParseTimePtr(value)
+		}
+	}
+	if req.TakenBefore == "" {
+		if value := w5FilterString(w5NestedFilterValue(nested, "takenBefore")); value != "" {
+			filter.TakenBefore = w5ParseTimePtr(value)
+		}
+	}
+	if req.Page == 0 && filter.Page <= 1 {
+		if value := w5FilterString(w5NestedFilterValue(nested, "page")); value != "" {
+			if page, err := strconv.Atoi(value); err == nil && page > 0 {
+				filter.Page = page
+			}
+		}
+	}
+	if filter.Query == "" {
+		if value := w5FilterString(w5NestedFilterValue(nested, "query")); value != "" {
+			filter.Query = value
+		} else if value := w5FilterString(w5NestedFilterValue(nested, "originalFileName")); value != "" {
+			filter.Query = value
+		} else if value := w5FilterString(w5NestedFilterValue(nested, "state")); value != "" {
+			filter.Query = value
+		}
+	}
+	if filter.AlbumID == "" {
+		// One album is the flat field's meaning; a list means "any of these" and
+		// the store's filter carries one, so the first is the honest reading
+		// until the store learns the plural.
+		if value := w5FilterString(w5NestedFilterValue(nested, "albumIds")); value != "" {
+			filter.AlbumID = value
+		}
+	}
+	if len(req.PersonIDs) == 0 {
+		if people := w5FilterStrings(w5NestedFilterValue(nested, "personIds")); len(people) == 1 {
+			filter.PersonID = people[0]
+		} else if len(people) > 1 {
+			filter.PersonIDs = people
+		}
+	}
+}
+
+// w5ScopeSearchToShare narrows a shared-link search to the link's own scope.
+//
+// A share key authenticates as the link's owner, so without this the filter would
+// carry that user's id and answer a public caller with the whole library. An
+// ALBUM link searches its album; an INDIVIDUAL link searches exactly the assets
+// it carries, through the shared_link_assets primary key. The locked folder and
+// the trash stay out of reach either way: a public caller never sees what the
+// owner kept back, so visibility=locked is cleared and the trash is pinned to
+// "not deleted" rather than left to the request.
+func (h *Handler) w5ScopeSearchToShare(filter *store.AssetFilter, link *store.SharedLink) {
+	if link == nil {
+		return
+	}
+	filter.OwnerID = link.UserID
+	filter.AlbumID = ""
+	filter.SharedLinkID = ""
+	if link.AlbumID != nil && *link.AlbumID != "" {
+		filter.AlbumID = *link.AlbumID
+	} else {
+		filter.SharedLinkID = link.ID
+	}
+	if filter.Visibility == "locked" {
+		filter.Visibility = ""
+	}
+	notTrashed := false
+	filter.IsTrashed = &notTrashed
+}
+
 func (h *Handler) handleSearchMetadata(w http.ResponseWriter, r *http.Request) {
-	auth := h.requireUser(w, r)
+	// requireAuth, not requireUser: the share page runs a search inside its own
+	// album, and w5ScopeSearchToShare pins the result to the link's scope.
+	auth := h.requireAuth(w, r)
 	if auth == nil || auth.User == nil {
 		return
 	}
@@ -181,6 +401,9 @@ func (h *Handler) w5SearchReply(w http.ResponseWriter, auth *AuthContext, req *w
 			"items":    items,
 			"facets":   []any{},
 			"nextPage": nextPage,
+			// v3.2 renamed the cursor. Both keys carry the same page number so
+			// an old client and a new one read the one they know.
+			"nextCursor": nextPage,
 		},
 	})
 }
@@ -228,6 +451,9 @@ func (h *Handler) handleSearchExplore(w http.ResponseWriter, r *http.Request) {
 		items = append(items, map[string]any{
 			"value": city.Exif.City,
 			"data":  data,
+			// How many assets the place holds, which is the badge the explore
+			// chips draw. It rode along in SizeBytes from the grouped count.
+			"count": city.SizeBytes,
 		})
 	}
 	writeJSON(w, http.StatusOK, []any{

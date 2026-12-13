@@ -44,6 +44,10 @@ func (h *Handler) handleServerVersion(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleServerAbout(w http.ResponseWriter, r *http.Request) {
+	// Immich reports its Node build here. This server has none, so the field
+	// carries the Go runtime it was actually built with rather than a hardcoded
+	// version that drifted from the toolchain.
+	goRuntime := runtime.Version()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":       fmt.Sprintf("v%d.%d.%d", ImmichMajor, ImmichMinor, ImmichPatch),
 		"versionUrl":    fmt.Sprintf("https://github.com/immich-app/immich/releases/tag/v%d.%d.%d", ImmichMajor, ImmichMinor, ImmichPatch),
@@ -56,7 +60,7 @@ func (h *Handler) handleServerAbout(w http.ResponseWriter, r *http.Request) {
 		"buildUrl":      "",
 		"buildImage":    "",
 		"buildImageUrl": "",
-		"nodejs":        "go1.22.2",
+		"nodejs":        goRuntime,
 		"ffmpeg":        "",
 		"imagemagick":   "",
 		"libvips":       "",

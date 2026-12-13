@@ -37,7 +37,7 @@ func TestSyncStreamsMetadataAndMemories(t *testing.T) {
 		}, nil)
 	w5RequireStatus(t, "sync stream", resp, http.StatusOK)
 	lines := w5ParseSync(t, body)
-	for _, want := range []string{"AssetMetadataV1", "MemoriesV1", "MemoryToAssetsV1", "SyncCompleteV1"} {
+	for _, want := range []string{"AssetMetadataV1", "MemoryV1", "MemoryToAssetV1", "SyncCompleteV1"} {
 		if w5FindSync(lines, want, "") == nil {
 			t.Fatalf("sync stream missing %s", want)
 		}
@@ -49,14 +49,14 @@ func TestSyncStreamsMetadataAndMemories(t *testing.T) {
 	if value, _ := meta.Data["value"].(map[string]any); value["name"] != "Summer" {
 		t.Fatalf("metadata value in the stream = %#v", meta.Data["value"])
 	}
-	memory := w5FindSync(lines, "MemoriesV1", memoryID)
+	memory := w5FindSync(lines, "MemoryV1", memoryID)
 	if memory == nil {
 		t.Fatalf("memory %s missing from the stream", memoryID)
 	}
 	if memory.Data["type"] != "ON_THIS_DAY" {
 		t.Fatalf("streamed memory type = %#v", memory.Data["type"])
 	}
-	link := w5FindSync(lines, "MemoryToAssetsV1", "")
+	link := w5FindSync(lines, "MemoryToAssetV1", "")
 	if link == nil || link.Data["memoryId"] != memoryID || link.Data["assetId"] != assetID {
 		t.Fatalf("memory-to-assets line = %#v", link)
 	}

@@ -343,6 +343,26 @@ func w5RequireStatus(t *testing.T, what string, resp *http.Response, allowed ...
 	t.Fatalf("%s: status %d, want one of %v", what, resp.StatusCode, allowed)
 }
 
+// w5AwaitIntegrityIdle polls the integrity summary until the background walk
+// reports it has stopped. The trigger answers 202 and walks on a goroutine, so a
+// test that read the report list straight afterwards could race the walk; the
+// poll is bounded so a walk that never clears the flag fails instead of hanging.
+func w5AwaitIntegrityIdle(t *testing.T, baseURL, token string) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		resp, body := w5DoJSON(t, http.MethodGet, baseURL+"/api/admin/integrity/summary", token, nil, nil)
+		w5RequireStatus(t, "integrity summary while polling", resp, http.StatusOK)
+		if running, _ := w5DecodeMap(t, body)["running"].(bool); !running {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("integrity check still running after 30s: %s", string(body))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func w5StringField(t *testing.T, obj map[string]any, field string) string {
 	t.Helper()
 	value, _ := obj[field].(string)

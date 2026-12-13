@@ -139,6 +139,18 @@ func TestSyncQueryPlans(t *testing.T) {
 			want:  []string{"USING INDEX idx_album_assets_update"},
 		},
 		{
+			// The album v2 and album-exif streams page album links and then read
+			// the asset rows they named. This is that read: it must stay a
+			// primary-key seek per row, never a scan of assets.
+			name:  "syncAssetsByIDsSQL",
+			query: syncAssetsByIDsSQL + placeholders(2) + ")",
+			args:  []any{"asset-a", "asset-b"},
+			want:  []string{"SEARCH a"},
+			reject: []string{
+				"SCAN ",
+			},
+		},
+		{
 			name:  "ListAssetFacesAfter",
 			query: listAssetFacesAfterSQL,
 			args:  []any{owner.ID, "", 500},

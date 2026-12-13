@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"net/url"
@@ -80,6 +81,21 @@ func (h *Handler) reloadMaintenance() {
 	h.maintLoaded.Store(1)
 }
 
+// Lifecycle returns the context background work runs under. It is cancelled by
+// Close, which is what lets a 221k-file integrity walk stop on shutdown rather
+// than reading a store somebody just closed.
+func (h *Handler) Lifecycle() context.Context {
+	h.lifecycleOnce.Do(func() {
+		if h.lifecycleCtx == nil {
+			h.lifecycleCtx, h.lifecycleCancel = context.WithCancel(context.Background())
+		}
+	})
+	if h.lifecycleCtx == nil {
+		return context.Background()
+	}
+	return h.lifecycleCtx
+}
+
 func New(deps Deps) *Handler {
 	challenges := passkey.NewChallengeStore()
 	challenges.MaxEntries = passkeyChallengeMaxEntries
@@ -130,7 +146,20 @@ func New(deps Deps) *Handler {
 // server's connections would hold a SIGTERM for the full poll timeout. Closing
 // the hub first makes those polls return at once.
 func (h *Handler) Close() {
-	if h == nil || h.live == nil {
+	if h == nil {
+		return
+	}
+	// Cancel background work first: an integrity walk reads the store, and a
+	// shutdown that closed it underneath the walk would fail mid-report.
+	h.lifecycleOnce.Do(func() {
+		if h.lifecycleCtx == nil {
+			h.lifecycleCtx, h.lifecycleCancel = context.WithCancel(context.Background())
+		}
+	})
+	if h.lifecycleCancel != nil {
+		h.lifecycleCancel()
+	}
+	if h.live == nil {
 		return
 	}
 	h.live.Close()
@@ -265,8 +294,11 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("GET /api/users/me", h.handleGetMyUser)
 	mux.HandleFunc("GET /api/users/me/calendar-heatmap", h.handleCalendarHeatmap)
 	mux.HandleFunc("PUT /api/users/me", h.handleUpdateMyUser)
+	// Immich v3.4.2 accepts PATCH on the same route; the Android client sends it.
+	mux.HandleFunc("PATCH /api/users/me", h.handleUpdateMyUser)
 	mux.HandleFunc("GET /api/users/me/preferences", h.handleGetMyPreferences)
 	mux.HandleFunc("PUT /api/users/me/preferences", h.handlePutMyPreferences)
+	mux.HandleFunc("PATCH /api/users/me/preferences", h.handlePutMyPreferences)
 	mux.HandleFunc("GET /api/users/me/onboarding", h.handleGetMyOnboarding)
 	mux.HandleFunc("PUT /api/users/me/onboarding", h.handlePutMyOnboarding)
 	mux.HandleFunc("GET /api/users/me/license", h.handleGetMyLicense)
@@ -391,7 +423,11 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("GET /api/assets/statistics", h.handleAssetStatistics)
 	mux.HandleFunc("GET /api/assets/{id}", h.handleGetAsset)
 	mux.HandleFunc("PUT /api/assets/{id}", h.handleUpdateAsset)
+	// PATCH is the verb Immich v3.4.2 documents for both asset edits; PUT stays
+	// because the existing clients send it.
+	mux.HandleFunc("PATCH /api/assets/{id}", h.handleUpdateAsset)
 	mux.HandleFunc("PUT /api/assets", h.handleUpdateAssets)
+	mux.HandleFunc("PATCH /api/assets", h.handleUpdateAssets)
 	mux.HandleFunc("PUT /api/assets/copy", h.handleCopyAsset)
 	mux.HandleFunc("GET /api/asset-files", h.handleListAssetFiles)
 	mux.HandleFunc("GET /api/asset-files/{id}", h.handleGetAssetFile)
@@ -491,6 +527,7 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("DELETE /api/people/users", h.handleDeletePersonUsers)
 	mux.HandleFunc("GET /api/people/{id}", h.handleGetPerson)
 	mux.HandleFunc("PUT /api/people/{id}", h.handleUpdatePerson)
+	mux.HandleFunc("PATCH /api/people/{id}", h.handleUpdatePerson)
 	mux.HandleFunc("PUT /api/people/{id}/reassign", h.handleReassignFaces)
 	mux.HandleFunc("POST /api/people/merge", h.handleMergePeople)
 	mux.HandleFunc("POST /api/people/{id}/merge", h.handleMergePersonInto)
@@ -517,10 +554,18 @@ func (h *Handler) registerRoutes() {
 // maintenanceExempt reports the paths that must keep working while maintenance is
 // on: the health probe, the auth surface, and the admin routes that turn it off
 // again. Everything else answers 503, which is the whole point of the mode.
+//
+// /api/server/ping and /api/server/version-check are on the list because they are
+// what a load balancer, a phone or the app's own watchdog asks: answering 503
+// there tells the upstream the server is down, so maintenance mode took the
+// health check down with it and a proxy would stop routing to a process that was
+// only meant to refuse requests.
 func maintenanceExempt(path string) bool {
 	return strings.HasPrefix(path, "/api/admin/") ||
 		strings.HasPrefix(path, "/api/auth/") ||
+		path == "/api/server/ping" ||
 		path == "/api/server/version" ||
+		path == "/api/server/version-check" ||
 		path == "/api/server/features" ||
 		path == "/api/server/config"
 }

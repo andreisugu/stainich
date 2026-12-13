@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"image/jpeg"
@@ -201,15 +202,13 @@ func (h *Handler) handleEnqueueJobs(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "type and 1-1000 assetIds are required")
 		return
 	}
-	queued := 0
-	for _, id := range req.AssetIDs {
-		a, err := h.st.GetAsset(id)
-		if err != nil || a == nil {
-			continue
-		}
-		if err := h.st.EnqueueJob(jobType, id); err == nil {
-			queued++
-		}
+	// The store resolves the live ids in chunked reads and queues the whole set in
+	// one commit. The per-id loop this replaces paid a read and a writer
+	// transaction each, so a thousand-asset requeue was a thousand fsyncs.
+	queued, err := h.st.EnqueueJobsForExistingAssets(auth.User.ID, jobType, req.AssetIDs)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not queue jobs")
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"queued": queued})
 }
@@ -341,7 +340,10 @@ func (h *Handler) handleJobImage(w http.ResponseWriter, r *http.Request) {
 	if size == "" {
 		size = "preview"
 	}
-	h.w5ServeThumbnail(w, r, asset, w5NormalizeThumbSize(size))
+	// The worker lane, not the interactive one: a cached preview costs no decode
+	// at all, and a miss must not queue an inference request behind the user's
+	// grid.
+	h.w5ServeThumbnailSlot(w, r, asset, w5NormalizeThumbSize(size), w5WorkerDecodeSlots)
 }
 
 // mediaThumbMaxBytes bounds one uploaded rendition. Both renditions are JPEGs
@@ -470,7 +472,14 @@ func (h *Handler) w5StoreWorkerThumbhash(assetID string, body []byte, width, hei
 	if err != nil || asset == nil || asset.Thumbhash != "" {
 		return
 	}
+	// One more decode, on the worker lane: it is this worker's own request, and
+	// it must not take the slot a user's tile is waiting for.
+	release, ok := w5AcquireWorkerDecode(context.Background())
+	if !ok {
+		return
+	}
 	img, err := jpeg.Decode(bytes.NewReader(body))
+	release()
 	if err != nil {
 		return
 	}

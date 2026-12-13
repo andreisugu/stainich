@@ -440,7 +440,13 @@ func (h *Handler) streamSyncType(ctx context.Context, out *syncStream, ownerID, 
 	case "MemoriesV2":
 		return h.streamMemories(ctx, out, ownerID, true, acks)
 	case "MemoryToAssetsV1":
-		return h.streamMemoryAssets(ctx, out, ownerID, acks)
+		return h.streamMemoryAssets(ctx, out, ownerID, false, acks)
+	case "MemoryToAssetsV2":
+		return h.streamMemoryAssets(ctx, out, ownerID, true, acks)
+	case "AlbumAssetsV2":
+		return h.streamAlbumAssetsV2(ctx, out, ownerID, acks)
+	case "AlbumAssetExifsV1":
+		return h.streamAlbumAssetExifs(ctx, out, ownerID, acks)
 	default:
 		// AssetsV1 and PartnerAssetsV1 are deprecated in Immich v3.4.2 itself,
 		// in favour of their V2 types, so they stream cleanly with no items.
@@ -854,12 +860,15 @@ func (h *Handler) streamAssetMetadata(ctx context.Context, out *syncStream, owne
 // streamMemories sends stored memories. Deletes ride on the V1 type only, so a
 // client asking for V1 and V2 does not receive each tombstone twice.
 func (h *Handler) streamMemories(ctx context.Context, out *syncStream, ownerID string, v2 bool, acks map[string]string) error {
+	// The emitted type and the checkpoint key are the same string — Immich's
+	// SyncEntityType.MemoryV1 is "MemoryV1", not the request type "MemoriesV1"
+	// that asks for it. Emitting the request name left the client acking a
+	// checkpoint this stream never read, so every resume replayed the lot.
 	entityType := "MemoryV1"
-	streamType := "MemoriesV1"
 	if v2 {
 		entityType = "MemoryV2"
-		streamType = "MemoriesV2"
 	}
+	streamType := entityType
 	if !v2 {
 		deletes, err := h.st.ListSyncDeletesAfter(ownerID, "MemoryDeleteV1",
 			checkpointUpdateID(acks, "MemoryDeleteV1"))
@@ -901,10 +910,16 @@ func (h *Handler) streamMemories(ctx context.Context, out *syncStream, ownerID s
 	}
 }
 
-// streamMemoryAssets sends the memory-to-asset links, both versions sharing one
-// shape because the app reads the same two ids from either.
-func (h *Handler) streamMemoryAssets(ctx context.Context, out *syncStream, ownerID string, acks map[string]string) error {
-	after := checkpointUpdateID(acks, "MemoryToAssetsV1")
+// streamMemoryAssets sends the memory-to-asset links. Both versions share one
+// shape because the app reads the same two ids from either, but each is its own
+// entity type — MemoryToAssetV1 and MemoryToAssetV2 — and therefore its own
+// checkpoint, exactly as Immich's SyncEntityType names them.
+func (h *Handler) streamMemoryAssets(ctx context.Context, out *syncStream, ownerID string, v2 bool, acks map[string]string) error {
+	entityType := "MemoryToAssetV1"
+	if v2 {
+		entityType = "MemoryToAssetV2"
+	}
+	after := checkpointUpdateID(acks, entityType)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -918,10 +933,79 @@ func (h *Handler) streamMemoryAssets(ctx context.Context, out *syncStream, owner
 				return err
 			}
 			link := &page[i]
-			if err := out.emit("MemoryToAssetsV1", link.UpdateID, memoryToAssetV1DTO{
+			if err := out.emit(entityType, link.UpdateID, memoryToAssetV1DTO{
 				MemoryID: link.MemoryID,
 				AssetID:  link.AssetID,
 			}); err != nil {
+				return err
+			}
+		}
+		if len(page) < syncPageSize {
+			return nil
+		}
+		after = page[len(page)-1].UpdateID
+	}
+}
+
+// streamAlbumAssetsV2 sends the assets of every album the caller can see.
+//
+// Immich splits this stream into AlbumAssetCreateV2, AlbumAssetUpdateV2 and
+// AlbumAssetBackfillV2. All three carry a full SyncAssetV2, so this emits the
+// create type for every link and the client acks one checkpoint for the lot: the
+// alternative is three cursors over one table for a payload that does not differ.
+func (h *Handler) streamAlbumAssetsV2(ctx context.Context, out *syncStream, ownerID string, acks map[string]string) error {
+	entityType := "AlbumAssetCreateV2"
+	after := checkpointUpdateID(acks, entityType)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		page, err := h.st.ListAlbumAssetsV2After(ownerID, after, syncPageSize)
+		if err != nil {
+			return err
+		}
+		for i := range page {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			link := &page[i]
+			if link.Asset == nil {
+				continue
+			}
+			if err := out.emit(entityType, link.UpdateID, syncAssetV2Data(link.Asset)); err != nil {
+				return err
+			}
+		}
+		if len(page) < syncPageSize {
+			return nil
+		}
+		after = page[len(page)-1].UpdateID
+	}
+}
+
+// streamAlbumAssetExifs sends the EXIF of every asset in an album the caller can
+// see. It is the AlbumAssetExifCreateV1 stream: the payload is SyncAssetExifV1,
+// the same shape AssetExifsV1 already sends.
+func (h *Handler) streamAlbumAssetExifs(ctx context.Context, out *syncStream, ownerID string, acks map[string]string) error {
+	entityType := "AlbumAssetExifCreateV1"
+	after := checkpointUpdateID(acks, entityType)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		page, err := h.st.ListAlbumAssetExifsAfter(ownerID, after, syncPageSize)
+		if err != nil {
+			return err
+		}
+		for i := range page {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			link := &page[i]
+			if link.Exif == nil {
+				continue
+			}
+			if err := out.emit(entityType, link.UpdateID, syncAssetExifV1Data(link.Exif)); err != nil {
 				return err
 			}
 		}
@@ -1350,7 +1434,10 @@ type assetMetadataV1DTO struct {
 
 // memoryV1DTO is one memory line; MemoriesV2 shares the shape.
 type memoryV1DTO struct {
-	ID        string          `json:"id"`
+	ID string `json:"id"`
+	// DeletedAt is always null here: a deleted memory arrives as a
+	// MemoryDeleteV1 tombstone, and the field exists because the schema has it.
+	DeletedAt *string         `json:"deletedAt"`
 	OwnerID   string          `json:"ownerId"`
 	Type      string          `json:"type"`
 	Data      json.RawMessage `json:"data"`

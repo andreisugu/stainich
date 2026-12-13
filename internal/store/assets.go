@@ -817,6 +817,11 @@ func assetWhereParts(f AssetFilter) ([]string, []any) {
 			WHERE af.asset_id = a.id AND af.person_id = ? AND af.deleted_at IS NULL)`)
 		args = append(args, f.PersonID)
 	}
+	if f.SharedLinkID != "" {
+		where = append(where, `EXISTS (SELECT 1 FROM shared_link_assets sla
+			WHERE sla.asset_id = a.id AND sla.shared_link_id = ?)`)
+		args = append(args, f.SharedLinkID)
+	}
 	if len(f.PersonIDs) > 0 {
 		where = append(where, `EXISTS (SELECT 1 FROM asset_faces af
 			WHERE af.asset_id = a.id AND af.deleted_at IS NULL
@@ -1331,6 +1336,10 @@ func (s *Store) updateExifFields(assetID string, desc *string, lat, lon *float64
 type AssetRef struct {
 	ID           string
 	OriginalPath string
+	// IsExternal keeps the hard-delete path honest: an external library's file
+	// is not this server's to remove, and the caller decides that from the ref
+	// alone rather than loading the row back.
+	IsExternal bool
 }
 
 // ListTrashedAssetRefs returns up to limit of the owner's trashed assets as
@@ -1345,7 +1354,7 @@ func (s *Store) ListTrashedAssetRefs(ownerID string, limit int) ([]AssetRef, err
 	if limit <= 0 || limit > 5000 {
 		limit = 500
 	}
-	rows, err := s.reader().Query(`SELECT id, original_path FROM assets
+	rows, err := s.reader().Query(`SELECT id, original_path, is_external FROM assets
 		WHERE owner_id = ? AND deleted_at IS NOT NULL
 		ORDER BY deleted_at ASC, id ASC LIMIT ?`, ownerID, limit)
 	if err != nil {
@@ -1355,7 +1364,7 @@ func (s *Store) ListTrashedAssetRefs(ownerID string, limit int) ([]AssetRef, err
 	out := make([]AssetRef, 0, limit)
 	for rows.Next() {
 		var ref AssetRef
-		if err := rows.Scan(&ref.ID, &ref.OriginalPath); err != nil {
+		if err := rows.Scan(&ref.ID, &ref.OriginalPath, &ref.IsExternal); err != nil {
 			return nil, fmt.Errorf("store: scan trashed asset ref: %w", err)
 		}
 		out = append(out, ref)

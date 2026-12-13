@@ -335,6 +335,120 @@ func (s *Store) ListAlbumAssetsAfter(userID, afterUpdateID string, limit int) ([
 	return out, nil
 }
 
+// AlbumAssetV2 is one album link with the asset payload the v2 stream emits.
+// Asset is nil when the row outlived its asset, so a caller can skip the line
+// without losing its place in the cursor walk.
+type AlbumAssetV2 struct {
+	AlbumID  string
+	AssetID  string
+	Asset    *Asset
+	UpdateID string
+}
+
+// AlbumAssetExif is one album link with its asset's EXIF row.
+type AlbumAssetExif struct {
+	AlbumID  string
+	AssetID  string
+	Exif     *AssetExif
+	UpdateID string
+}
+
+// syncAssetsByIDsSQL reads the asset rows a page named, by primary key. It is a
+// package variable so the plan test can pin the walk: written any other way it
+// would scan the library once per page.
+var syncAssetsByIDsSQL = `SELECT ` + assetSelectColumns + ` FROM assets a WHERE a.id IN (`
+
+// assetsByIDsUnscoped reads asset rows by primary key, in bounded batches.
+//
+// It is for a caller that has already proved access another way — album
+// membership here — so the rows legitimately belong to another user, which is
+// why AssetsByIDs with its owner filter cannot serve it. Only the ids the page
+// named are read, so nothing walks the library.
+func (s *Store) assetsByIDsUnscoped(ids []string) (map[string]*Asset, error) {
+	out := make(map[string]*Asset, len(ids))
+	for _, chunk := range chunkStrings(ids, batchChunk) {
+		q := syncAssetsByIDsSQL + placeholders(len(chunk)) + `)`
+		rows, err := s.reader().Query(q, stringArgs(chunk)...)
+		if err != nil {
+			return nil, fmt.Errorf("store: sync assets by ids: %w", err)
+		}
+		for rows.Next() {
+			a, err := scanAsset(rows)
+			if err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("store: scan sync asset: %w", err)
+			}
+			out[a.ID] = a
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: sync assets by ids: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return nil, fmt.Errorf("store: sync assets by ids: %w", err)
+		}
+	}
+	return out, nil
+}
+
+// ListAlbumAssetsV2After pages the album links visible to a user together with
+// the asset each one names.
+//
+// The cursor walk is the album-link page the AlbumToAssetsV1 stream already uses,
+// so it stays an index range over album_assets; the asset rows are then read by
+// primary key in bounded batches. Reading them through the assets table instead
+// would scan the library once per page.
+func (s *Store) ListAlbumAssetsV2After(userID, afterUpdateID string, limit int) ([]AlbumAssetV2, error) {
+	links, err := s.ListAlbumAssetsAfter(userID, afterUpdateID, limit)
+	if err != nil || len(links) == 0 {
+		return nil, err
+	}
+	ids := make([]string, 0, len(links))
+	for i := range links {
+		ids = append(ids, links[i].AssetID)
+	}
+	assets, err := s.assetsByIDsUnscoped(ids)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]AlbumAssetV2, 0, len(links))
+	for i := range links {
+		out = append(out, AlbumAssetV2{
+			AlbumID:  links[i].AlbumID,
+			AssetID:  links[i].AssetID,
+			Asset:    assets[links[i].AssetID],
+			UpdateID: links[i].UpdateID,
+		})
+	}
+	return out, nil
+}
+
+// ListAlbumAssetExifsAfter pages the same links with their asset's EXIF row.
+func (s *Store) ListAlbumAssetExifsAfter(userID, afterUpdateID string, limit int) ([]AlbumAssetExif, error) {
+	links, err := s.ListAlbumAssetsAfter(userID, afterUpdateID, limit)
+	if err != nil || len(links) == 0 {
+		return nil, err
+	}
+	ids := make([]string, 0, len(links))
+	for i := range links {
+		ids = append(ids, links[i].AssetID)
+	}
+	exifs, err := s.exifByIDs(ids)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]AlbumAssetExif, 0, len(links))
+	for i := range links {
+		out = append(out, AlbumAssetExif{
+			AlbumID:  links[i].AlbumID,
+			AssetID:  links[i].AssetID,
+			Exif:     exifs[links[i].AssetID],
+			UpdateID: links[i].UpdateID,
+		})
+	}
+	return out, nil
+}
+
 // listPeopleAfterSQL pages an owner's changed people. idx_people_owner_update
 // serves the owner and the cursor order in one range; idx_people_update alone
 // would walk every other owner's rows first.

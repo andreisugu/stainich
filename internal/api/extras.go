@@ -142,10 +142,11 @@ func (h *Handler) w5SharedDownloadScope(link *store.SharedLink) ([]string, error
 		}
 		return ids, nil
 	}
-	if len(link.AssetIDs) == 0 {
+	linkIDs := h.w5EnsureLinkAssetIDs(link)
+	if len(linkIDs) == 0 {
 		return nil, nil
 	}
-	rows, err := h.st.AssetsByIDs(link.UserID, link.AssetIDs)
+	rows, err := h.st.AssetsByIDs(link.UserID, linkIDs)
 	if err != nil {
 		return nil, err
 	}

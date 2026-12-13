@@ -7,7 +7,7 @@ diff or a live request, not from reading feature lists.
 Measured on 2026-12-10 against the v3.4.2 OpenAPI document (the same version
 `/api/server/version` reports).
 
-**Current state: 280 routes registered, covering 262 of the 287 operations in
+**Current state: 285 routes registered, covering 262 of the 287 operations in
 the spec; 25 are missing.** The 42 this line used to report was wrong: three
 operations in the appendix are served by one route with a suffix switch
 (`GET /assets/{id}/original`, `/thumbnail` and `/video/playback`), and a
@@ -30,7 +30,7 @@ latency of the endpoints the app polls is measured and recorded separately in
 
 ## How this was measured
 
-1. Stainich's routes, straight from the mux: 280 patterns. Four metadata
+1. Stainich's routes, straight from the mux: 285 patterns. Four metadata
    operations are served through two dispatcher patterns, so the pattern count
    is two lower than the operation count.
 2. Baseline: 287 operations in the v3.4.2 spec (`open-api/immich-openapi-specs.json`
@@ -67,6 +67,13 @@ above.
    (`/users/me`, `/users/me/preferences`, `/people/{id}`). Diffing against 4.0-rc
    made those look missing. They are implemented and return `200`; an earlier
    revision of this document wrongly listed settings as broken because of it.
+   The reverse drift was real and is now closed on 2026-12-16: v3.4.2 registers
+   `PATCH` *beside* `PUT` for five edits (`/assets`, `/assets/{id}`,
+   `/users/me`, `/users/me/preferences`, `/people/{id}` — see the `@Patch`
+   decorators in `immich-v3.4.2-ref/`), and only the `PUT` spelling was routed,
+   so a client that sent `PATCH` got `405`. All five are registered now; the
+   operation ledger below is unchanged because a pattern-level diff collapsed
+   each pair onto its `PUT`, which is also why the appendix never listed them.
 
 ## Closed since the first measurement
 
@@ -198,8 +205,8 @@ declined there; the appendix is a ledger, not a queue.
   integrity reports, the SMTP test message and the allowlisted runtime settings
   are implemented now, so what is left of that block is what no phone session can
   reach and this deployment does not run.
-- **The `PATCH` spellings**: only matter once the client moves to 4.x, where the
-  login flow changes anyway (`POST /auth/code` + `/exchange`, also absent).
+- ~~**The `PATCH` spellings**~~: closed on 2026-12-16. v3.4.2 publishes them
+  beside the `PUT` routes, so they were a real gap and not a 4.x preview.
 
 ## Appendix: every missing operation by area
 

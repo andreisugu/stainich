@@ -130,7 +130,7 @@ func (h *Handler) handleGetMySharedLink(w http.ResponseWriter, r *http.Request) 
 	}
 	if link == nil {
 		if key := strings.TrimSpace(r.URL.Query().Get("key")); key != "" {
-			if found, err := h.st.GetSharedLinkByKey(key); err == nil {
+			if found, err := h.st.GetSharedLinkByKeyMeta(key); err == nil {
 				supplied := strings.TrimSpace(r.URL.Query().Get("password"))
 				if supplied == "" {
 					supplied = strings.TrimSpace(r.Header.Get("x-immich-share-password"))
@@ -149,7 +149,7 @@ func (h *Handler) handleGetMySharedLink(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusUnauthorized, "shared link expired")
 		return
 	}
-	writeJSON(w, http.StatusOK, h.w5SharedLinkDTO(link, nil, true))
+	writeJSON(w, http.StatusOK, h.w5SharedLinkDTO(link, w5LinkViewAuth(link), true))
 }
 
 func (h *Handler) handleGetSharedLink(w http.ResponseWriter, r *http.Request) {
@@ -189,17 +189,55 @@ func (h *Handler) handleDeleteSharedLink(w http.ResponseWriter, r *http.Request)
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// w5LinkViewAuth is the auth context a shared link's own DTOs are rendered with.
+//
+// It is never nil. assetToDTO and albumToDTO strip exifInfo — GPS included — only
+// when they see a shared link whose showMetadata is false, so rendering a public
+// response under a nil context published the whole EXIF block of a link that had
+// explicitly asked to hide it.
+func w5LinkViewAuth(link *store.SharedLink) *AuthContext {
+	if link == nil {
+		return nil
+	}
+	return &AuthContext{SharedLink: link}
+}
+
+// w5EnsureLinkAssetIDs returns an INDIVIDUAL link's asset ids, reading the link's
+// own rows when the caller loaded the link through the metadata loader. An ALBUM
+// link carries its photos on the album, so its list stays as it is.
+func (h *Handler) w5EnsureLinkAssetIDs(link *store.SharedLink) []string {
+	if link == nil {
+		return nil
+	}
+	if len(link.AssetIDs) > 0 || (link.AlbumID != nil && *link.AlbumID != "") {
+		return link.AssetIDs
+	}
+	ids, err := h.st.ListSharedLinkAssetIDs(link.ID)
+	if err != nil {
+		return nil
+	}
+	link.AssetIDs = ids
+	return ids
+}
+
 func (h *Handler) w5SharedLinkDTO(link *store.SharedLink, auth *AuthContext, includeAlbumAssets bool) map[string]any {
 	if link == nil {
 		return map[string]any{}
 	}
-	assets := make([]map[string]any, 0, len(link.AssetIDs))
-	for _, assetID := range link.AssetIDs {
+	// A public response must never render with a nil context: that is what turns
+	// showMetadata:false into a response that still carries the EXIF and its GPS.
+	viewAuth := auth
+	if viewAuth == nil || viewAuth.SharedLink == nil {
+		viewAuth = w5LinkViewAuth(link)
+	}
+	assetIDs := h.w5EnsureLinkAssetIDs(link)
+	assets := make([]map[string]any, 0, len(assetIDs))
+	for _, assetID := range assetIDs {
 		asset, err := h.st.GetAsset(assetID)
 		if err != nil {
 			continue
 		}
-		assets = append(assets, assetToDTO(asset, auth))
+		assets = append(assets, assetToDTO(asset, viewAuth))
 	}
 	dto := map[string]any{
 		"id":            link.ID,
@@ -217,7 +255,7 @@ func (h *Handler) w5SharedLinkDTO(link *store.SharedLink, auth *AuthContext, inc
 		"slug":          nil,
 	}
 	if link.AlbumID != nil && *link.AlbumID != "" {
-		if albumDTO, _, _, err := h.w5AlbumByID(*link.AlbumID, includeAlbumAssets, auth); err == nil {
+		if albumDTO, _, _, err := h.w5AlbumByID(*link.AlbumID, includeAlbumAssets, viewAuth); err == nil {
 			albumDTO["hasSharedLink"] = true
 			albumDTO["shared"] = true
 			dto["album"] = albumDTO
@@ -375,7 +413,9 @@ func (h *Handler) handleSharedLinkLogin(w http.ResponseWriter, r *http.Request) 
 	if key == "" {
 		key = strings.TrimSpace(r.URL.Query().Get("key"))
 	}
-	link, err := h.st.GetSharedLinkByKey(key)
+	// The password exchange reads the link's own columns; its asset list is the
+	// DTO's business and is loaded there for an INDIVIDUAL link.
+	link, err := h.st.GetSharedLinkByKeyMeta(key)
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, "shared link not found")
 		return
@@ -400,7 +440,7 @@ func (h *Handler) handleSharedLinkLogin(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusUnauthorized, "invalid password")
 		return
 	}
-	writeJSON(w, http.StatusOK, h.w5SharedLinkDTO(link, nil, true))
+	writeJSON(w, http.StatusOK, h.w5SharedLinkDTO(link, w5LinkViewAuth(link), true))
 }
 
 // w5StringOrNil turns an optional JSON string into a pointer, treating absence,

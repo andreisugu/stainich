@@ -827,9 +827,23 @@ func TestIntegrityReports(t *testing.T) {
 	}
 
 	// ---- run -------------------------------------------------------------
+	// The trigger answers 202 and walks in the background: a 221k-file check
+	// outlives the 100 s a proxy allows, so a synchronous answer could only ever
+	// be a timeout. The summary reports "running", which is the field a caller
+	// polls; a test library finishes in milliseconds.
 	resp, body = w5DoJSON(t, http.MethodPost, fx.URL+"/api/admin/integrity/report", token, nil, nil)
-	w5RequireStatus(t, "run integrity report", resp, http.StatusCreated)
-	report := w5DecodeMap(t, body)
+	w5RequireStatus(t, "run integrity report", resp, http.StatusAccepted)
+	if started := w5DecodeMap(t, body); started["running"] != true || started["started"] != true {
+		t.Fatalf("run response = %#v, want running and started", started)
+	}
+	w5AwaitIntegrityIdle(t, fx.URL, token)
+	resp, body = w5DoJSON(t, http.MethodGet, fx.URL+"/api/admin/integrity/report", token, nil, nil)
+	w5RequireStatus(t, "report list after the run", resp, http.StatusOK)
+	written := w5DecodeArray(t, body)
+	if len(written) != 1 {
+		t.Fatalf("report list after the run has %d entries, want 1", len(written))
+	}
+	report, _ := written[0].(map[string]any)
 	reportID := w5StringField(t, report, "id")
 	if report["missingFiles"] != float64(1) {
 		t.Fatalf("missingFiles = %#v, want 1: %#v", report["missingFiles"], report)
@@ -966,7 +980,8 @@ func TestIntegrityReportGuards(t *testing.T) {
 	token, _ := signUpAdmin(t, fx.URL)
 
 	// While a check holds the flag, a second trigger is refused rather than
-	// starting a walk beside the first.
+	// starting a walk beside the first. The flag is what the async trigger sets
+	// before it returns 202, so holding it here is the same state.
 	fx.handler.integrityRunning.Store(1)
 	resp, _ := w5DoJSON(t, http.MethodPost, fx.URL+"/api/admin/integrity/report", token, nil, nil)
 	w5RequireStatus(t, "concurrent run", resp, http.StatusConflict)

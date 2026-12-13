@@ -64,15 +64,29 @@ func (h *Handler) handleDuplicates(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not collect duplicates")
 		return
 	}
+	// One batched read for every asset of every group. Group at a time cost a
+	// query per group, which a dedupe screen of a hundred groups paid a hundred
+	// times before it could draw its first row.
+	allIDs := make([]string, 0, len(groups)*2)
+	for _, group := range groups {
+		allIDs = append(allIDs, group.AssetIDs...)
+	}
+	byID := make(map[string]*store.Asset, len(allIDs))
+	if len(allIDs) > 0 {
+		loaded, err := h.st.AssetsByIDs(auth.User.ID, allIDs)
+		if err == nil {
+			for i := range loaded {
+				byID[loaded[i].ID] = &loaded[i]
+			}
+		}
+	}
 	out := make([]map[string]any, 0, len(groups))
 	for _, group := range groups {
-		assets, err := h.st.AssetsByIDs(auth.User.ID, group.AssetIDs)
-		if err != nil {
-			assets = nil
-		}
-		dtos := make([]map[string]any, 0, len(assets))
-		for i := range assets {
-			dtos = append(dtos, assetToDTO(&assets[i], auth))
+		dtos := make([]map[string]any, 0, len(group.AssetIDs))
+		for _, assetID := range group.AssetIDs {
+			if asset, ok := byID[assetID]; ok {
+				dtos = append(dtos, assetToDTO(asset, auth))
+			}
 		}
 		suggested := make([]string, 0, len(group.SuggestedKeepIDs))
 		suggested = append(suggested, group.SuggestedKeepIDs...)

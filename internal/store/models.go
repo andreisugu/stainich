@@ -317,6 +317,11 @@ type AssetFilter struct {
 	Page        int
 	Size        int
 	SkipCount   bool // caller ignores the total, so do not pay for COUNT(*)
+	// SharedLinkID restricts the page to the assets one individual shared link
+	// carries. It is a membership test on shared_link_assets rather than a list
+	// of ids, so a link holding thousands of photos costs one primary-key probe
+	// per candidate row instead of a parameter list the plan cannot use.
+	SharedLinkID string
 }
 
 // TimeBucket represents a month grouping for /api/timeline/buckets.

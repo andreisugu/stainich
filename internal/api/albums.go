@@ -128,6 +128,14 @@ func (h *Handler) handleListAlbums(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not list albums")
 		return
 	}
+	// hasSharedLink is answered for the whole page in one chunked query. The
+	// field was hardcoded false, so the app's share badge never lit up even for
+	// an album that was publicly shared.
+	sharedLinks, err := h.st.AlbumsWithActiveSharedLinks(albumIDs)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not list albums")
+		return
+	}
 
 	out := make([]map[string]any, 0, len(albums))
 	for _, album := range albums {
@@ -136,6 +144,7 @@ func (h *Handler) handleListAlbums(w http.ResponseWriter, r *http.Request) {
 		}
 		dto := albumToDTO(&album, users[album.OwnerID], members[album.ID],
 			users, nil, false, auth)
+		dto["hasSharedLink"] = sharedLinks[album.ID]
 		if hasSharedFilter {
 			shared, _ := dto["shared"].(bool)
 			if shared != *sharedFilter {
@@ -299,6 +308,9 @@ func (h *Handler) handleGetAlbum(w http.ResponseWriter, r *http.Request) {
 	if role := w5AlbumRole(album, users, auth.User.ID); role == "" {
 		writeError(w, http.StatusNotFound, "album not found")
 		return
+	}
+	if shared, err := h.st.AlbumsWithActiveSharedLinks([]string{album.ID}); err == nil {
+		dto["hasSharedLink"] = shared[album.ID]
 	}
 	writeJSON(w, http.StatusOK, dto)
 }

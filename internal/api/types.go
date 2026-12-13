@@ -3,6 +3,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -114,6 +115,13 @@ type Handler struct {
 	// integrityRunning is 1 while the streaming DB-vs-storage check runs, so a
 	// second trigger answers 409 instead of starting a walk beside the first.
 	integrityRunning atomic.Int32
+	// lifecycle is the process-wide context background work hangs off: the
+	// integrity walk, and anything else that outlives its request. It is
+	// cancelled by Close, so a shutdown stops the walk instead of leaving it
+	// reading a closed store.
+	lifecycleCtx    context.Context
+	lifecycleCancel context.CancelFunc
+	lifecycleOnce   sync.Once
 }
 
 // AuthContext represents an authenticated caller (session, API key, or shared link).

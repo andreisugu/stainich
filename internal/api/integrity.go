@@ -107,6 +107,9 @@ func (h *Handler) handleIntegritySummary(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	summary := map[string]any{
+		// "running" is what a caller polls after a 202: the report appears in this
+		// same summary as soon as the walk finishes.
+		"running":            h.integrityRunning.Load() != 0,
 		"reportCount":        len(metas),
 		"lastReportAt":       "",
 		"lastReportId":       "",
@@ -148,9 +151,18 @@ func (h *Handler) handleIntegrityReportList(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, metas)
 }
 
-// handleIntegrityReportRun answers POST /api/admin/integrity/report by running
-// one check. Only one runs at a time: two walks over the same tree would
-// double the I/O to answer a question one of them already answers.
+// handleIntegrityReportRun answers POST /api/admin/integrity/report.
+//
+// The walk runs in the background and answers 202 at once: a 221k-file check
+// takes far longer than the 100 s a Cloudflare proxy allows, so a synchronous
+// answer could only ever be a proxy timeout on the library it is meant to audit.
+// Only one runs at a time — two walks over the same tree double the I/O to
+// answer a question one of them already answers — and a second trigger answers
+// 409. Progress is observable through the summary, which reports "running", and
+// the walk is tied to the handler's lifecycle so a shutdown stops it.
+//
+// ?sync=true keeps the old blocking answer, which is what a test or a small
+// library wants.
 func (h *Handler) handleIntegrityReportRun(w http.ResponseWriter, r *http.Request) {
 	if auth := h.requireAdmin(w, r); auth == nil {
 		return
@@ -159,12 +171,22 @@ func (h *Handler) handleIntegrityReportRun(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "Storage is not configured")
 		return
 	}
+	sync := false
+	if value := strings.TrimSpace(r.URL.Query().Get("sync")); value != "" {
+		if parsed, err := strconv.ParseBool(value); err == nil {
+			sync = parsed
+		}
+	}
 	if !h.integrityRunning.CompareAndSwap(0, 1) {
 		writeError(w, http.StatusConflict, "An integrity check is already running")
 		return
 	}
+	if !sync {
+		go h.runIntegrityInBackground()
+		writeJSON(w, http.StatusAccepted, map[string]any{"running": true, "started": true})
+		return
+	}
 	defer h.integrityRunning.Store(0)
-
 	report, err := h.runIntegrityCheck(r.Context())
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -176,6 +198,24 @@ func (h *Handler) handleIntegrityReportRun(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeJSON(w, http.StatusCreated, report.integrityReportMeta)
+}
+
+// runIntegrityInBackground runs one check under the handler lifecycle and clears
+// the running flag whatever happens, so a failed walk cannot wedge the endpoint
+// into 409 forever.
+func (h *Handler) runIntegrityInBackground() {
+	defer h.integrityRunning.Store(0)
+	report, err := h.runIntegrityCheck(h.Lifecycle())
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			log.Printf("api: integrity check cancelled by shutdown")
+			return
+		}
+		log.Printf("api: integrity check: %v", err)
+		return
+	}
+	log.Printf("api: integrity report %s finished: %d files, %d missing, %d mismatched",
+		report.ID, report.Files, report.Missing, report.Checksums)
 }
 
 // handleIntegrityReportFile answers GET /api/admin/integrity/report/{id}/file

@@ -387,6 +387,63 @@ with `Nice=5`; restart readiness measured 1,114 ms to the first `{"res":"pong"}`
 `NRestarts=0`, no failed units, `MemoryCurrent=208,453,632` with `VmRSS`
 33,508 kB against a `MemoryMax` of 402,653,184.
 
+## The decode lane, the shared link and the trash: what Phase 4.2 changed
+
+Four costs the Phase 4.1 audits found, all of them structural. The live numbers
+come from the deploy that follows this change; what is recorded here is the
+mechanism and the guard, because the guard is what stops each one coming back.
+
+**A public thumbnail no longer reads the link's asset list.** `authenticate` used
+`GetSharedLinkByKey`, which loaded every `shared_link_assets` row of the link and
+sorted them, on every request the share page made — one row per photo in a shared
+album. It now uses `GetSharedLinkByKeyMeta`, and membership is one primary-key
+probe: `AlbumContainsAsset` for an ALBUM link, `SharedLinkContainsAsset` for an
+INDIVIDUAL one. The old album branch was worse than a slice scan: it called
+`GetAlbumAssets`, which reads every album asset *with its EXIF*, to answer whether
+one id belonged. `TestSharedLinkMembershipCostsTheSameForOneAssetAndForFifty`
+pins the statement count for a 1-asset link and a 50-asset link as equal.
+
+**The decode slot no longer covers the network, the fsync or the dHash.** The slot
+bounds CPU — two 12 MP decodes already exceed the cgroup — but it was acquired
+before the WebDAV `OpenStream` and released after
+`UpdateThumbhashAndDims` and `recordAssetDHash`, so a tile queued behind a
+download and two commits as well as behind a decode. The source is now spooled to
+a temp file first (local storage hands back the open file, so nothing is copied),
+the slot is held around `GenerateFromReader` only, and the row writes happen
+after it is released. RAW is the exception and stays on `OpenRange`: its preview
+is named by absolute offset, so the header window and one preview cost ~1.5 MiB of
+a 16 MiB container, ten times less than spooling the file to satisfy the same
+rule. `TestRAWThumbnailReadsOnlyThePreviewRange` pins that budget.
+
+ML traffic got its own lane. `w5WorkerDecodeSlots` bounds the preview a
+`/api/jobs/{id}/image` request renders and the ThumbHash decoded from a worker's
+uploaded rendition, so a worker draining a face queue can no longer own the one
+slot a user's grid is waiting for. A cached preview is served without any slot at
+all.
+
+**Upload and requeue pay one commit, not one per item.** `handleUploadAsset`
+queues `face`, `ocr` and `clip` through `EnqueueJobs` — one transaction instead of
+three fsyncs per photo — and `POST /api/jobs/enqueue` resolves its live ids in
+chunked reads and queues them in one commit, where a thousand-asset requeue used
+to be a thousand writer transactions. `GET /api/duplicates` batches every group's
+asset ids into one read instead of one per group.
+
+**Emptying or restoring the trash walks batches of refs.** Both handlers loaded
+the whole trash through `QueryAssets`, which builds a full `Asset` per row and
+then attaches EXIF for all of them — hundreds of MiB of structs to learn an id and
+a path — and neither could be stopped by a client that had hung up.
+`ListTrashedAssetRefs` returns 500 refs at a time, each loop checks
+`r.Context().Err()`, and `TestTrashEmptyAndRestoreWalkInBatches` restores and then
+empties 501 rows so the loop has to advance through three pages rather than
+re-reading the first.
+
+**`POST /api/admin/integrity/report` answers `202`.** A 221k-file walk cannot
+finish inside the 100 s a Cloudflare proxy allows, so the synchronous answer could
+only ever be a proxy timeout on the library it exists to audit. The walk runs on
+the handler lifecycle, reports `running` on `/api/admin/integrity/summary`, and is
+cancelled by `Handler.Close()`. `?sync=true` keeps the old blocking answer for a
+test or a small library.
+
 ## Re-measuring
 
 ```sh

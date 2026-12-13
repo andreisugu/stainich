@@ -32,14 +32,15 @@ import (
 // ---------------------------------------------------------------------------
 
 type w5UploadFields struct {
-	DeviceAssetID  string
-	DeviceID       string
-	FileCreatedAt  string
-	FileModifiedAt string
-	IsFavorite     string
-	Visibility     string
-	Duration       string
-	Filename       string
+	DeviceAssetID    string
+	DeviceID         string
+	FileCreatedAt    string
+	FileModifiedAt   string
+	IsFavorite       string
+	Visibility       string
+	Duration         string
+	Filename         string
+	LivePhotoVideoID string
 }
 
 func (f *w5UploadFields) set(name, value string) {
@@ -60,6 +61,8 @@ func (f *w5UploadFields) set(name, value string) {
 		f.Duration = value
 	case "filename":
 		f.Filename = value
+	case "livePhotoVideoId":
+		f.LivePhotoVideoID = value
 	}
 }
 
@@ -341,6 +344,12 @@ func (h *Handler) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 	if height > 0 {
 		asset.Height = w5IntPtr(height)
 	}
+	// A live photo's motion clip is uploaded separately and the phone names it on
+	// the still. Dropping the field left the pairing unrecorded, so the two halves
+	// came back as two unrelated assets.
+	if liveID := strings.TrimSpace(fields.LivePhotoVideoID); liveID != "" {
+		asset.LivePhotoVideoID = &liveID
+	}
 
 	exif := &store.AssetExif{
 		AssetID:          assetID,
@@ -408,10 +417,13 @@ func (h *Handler) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 	// OCR and the CLIP embedding are all queued here: a new photo must reach
 	// the same state as an imported one without waiting for a backfill, which is
 	// how Immich behaves and the only way "smart search" covers new files.
+	// One transaction queues all three types. The per-type calls this replaces
+	// paid a commit each, and a phone backing up a first batch paid three fsyncs
+	// per photo before the response.
 	if asset.Type == "IMAGE" {
-		_ = h.st.EnqueueJob("face", asset.ID)
-		_ = h.st.EnqueueJob("ocr", asset.ID)
-		_ = h.st.EnqueueJob("clip", asset.ID)
+		if err := h.st.EnqueueJobs(asset.ID, []string{"face", "ocr", "clip"}); err != nil {
+			log.Printf("upload: could not queue analysis for %s: %v", asset.ID, err)
+		}
 	}
 
 	// Every other session of this owner learns the asset exists here. With no
@@ -757,6 +769,11 @@ func (h *Handler) handleUpdateAssets(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]map[string]any, 0, len(req.IDs))
 	for _, id := range req.IDs {
+		// A cancelled client must not keep the writer busy through a thousand
+		// edits whose response nobody will read.
+		if r.Context().Err() != nil {
+			return
+		}
 		asset, err := h.w5ApplyAssetUpdate(r.Context(), auth.User.ID, id, &update)
 		if err != nil {
 			continue
@@ -819,6 +836,10 @@ func (h *Handler) handleDeleteAssets(w http.ResponseWriter, r *http.Request) {
 	}
 	assets := make([]*store.Asset, 0, len(req.IDs))
 	for _, id := range req.IDs {
+		// The same rule as the edit loop: a client that hung up stops the reads.
+		if r.Context().Err() != nil {
+			return
+		}
 		asset, err := h.st.GetAsset(id)
 		if err == nil && asset.OwnerID == auth.User.ID {
 			assets = append(assets, asset)
@@ -872,29 +893,61 @@ func (h *Handler) w5HardDelete(ctx context.Context, ownerID string, ids []string
 // Trash
 // ---------------------------------------------------------------------------
 
+// w5TrashBatch is how many trashed assets one empty or restore walks at a time.
+// A batch is refs — an id, a path and the external flag — rather than a full
+// asset with its EXIF, so the working set stays flat whatever the trash holds.
+const w5TrashBatch = 500
+
 func (h *Handler) handleTrashEmpty(w http.ResponseWriter, r *http.Request) {
 	auth := h.requireUser(w, r)
 	if auth == nil || auth.User == nil {
 		return
 	}
-	assets, err := h.w5AllTrashed(auth.User.ID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not list trash")
-		return
-	}
-	if h.refuseReadOnlyDelete(w, assets) {
-		return
-	}
-	ids := make([]string, 0, len(assets))
-	for _, asset := range assets {
-		ids = append(ids, asset.ID)
-	}
-	if err := h.w5HardDelete(r.Context(), auth.User.ID, ids, assets); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not empty trash")
-		return
+	for previous := ""; ; {
+		if r.Context().Err() != nil {
+			return
+		}
+		refs, err := h.st.ListTrashedAssetRefs(auth.User.ID, w5TrashBatch)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not list trash")
+			return
+		}
+		if len(refs) == 0 {
+			break
+		}
+		// Deleting the batch is what makes the next read progress. If the same
+		// batch comes back the rows are not going away, and stopping is better
+		// than spinning on them.
+		if refs[0].ID == previous {
+			writeError(w, http.StatusInternalServerError, "could not empty trash")
+			return
+		}
+		previous = refs[0].ID
+		assets := w5AssetsFromRefs(refs)
+		if h.refuseReadOnlyDelete(w, assets) {
+			return
+		}
+		ids := make([]string, 0, len(refs))
+		for _, ref := range refs {
+			ids = append(ids, ref.ID)
+		}
+		if err := h.w5HardDelete(r.Context(), auth.User.ID, ids, assets); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not empty trash")
+			return
+		}
 	}
 	h.usageCache.invalidate(auth.User.ID)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// w5AssetsFromRefs turns trash refs into the minimal assets the hard-delete path
+// reads: its id, its path and whether the file is this server's to remove.
+func w5AssetsFromRefs(refs []store.AssetRef) []*store.Asset {
+	out := make([]*store.Asset, 0, len(refs))
+	for _, ref := range refs {
+		out = append(out, &store.Asset{ID: ref.ID, OriginalPath: ref.OriginalPath, IsExternal: ref.IsExternal})
+	}
+	return out
 }
 
 func (h *Handler) handleTrashRestore(w http.ResponseWriter, r *http.Request) {
@@ -902,20 +955,35 @@ func (h *Handler) handleTrashRestore(w http.ResponseWriter, r *http.Request) {
 	if auth == nil || auth.User == nil {
 		return
 	}
-	assets, err := h.w5AllTrashed(auth.User.ID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not list trash")
-		return
+	restored := make([]string, 0, w5TrashBatch)
+	for previous := ""; ; {
+		if r.Context().Err() != nil {
+			return
+		}
+		refs, err := h.st.ListTrashedAssetRefs(auth.User.ID, w5TrashBatch)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not list trash")
+			return
+		}
+		if len(refs) == 0 {
+			break
+		}
+		if refs[0].ID == previous {
+			writeError(w, http.StatusInternalServerError, "could not restore assets")
+			return
+		}
+		previous = refs[0].ID
+		ids := make([]string, 0, len(refs))
+		for _, ref := range refs {
+			ids = append(ids, ref.ID)
+		}
+		if err := h.st.RestoreAssets(auth.User.ID, ids); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not restore assets")
+			return
+		}
+		restored = append(restored, ids...)
 	}
-	ids := make([]string, 0, len(assets))
-	for _, asset := range assets {
-		ids = append(ids, asset.ID)
-	}
-	if err := h.st.RestoreAssets(auth.User.ID, ids); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not restore assets")
-		return
-	}
-	h.live.Publish(auth.User.ID, "on_asset_restore", ids)
+	h.live.Publish(auth.User.ID, "on_asset_restore", restored)
 	h.usageCache.invalidate(auth.User.ID)
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -943,19 +1011,6 @@ func (h *Handler) handleTrashRestoreAssets(w http.ResponseWriter, r *http.Reques
 		results = append(results, map[string]any{"id": id, "success": true})
 	}
 	writeJSON(w, http.StatusOK, results)
-}
-
-func (h *Handler) w5AllTrashed(ownerID string) ([]*store.Asset, error) {
-	trashed := true
-	assets, _, err := h.st.QueryAssets(store.AssetFilter{OwnerID: ownerID, IsTrashed: &trashed, SkipCount: true})
-	if err != nil {
-		return nil, err
-	}
-	out := make([]*store.Asset, 0, len(assets))
-	for i := range assets {
-		out = append(out, &assets[i])
-	}
-	return out, nil
 }
 
 func (h *Handler) handleAssetStatistics(w http.ResponseWriter, r *http.Request) {
@@ -1016,14 +1071,32 @@ func w5LockThumb(key string) func() {
 // filling instead of swapping.
 var w5DecodeSlots = make(chan struct{}, 1)
 
-// w5AcquireDecode waits for the decode slot or the client going away.
-func w5AcquireDecode(ctx context.Context) (func(), bool) {
+// w5WorkerDecodeSlots bounds the decodes a worker asks this process to do: the
+// preview handed to an ML job and the ThumbHash rendered from a rendition the
+// worker uploaded. The lane is separate on purpose. A worker draining a face
+// queue would otherwise own the one interactive slot, and a user's grid would sit
+// behind inference it never asked for — the same starvation the upload path was
+// fixed for.
+var w5WorkerDecodeSlots = make(chan struct{}, 1)
+
+// w5AcquireSlot waits for one decode lane or the client going away.
+func w5AcquireSlot(ctx context.Context, slots chan struct{}) (func(), bool) {
 	select {
-	case w5DecodeSlots <- struct{}{}:
-		return func() { <-w5DecodeSlots }, true
+	case slots <- struct{}{}:
+		return func() { <-slots }, true
 	case <-ctx.Done():
 		return nil, false
 	}
+}
+
+// w5AcquireDecode waits for the interactive decode slot.
+func w5AcquireDecode(ctx context.Context) (func(), bool) {
+	return w5AcquireSlot(ctx, w5DecodeSlots)
+}
+
+// w5AcquireWorkerDecode waits for the worker decode slot.
+func w5AcquireWorkerDecode(ctx context.Context) (func(), bool) {
+	return w5AcquireSlot(ctx, w5WorkerDecodeSlots)
 }
 
 func (h *Handler) handleAssetThumbnail(w http.ResponseWriter, r *http.Request) {
@@ -1173,7 +1246,7 @@ func (h *Handler) enqueueMediaThumb(asset *store.Asset) {
 // original is unreachable, the file is too large to spool, or the decode fails —
 // and the caller draws the placeholder card instead. One video frame costs about
 // 12 MB and 25 ms, so it runs under the same decode slot as images.
-func (h *Handler) videoFrameThumbnail(ctx context.Context, asset *store.Asset, size string) (string, bool) {
+func (h *Handler) videoFrameThumbnail(ctx context.Context, asset *store.Asset, size string, slots chan struct{}) (string, bool) {
 	// Failures are logged with their reason: a video that keeps showing the card
 	// is otherwise indistinguishable from one nobody asked about.
 	fail := func(format string, args ...any) (string, bool) {
@@ -1219,11 +1292,18 @@ func (h *Handler) videoFrameThumbnail(ctx context.Context, asset *store.Asset, s
 		h.enqueueMediaThumb(asset)
 		return "", false
 	}
-	release, ok := w5AcquireDecode(ctx)
-	if !ok {
-		return "", false
+	// The decode slot is taken per decode, never around the router read or the
+	// spool: the slot bounds CPU decode, and holding it across a network fetch
+	// made every queued tile wait for the router instead of for a decode.
+	decodeFrame := func(src io.ReaderAt, size int64) (image.Image, bool, error) {
+		release, ok := w5AcquireSlot(ctx, slots)
+		if !ok {
+			return nil, false, ctx.Err()
+		}
+		defer release()
+		img, err := vthumb.Frame(src, size)
+		return img, true, err
 	}
-	defer release()
 
 	// Matroska has no sample index: the demuxer walks the clusters, so it needs
 	// the whole file and byte ranges buy nothing. Refuse the large ones instead
@@ -1243,7 +1323,10 @@ func (h *Handler) videoFrameThumbnail(ctx context.Context, asset *store.Asset, s
 			// Fall through to the spool below: ranges cannot index Matroska.
 			goto spool
 		}
-		img, decodeErr := vthumb.Frame(ranged, ranged.Size())
+		img, ok, decodeErr := decodeFrame(ranged, ranged.Size())
+		if !ok {
+			return "", false
+		}
 		if decodeErr != nil {
 			// Same bytes as the spool would give: retrying cannot help, and an
 			// unsupported codec is worth remembering.
@@ -1288,7 +1371,10 @@ spool:
 		return fail("open spool: %v", err)
 	}
 	defer file.Close()
-	img, err := vthumb.Frame(file, written)
+	img, ok, err := decodeFrame(file, written)
+	if !ok {
+		return "", false
+	}
 	if err != nil {
 		if w5PermanentVideoFailure(err) {
 			return failPermanent("%v", err)
@@ -1303,7 +1389,16 @@ spool:
 	return cached, true
 }
 
+// w5ServeThumbnail answers a user tile, so it renders on the interactive lane.
 func (h *Handler) w5ServeThumbnail(w http.ResponseWriter, r *http.Request, asset *store.Asset, size string) {
+	h.w5ServeThumbnailSlot(w, r, asset, size, w5DecodeSlots)
+}
+
+// w5ServeThumbnailSlot answers one tile on the given decode lane. The lane only
+// matters on a cache miss: a cached file is served with no decode at all, which
+// is why a worker polling its queue cannot slow a grid down once the tiles are
+// rendered.
+func (h *Handler) w5ServeThumbnailSlot(w http.ResponseWriter, r *http.Request, asset *store.Asset, size string, slots chan struct{}) {
 	if h.thumbs == nil {
 		writeError(w, http.StatusNotFound, "thumbnail not available")
 		return
@@ -1325,7 +1420,7 @@ func (h *Handler) w5ServeThumbnail(w http.ResponseWriter, r *http.Request, asset
 	}
 
 	if asset.Type == "VIDEO" {
-		if file, ok := h.videoFrameThumbnail(r.Context(), asset, size); ok {
+		if file, ok := h.videoFrameThumbnail(r.Context(), asset, size, slots); ok {
 			http.ServeFile(w, r, file)
 			return
 		}
@@ -1340,7 +1435,7 @@ func (h *Handler) w5ServeThumbnail(w http.ResponseWriter, r *http.Request, asset
 		return
 	}
 
-	file, err := h.w5RenderImageThumb(r.Context(), asset, size)
+	file, err := h.w5RenderImageThumbSlot(r.Context(), asset, size, slots)
 	switch {
 	case errors.Is(err, errThumbWholeFile):
 		// The phone can decode the original itself; spending 100MP of pixel
@@ -1371,6 +1466,63 @@ var (
 	errThumbWholeFile = errors.New("api: image too large for a thumbnail")
 )
 
+// w5ThumbSpoolMax bounds the local copy of a network original before it is
+// decoded. A tile is rendered from the camera's embedded preview or from an
+// image inside a 24MP pixel budget, so a file past this cap is not tiled anyway
+// and the caller answers with the original, which is exactly what
+// errThumbWholeFile already means.
+const w5ThumbSpoolMax = 64 << 20
+
+// w5ThumbSource hands back a local file for the bytes of one original, so the
+// decode never reads the network.
+//
+// Local storage already is a local file, so it is opened in place and nothing is
+// copied. A network backend is spooled to a temporary file and its stream is
+// closed here, which is the point: the decode slot bounds CPU, and a WebDAV fetch
+// held inside it made every queued tile wait for the router.
+//
+// A RAW original is the one source that does not come through here: its previews
+// are named by absolute offset, so reading the header window and the one preview
+// costs about 1.5 MiB of a 16 MiB container, and spooling the whole file to keep
+// the decode slot clear of the network would multiply the bytes fetched by ten.
+// That trade is pinned by TestRAWThumbnailReadsOnlyThePreviewRange.
+func (h *Handler) w5ThumbSource(ctx context.Context, asset *store.Asset) (*os.File, int64, func(), error) {
+	stream, length, _, err := h.dav.OpenStream(ctx, asset.OriginalPath)
+	if err != nil {
+		return nil, 0, nil, errThumbNoOriginal
+	}
+	if file, ok := stream.(*os.File); ok {
+		return file, length, func() { _ = file.Close() }, nil
+	}
+	defer stream.Close()
+	spool, err := os.CreateTemp("", "stainich-thumb-*")
+	if err != nil {
+		_ = stream.Close()
+		return nil, 0, nil, err
+	}
+	name := spool.Name()
+	cleanup := func() { _ = spool.Close(); _ = os.Remove(name) }
+	written, copyErr := io.Copy(spool, io.LimitReader(stream, w5ThumbSpoolMax+1))
+	if copyErr != nil {
+		cleanup()
+		return nil, 0, nil, errThumbNoOriginal
+	}
+	if written > w5ThumbSpoolMax {
+		cleanup()
+		return nil, 0, nil, errThumbWholeFile
+	}
+	if written == 0 {
+		cleanup()
+		return nil, 0, nil, errThumbNoOriginal
+	}
+	// The copy left the file at its end; the decode reads from the start.
+	if _, err := spool.Seek(0, io.SeekStart); err != nil {
+		cleanup()
+		return nil, 0, nil, err
+	}
+	return spool, written, cleanup, nil
+}
+
 // w5RenderImageThumb is the cache-miss path for one image tile: a single decode
 // under the shared decode slot, and the cache file, the dimensions, the
 // thumbhash and the perceptual hash all come out of that one pass.
@@ -1381,14 +1533,16 @@ var (
 // stripe lock for the size and owns the response, because the two callers answer
 // the "too large to tile" case differently.
 func (h *Handler) w5RenderImageThumb(ctx context.Context, asset *store.Asset, size string) (string, error) {
+	return h.w5RenderImageThumbSlot(ctx, asset, size, w5DecodeSlots)
+}
+
+// w5RenderImageThumbSlot renders one tile on the given decode lane: the
+// interactive lane for a user's tile, the worker lane for a preview an ML job
+// asked for.
+func (h *Handler) w5RenderImageThumbSlot(ctx context.Context, asset *store.Asset, size string, slots chan struct{}) (string, error) {
 	if h.dav == nil || asset.OriginalPath == "" {
 		return "", errThumbNoOriginal
 	}
-	release, ok := w5AcquireDecode(ctx)
-	if !ok {
-		return "", ctx.Err()
-	}
-	defer release()
 	orientation := ""
 	if asset.Exif != nil {
 		orientation = asset.Exif.Orientation
@@ -1408,25 +1562,42 @@ func (h *Handler) w5RenderImageThumb(ctx context.Context, asset *store.Asset, si
 	if media.IsRAWExtension(path.Ext(asset.OriginalPath)) ||
 		media.IsRAWExtension(path.Ext(asset.OriginalFileName)) {
 		// A RAW container names its JPEG previews by absolute offset, so the
-		// header window and the chosen preview are the only bytes that have to
-		// be read. Going through OpenRange is what keeps a 50 MB .nef from
-		// crossing the wire for a 320px tile.
+		// header window and the chosen preview are the only bytes that have to be
+		// read. Going through OpenRange is what keeps a 50 MB .nef from crossing
+		// the wire for a 320px tile.
 		rr, rangeErr := h.dav.OpenRange(ctx, asset.OriginalPath)
 		if rangeErr != nil {
 			return "", errThumbNoOriginal
 		}
+		release, ok := w5AcquireSlot(ctx, slots)
+		if !ok {
+			_ = rr.Close()
+			return "", ctx.Err()
+		}
 		file, thumbhash, width, height, err = h.thumbs.GenerateFromReaderAt(
 			rr, rr.Size(), asset.ID, size, orientation)
+		release()
 		_ = rr.Close()
 	} else {
-		stream, _, _, openErr := h.dav.OpenStream(ctx, asset.OriginalPath)
-		if openErr != nil {
-			return "", errThumbNoOriginal
+		// The source is opened, and on a network backend copied, before the slot
+		// is taken, so the decode critical section holds CPU work and nothing
+		// else.
+		src, _, cleanup, srcErr := h.w5ThumbSource(ctx, asset)
+		if srcErr != nil {
+			return "", srcErr
+		}
+		defer cleanup()
+		release, ok := w5AcquireSlot(ctx, slots)
+		if !ok {
+			return "", ctx.Err()
 		}
 		file, thumbhash, width, height, err = h.thumbs.GenerateFromReader(
-			stream, asset.ID, size, orientation)
-		_ = stream.Close()
+			src, asset.ID, size, orientation)
+		release()
 	}
+	// The slot is released before the row writes below: UpdateThumbhashAndDims
+	// and the dHash pass are fsyncs and a second decode of a cached file, and a
+	// tile queued behind them was waiting for the disk, not for CPU.
 	if errors.Is(err, media.ErrImageTooLarge) {
 		return "", errThumbWholeFile
 	}
@@ -1658,22 +1829,16 @@ func (h *Handler) w5CanReadAsset(auth *AuthContext, asset *store.Asset) bool {
 	if asset.OwnerID != link.UserID {
 		return false
 	}
-	for _, id := range link.AssetIDs {
-		if id == asset.ID {
-			return true
-		}
+	// Membership comes from the primary key. Loading the link's asset list and
+	// scanning it cost one row per asset the link carries, and the album branch
+	// additionally read every album asset with its EXIF, just to answer whether
+	// this one asset belongs.
+	if link.AlbumID != nil && *link.AlbumID != "" {
+		ok, err := h.st.AlbumContainsAsset(*link.AlbumID, asset.ID)
+		return err == nil && ok
 	}
-	if link.AlbumID != nil {
-		assets, err := h.st.GetAlbumAssets(*link.AlbumID)
-		if err == nil {
-			for i := range assets {
-				if assets[i].ID == asset.ID {
-					return true
-				}
-			}
-		}
-	}
-	return false
+	ok, err := h.st.SharedLinkContainsAsset(link.ID, asset.ID)
+	return err == nil && ok
 }
 
 // ---------------------------------------------------------------------------

@@ -249,12 +249,12 @@ func TestSyncCancelNDJSONDecodesWithAndWithoutGzip(t *testing.T) {
 				i, lines[i].Type, gzipData, plainData)
 		}
 	}
-	for _, want := range []string{"PersonV1", "MemoriesV1", "MemoryToAssetsV1", "SyncCompleteV1"} {
+	for _, want := range []string{"PersonV1", "MemoryV1", "MemoryToAssetV1", "SyncCompleteV1"} {
 		if w5FindSync(lines, want, "") == nil {
 			t.Fatalf("stream missing %s: %s", want, decoded)
 		}
 	}
-	if line := w5FindSync(lines, "MemoriesV1", memoryID); line == nil {
+	if line := w5FindSync(lines, "MemoryV1", memoryID); line == nil {
 		t.Fatalf("streamed memory %s missing: %s", memoryID, decoded)
 	}
 	for _, line := range lines {
@@ -360,25 +360,25 @@ func TestSyncCancelWireShape(t *testing.T) {
 	})
 	requireSyncKeys(t, "AlbumToAssetV1", albumToAsset, "albumId", "assetId")
 
-	memory := syncLineData(t, "MemoriesV1", syncMemoryV1Data(&store.Memory{
+	memory := syncLineData(t, "MemoryV1", syncMemoryV1Data(&store.Memory{
 		ID:       "memory-1",
 		OwnerID:  "user-1",
 		Type:     "ON_THIS_DAY",
 		Data:     json.RawMessage(`{"year":2019}`),
 		MemoryAt: time.Date(2019, 7, 4, 0, 0, 0, 0, time.UTC),
 	}))
-	requireSyncKeys(t, "MemoriesV1", memory,
+	requireSyncKeys(t, "MemoryV1", memory,
 		"id", "ownerId", "type", "data", "memoryAt", "seenAt", "showAt",
-		"hideAt", "isSaved", "createdAt", "updatedAt")
-	requireExplicitNulls(t, "MemoriesV1", memory, "seenAt", "showAt", "hideAt")
+		"hideAt", "isSaved", "createdAt", "updatedAt", "deletedAt")
+	requireExplicitNulls(t, "MemoryV1", memory, "seenAt", "showAt", "hideAt", "deletedAt")
 	if year, _ := memory["data"].(map[string]any)["year"]; year != float64(2019) {
-		t.Fatalf("MemoriesV1 data = %v", memory["data"])
+		t.Fatalf("MemoryV1 data = %v", memory["data"])
 	}
 
-	memoryToAsset := syncLineData(t, "MemoryToAssetsV1", memoryToAssetV1DTO{
+	memoryToAsset := syncLineData(t, "MemoryToAssetV1", memoryToAssetV1DTO{
 		MemoryID: "memory-1", AssetID: "asset-1",
 	})
-	requireSyncKeys(t, "MemoryToAssetsV1", memoryToAsset, "memoryId", "assetId")
+	requireSyncKeys(t, "MemoryToAssetV1", memoryToAsset, "memoryId", "assetId")
 
 	metadata := syncLineData(t, "AssetMetadataV1", assetMetadataV1DTO{
 		AssetID: "asset-1", Key: "album", Value: json.RawMessage(`{"name":"Summer"}`),

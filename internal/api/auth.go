@@ -121,7 +121,11 @@ func (h *Handler) authFromAPIKey(raw string) (*AuthContext, error) {
 }
 
 func (h *Handler) authFromShareKey(key string, r *http.Request) (*AuthContext, error) {
-	link, err := h.st.GetSharedLinkByKey(key)
+	// The metadata loader answers the whole request — type, album, password,
+	// expiry, download flags — without the link's asset list. A key on a public
+	// thumbnail was reading every link row of the link's list to decide access,
+	// which SharedLinkContainsAsset answers from the primary key.
+	link, err := h.st.GetSharedLinkByKeyMeta(key)
 	if err != nil {
 		return nil, errUnauthorized
 	}
