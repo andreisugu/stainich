@@ -138,6 +138,11 @@ requests on shutdown`:
 story from the other side: a writer can no longer take a read snapshot and then
 fail to upgrade it, which is the failure that killed the first live import.
 
+The space the recovered rows were wasting came later: the 141,032 `jobs` rows
+from the salvage included 75,327 whose result JSON duplicated a table that
+already held it, and pruning them is part of the reclaim recorded in
+[`performance-and-security-audit.md`](performance-and-security-audit.md).
+
 ### In systemd on `freeVM`
 
 Drop-ins rather than unit rewrites, applied to `piclite-clip-index`,

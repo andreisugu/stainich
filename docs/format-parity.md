@@ -347,6 +347,10 @@ is touched and nothing is buffered beyond that. Those reads land inside blocks
 the sample index has already fetched, so the ranged WebDAV reader issues no
 extra request: two live mp4s thumbnailed after the deploy logged `read 1048576
 bytes of 1106214` and `read 1041511 bytes of 1041511`, one 1 MiB block each.
+That block size later dropped to 256 KiB (commit `e207376`), so the same read is
+issued as four blocks and one video stays at 2 MiB resident instead of 8 MiB;
+the trade is recorded in
+[`performance-and-security-audit.md`](performance-and-security-audit.md).
 The matrix maps the coded frame onto the display — `x' = a*x + c*y`,
 `y' = b*x + d*y` — so only `matrix[0]`, `[1]`, `[3]` and `[4]` are consulted,
 and only the four exact quarter turns (16.16 fixed point, ±65536) are applied.
