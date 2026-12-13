@@ -7,14 +7,19 @@ diff or a live request, not from reading feature lists.
 Measured on 2026-12-10 against the v3.4.2 OpenAPI document (the same version
 `/api/server/version` reports).
 
-**Current state: 273 routes registered, covering 256 of the 287 operations in
-the spec; 31 are missing.** The 42 this line used to report was wrong: three
+**Current state: 280 routes registered, covering 262 of the 287 operations in
+the spec; 25 are missing.** The 42 this line used to report was wrong: three
 operations in the appendix are served by one route with a suffix switch
 (`GET /assets/{id}/original`, `/thumbnail` and `/video/playback`), and a
 pattern-level diff cannot see inside a switch. All three answer 302/200/302 on
 the running server, so the appendix was corrected on 2026-12-11 rather than the
-implementation. The eight `passkeys` operations closed on 2026-12-13, which is
-what moved the remainder from 39 to 31.
+implementation. The eight `passkeys` operations closed on 2026-12-13, which moved
+the remainder from 39 to 31; the six named `admin` operations closed on
+2026-12-13 as well, which moved it to 25. That last number is the ledger's own
+arithmetic, not a fresh spec diff: the vendored reference holds no admin
+controller, so the seventh operation that row carried was never named and cannot
+be re-derived. The `POST /admin/integrity/report` trigger added beside those six
+is served too, so the remainder may be 24 — read it as "25, one unverified".
 When this document was first written the numbers were 126 and 186. Every
 operation closed since then is listed under "Closed since the first measurement";
 the per-area remainder is the appendix below.
@@ -25,7 +30,7 @@ latency of the endpoints the app polls is measured and recorded separately in
 
 ## How this was measured
 
-1. Stainich's routes, straight from the mux: 271 patterns. Four metadata
+1. Stainich's routes, straight from the mux: 280 patterns. Four metadata
    operations are served through two dispatcher patterns, so the pattern count
    is two lower than the operation count.
 2. Baseline: 287 operations in the v3.4.2 spec (`open-api/immich-openapi-specs.json`
@@ -100,6 +105,10 @@ Each item was implemented, tested and then probed live against a scratch library
 | State and refusals | 8 | The two `/system-metadata` state answers, admin user restore, install detection, and three admin writes that refuse instead of accepting what they would drop. The reverse geocode route lives in the row above: it refuses only when no geodata file is loaded. |
 | Download archive | 1 | `POST /download/archive` streams the originals as a store-only zip, one entry per asset named after `originalFileName` and disambiguated rather than overwritten. Ids are filtered exactly as `/download/info` filters them (unknown, foreign and trashed dropped), and more than 1000 in one request is refused before the first storage read. |
 | Passkeys | 8 | WebAuthn Level 2 with no dependency: a bomb-safe CBOR decoder, COSE key parsing, ES256/RS256/EdDSA verification and a bounded in-memory challenge store (256 entries, two minutes, single use). Credentials live in `user_passkeys` with the COSE key stored verbatim; the relying party is the host name the server is served on, and the allowed origins are this request's own origin, `public_url` and `allowed_origins` — never a wildcard. The two unauthenticated ceremony routes share the `/auth/login` per-IP limiter, an unknown email answers the same empty `allowCredentials` a passkey-less account does, and a cross-user read, rename or delete answers 404 rather than 403. `featureLevel` is now `ServerFeatureLevel.Passkeys` (2), which the capability guard holds to the registered routes. |
+| Live events | 2 | `GET`/`POST /socket.io/` speak Engine.IO v4 over long-polling for real: the handshake opens a session in a bounded hub (64 sessions, 16 queued events per session with drop-oldest, a 60 s reap), the poll blocks up to 20 s and returns the moment an event lands, and `POST 40` answers the Socket.IO namespace connect ack a client waits for before subscribing. Upload, trash, restore, metadata update and permanent delete each publish one `42["on_…",payload]` packet to that owner's sessions after the database write succeeds; with nobody polling, `Publish` returns after one mutex acquire and encodes nothing. No websocket upgrade is offered (`upgrades: []`), so the route is never gzip-buffered either. The hub is closed before `Shutdown`, which is what keeps a SIGTERM from waiting out an open poll. |
+| SMTP mail | 1 | `POST /admin/notifications/test-email` sends through `internal/mailer`: net/smtp with STARTTLS, implicit TLS on 465, plain relay, AUTH PLAIN, a 10 s dial timeout and a ctx-bounded conversation, and any recipient, sender or subject carrying a CR or LF is refused rather than escaped. With no `smtp` block the route answers 400 and `/server/features` reports `email: false`; `notifications.smtp` in `/system-config` reports host, port, sender, username, `ignoreCert` and `secure` (port 465) and never the password. |
+| Runtime settings | 2 | `PUT /system-config` and `PUT /admin/config` now persist a strict six-key allowlist — `server.loginPageMessage` (≤1000 B), `server.publicUsers`, `theme.customCss` (≤32 KiB), `trash.days` (0..3650), `trash.enabled`, `machineLearning.facialRecognition.minFaces` (1..100) — in the `meta` row `runtime_config_overrides_v1`. Everything else is still the config file: a leaf outside the allowlist that differs from what the client just read is refused with 400 naming it, while a full echoed `SystemConfigDto` whose only change is an allowlisted key is accepted, which is what the admin UI submits. The overrides are cached on the handler (loaded once, refreshed on write) and overlaid on `/system-config`, `/config`, `/public/config`, `/server/config` and `/server/theme`, so a read costs no query. |
+| Integrity reports | 6 | `GET /admin/integrity/summary`, `GET`/`POST /admin/integrity/report`, `GET /admin/integrity/report/{id}/file`, `GET /admin/integrity/report/{type}/csv` and `DELETE /admin/integrity/report/{id}`. The check walks the configured library prefixes breadth-first (max depth 32, one directory at a time), comparing each storage listing against `PathSizesInDir` — one `idx_assets_path_size` range per directory — then streams every asset path once to catch a row whose folder the walk never reached. Findings are `missing_file` and `untracked_file`; counts stay exact while stored items stop at 50,000, so a mount that did not come up cannot fill the disk with the news. Reports are written atomically to `<data_dir>/integrity/<id>.json` with a small `.meta.json` beside them (the list and summary read that, never the findings), the newest five are kept, ids are matched against `^[a-zA-Z0-9_-]{1,64}$`, and one check runs at a time — a concurrent trigger answers 409. `checksum_mismatch` is a valid `{type}` export and answers a header, because nothing computes checksums yet. |
 
 Asset metadata and memories now stream: `AssetMetadataV1`, `MemoriesV1`/`V2`
 and `MemoryToAssetsV1` are emitted in checkpoint order, and removals leave
@@ -184,9 +193,11 @@ declined there; the appendix is a ledger, not a queue.
   worker). This is the only remaining item that needs a new pipeline, an
   encoded-video store and CPU time per video. It is the opposite of frugal for a
   single-user server that plays what the client can already decode.
-- **Admin surface** (28): database backups, integrity reports, maintenance mode,
-  notification templates, external libraries, plugins, workflows, cluster groups.
-  None of it is reachable from a phone session, and this deployment is one user.
+- **The rest of the admin surface**: maintenance mode, notification templates,
+  external libraries, plugins, workflows, cluster groups. Database backups,
+  integrity reports, the SMTP test message and the allowlisted runtime settings
+  are implemented now, so what is left of that block is what no phone session can
+  reach and this deployment does not run.
 - **The `PATCH` spellings**: only matter once the client moves to 4.x, where the
   login flow changes anyway (`POST /auth/code` + `/exchange`, also absent).
 
@@ -194,7 +205,6 @@ declined there; the appendix is a ledger, not a queue.
 
 | Area | Missing operations | Endpoints |
 |---|---|---|
-| `admin` | 7 | `GET /admin/integrity/report`<br>`DELETE /admin/integrity/report/{id}`<br>`GET /admin/integrity/report/{id}/file`<br>`GET /admin/integrity/report/{type}/csv`<br>`GET /admin/integrity/summary`<br>`POST /admin/notifications/test-email` |
 | `assets` | 4 | `GET /assets/{id}/video/stream/main.m3u8`<br>`DELETE /assets/{id}/video/stream/{sessionId}`<br>`GET /assets/{id}/video/stream/{sessionId}/{variantIndex}/playlist.m3u8`<br>`GET /assets/{id}/video/stream/{sessionId}/{variantIndex}/{filename}` |
 | `cluster-groups` | 8 | `GET /cluster-groups/requests`<br>`DELETE /cluster-groups/requests/{id}`<br>`POST /cluster-groups/requests/{id}/accept`<br>`POST /cluster-groups/{id}/leave`<br>`POST /cluster-groups/{id}/regenerate-people`<br>`GET /cluster-groups/{id}/requests`<br>`PUT /cluster-groups/{id}/requests`<br>`GET /cluster-groups/{id}/users` |
 | `workflows` | 8 | `GET /workflows`<br>`POST /workflows`<br>`GET /workflows/triggers`<br>`DELETE /workflows/{id}`<br>`GET /workflows/{id}`<br>`PUT /workflows/{id}`<br>`GET /workflows/{id}/logs`<br>`GET /workflows/{id}/share` |
@@ -206,7 +216,9 @@ on the tail of its path hides its operations from a pattern-level diff, which is
 how the three media endpoints above were listed as missing while serving 200s.
 Probe before you add a row.
 
-One count here is still unverified: the `admin` row reports 7 operations but names
-six. The reference dump vendored no admin controller, so the seventh could not
-be re-derived from it, and the row keeps the count it came with. Treat the
-remainder as 30 or 31, not as a measurement to four significant figures.
+The `admin` row that used to open this table is gone: all six operations it named
+are served, and `POST /admin/integrity/report` beside them. The row reported a
+seventh operation it never named, and the vendored reference has no admin
+controller to recover the name from, so the remainder above is 25 by the ledger's
+arithmetic and may be 24. Do not read it to four significant figures.
+

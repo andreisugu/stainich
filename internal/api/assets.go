@@ -440,6 +440,11 @@ func (h *Handler) handleUploadAsset(w http.ResponseWriter, r *http.Request) {
 		h.recordAssetDHash(asset.OwnerID, asset.ID)
 	}
 
+	// Every other session of this owner learns the asset exists here. With no
+	// session polling the hub answers before it encodes anything, so this costs
+	// one mutex acquire on a quiet server.
+	h.live.Publish(asset.OwnerID, "on_upload_success", assetToDTO(asset, auth))
+
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"id":     asset.ID,
 		"status": "created",
@@ -742,6 +747,7 @@ func (h *Handler) handleUpdateAsset(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	h.live.Publish(auth.User.ID, "on_asset_update", assetToDTO(asset, auth))
 	writeJSON(w, http.StatusOK, assetToDTO(asset, auth))
 }
 
@@ -783,6 +789,7 @@ func (h *Handler) handleUpdateAssets(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, assetToDTO(asset, auth))
 	}
+	h.live.Publish(auth.User.ID, "on_asset_update", out)
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -854,6 +861,8 @@ func (h *Handler) handleDeleteAssets(w http.ResponseWriter, r *http.Request) {
 	} else if err := h.st.TrashAssets(auth.User.ID, req.IDs); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not trash assets")
 		return
+	} else {
+		h.live.Publish(auth.User.ID, "on_asset_trash", req.IDs)
 	}
 	h.usageCache.invalidate(auth.User.ID)
 	w.WriteHeader(http.StatusNoContent)
@@ -862,6 +871,12 @@ func (h *Handler) handleDeleteAssets(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) w5HardDelete(ctx context.Context, ownerID string, ids []string, assets []*store.Asset) error {
 	if _, err := h.st.HardDeleteAssets(ownerID, ids); err != nil {
 		return err
+	}
+	// Both permanent-delete paths land here — DELETE /assets with force, and
+	// emptying the trash — so the event is published once, after the rows are
+	// gone, for exactly the ids that were deleted.
+	for _, id := range ids {
+		h.live.Publish(ownerID, "on_asset_delete", id)
 	}
 	for _, asset := range assets {
 		if asset == nil || asset.IsExternal {
@@ -926,6 +941,7 @@ func (h *Handler) handleTrashRestore(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not restore assets")
 		return
 	}
+	h.live.Publish(auth.User.ID, "on_asset_restore", ids)
 	h.usageCache.invalidate(auth.User.ID)
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -946,6 +962,7 @@ func (h *Handler) handleTrashRestoreAssets(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusInternalServerError, "could not restore assets")
 		return
 	}
+	h.live.Publish(auth.User.ID, "on_asset_restore", req.IDs)
 	h.usageCache.invalidate(auth.User.ID)
 	results := make([]map[string]any, 0, len(req.IDs))
 	for _, id := range req.IDs {

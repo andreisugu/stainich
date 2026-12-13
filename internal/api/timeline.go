@@ -3,10 +3,13 @@ package api
 import (
 	"crypto/md5"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/andreisugu/stainich/internal/live"
 	"github.com/andreisugu/stainich/internal/store"
 )
 
@@ -254,18 +257,92 @@ func (h *Handler) handleLibraries(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// ---- Socket.IO stub ----
+// ---- Socket.IO long-polling ----
+//
+// The mobile app and the Web UI both keep a Socket.IO client open to know when
+// an upload, a delete or a metadata edit happened elsewhere. Engine.IO v4 over
+// HTTP long-polling is the whole protocol this server speaks: the handshake
+// opens a session in the hub, GET polls it, POST acknowledges or closes it, and
+// an event reaches the client as one `42["name",payload]` packet.
+//
+// No websocket upgrade is offered (`upgrades: []`), which costs nothing: a
+// polling transport is what both clients fall back to, and a websocket would
+// need a hijacked connection and a per-frame budget the hub does not have.
+
+// socketIOOpenPacket is the Engine.IO v4 open packet. The intervals match what
+// the client is told: it pings every 25s and gives up after 20s of silence, so a
+// poll that has nothing to say answers with a ping well inside that window.
+func socketIOOpenPacket(sid string) string {
+	return `0{"sid":"` + sid + `","upgrades":[],"pingInterval":25000,"pingTimeout":20000,"maxPayload":1000000}`
+}
+
+// socketIOPollWait bounds one GET. It is shorter than a typical reverse proxy's
+// idle timeout, so a proxy does not cut the poll and hand the client a 502.
+const socketIOPollWait = 20 * time.Second
+
+// socketIOMaxBody caps the POST body. The largest packet a client sends is a
+// connect acknowledgement; nothing legitimate is close to 64 KiB.
+const socketIOMaxBody = 64 << 10
 
 func (h *Handler) handleSocketIOGet(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=UTF-8")
 	w.Header().Set("Cache-Control", "no-store")
+	sid := strings.TrimSpace(r.URL.Query().Get("sid"))
+
+	if sid == "" {
+		// The handshake is unauthenticated on the native clients: they open the
+		// transport before they have a token. A token that is present is used,
+		// so an anonymous session never receives another user's events; a
+		// token that is absent still gets a valid open packet, because refusing
+		// the handshake makes the client retry forever instead of falling back.
+		userID := ""
+		if auth, err := h.authenticate(r); err == nil && auth != nil && auth.User != nil {
+			userID = auth.User.ID
+		}
+		newSID, ok := h.live.OpenSession(userID)
+		if !ok {
+			// Only reached when the hub is full (64 live sessions) or shutting
+			// down. A plain 503 makes the client come back rather than treat the
+			// transport as broken.
+			writeError(w, http.StatusServiceUnavailable, "Too many live sessions")
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(socketIOOpenPacket(newSID)))
+		return
+	}
+
+	// The poll blocks until an event arrives, the 20 second window closes, the
+	// client goes away, or the hub is closed by shutdown. r.Context() covers the
+	// first and the third; Close() covers the fourth.
+	packets, ok := h.live.Poll(r.Context(), sid, socketIOPollWait)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"code": 1, "message": "Session ID unknown"})
+		return
+	}
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(`0{"sid":"stainich","upgrades":[],"pingInterval":25000,"pingTimeout":20000,"maxPayload":1000000}`))
+	_, _ = w.Write([]byte(live.EncodePollingPayload(packets)))
 }
 
 func (h *Handler) handleSocketIOPost(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=UTF-8")
 	w.Header().Set("Cache-Control", "no-store")
+	sid := strings.TrimSpace(r.URL.Query().Get("sid"))
+	body, _ := io.ReadAll(io.LimitReader(r.Body, socketIOMaxBody))
+	packet := strings.TrimSpace(string(body))
+
+	if sid != "" {
+		switch {
+		case strings.HasPrefix(packet, "1"):
+			// Engine.IO close: the client is done with this session.
+			h.live.CloseSession(sid)
+		case strings.Contains(packet, "40"):
+			// Socket.IO namespace connect ("40", or "40/api," for the default
+			// namespace). A v4 client waits for the ack before it subscribes, so
+			// without one it reconnects in a loop and never sees an event.
+			h.live.EnqueueRaw(sid, `40{"sid":"`+sid+`"}`)
+		}
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ok"))
 }

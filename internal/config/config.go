@@ -80,6 +80,29 @@ type OAuthConfig struct {
 	AutoLaunch bool `yaml:"auto_launch"`
 }
 
+// DefaultSMTPPort is the port an enabled-but-portless smtp block submits on:
+// submission, which every provider documents first and which upgrades with
+// STARTTLS.
+const DefaultSMTPPort = 587
+
+// SMTPConfig turns on outbound mail through an SMTP relay. It holds no secret:
+// the password lives in secrets.yml, and a relay on the local host needs none.
+type SMTPConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// Host is the relay's hostname or address.
+	Host string `yaml:"host"`
+	// Port defaults to DefaultSMTPPort. 465 means TLS from the first byte.
+	Port int `yaml:"port"`
+	// Username and the secrets-file password authenticate with AUTH PLAIN when
+	// Username is set.
+	Username string `yaml:"username"`
+	// From is the sender header, either a bare address or "Name <address>".
+	From string `yaml:"from"`
+	// IgnoreCert skips verification of the relay's certificate, for a
+	// self-hosted relay with a self-signed one.
+	IgnoreCert bool `yaml:"ignore_cert"`
+}
+
 // LibraryConfig maps a WebDAV directory into Stainich.
 type LibraryConfig struct {
 	Name       string `yaml:"name"`
@@ -138,6 +161,10 @@ type Config struct {
 	// it off this server holds no OIDC client, no state store and no secret.
 	OAuth OAuthConfig `yaml:"oauth,omitempty"`
 
+	// SMTP is the optional outbound mail relay. Disabled by default: with it
+	// off this server sends no mail and advertises no email feature.
+	SMTP SMTPConfig `yaml:"smtp,omitempty"`
+
 	mu         sync.RWMutex
 	secrets    Secrets
 	streamKey  string
@@ -152,6 +179,8 @@ type Secrets struct {
 	// OAuthClientSecret is the registered client secret. Optional: a public
 	// client that relies on PKCE alone registers none.
 	OAuthClientSecret string `yaml:"oauth_client_secret,omitempty"`
+	// SMTPPassword authenticates to the relay when smtp.username is set.
+	SMTPPassword string `yaml:"smtp_password,omitempty"`
 }
 
 func Load(path string) (*Config, error) {
@@ -354,6 +383,10 @@ func (c *Config) validate() error {
 		return err
 	}
 
+	if err := c.validateSMTP(); err != nil {
+		return err
+	}
+
 	for i := range c.Libraries {
 		c.Libraries[i].Prefix = strings.Trim(strings.TrimSpace(c.Libraries[i].Prefix), "/")
 	}
@@ -404,6 +437,28 @@ func (c *Config) validateOAuth() error {
 	return nil
 }
 
+// validateSMTP normalises the relay settings and defaults the port. An enabled
+// block without a host or a sender is refused for the same reason an enabled
+// oauth block without an issuer is: the feature would be on and never work.
+func (c *Config) validateSMTP() error {
+	c.SMTP.Host = strings.TrimSpace(c.SMTP.Host)
+	c.SMTP.Username = strings.TrimSpace(c.SMTP.Username)
+	c.SMTP.From = strings.TrimSpace(c.SMTP.From)
+	if !c.SMTP.Enabled {
+		return nil
+	}
+	if c.SMTP.Port == 0 {
+		c.SMTP.Port = DefaultSMTPPort
+	}
+	if c.SMTP.Host == "" {
+		return errors.New("smtp.enabled requires smtp.host")
+	}
+	if c.SMTP.From == "" {
+		return errors.New("smtp.enabled requires smtp.from")
+	}
+	return nil
+}
+
 // OAuthButtonText returns the sign-in button label, defaulting to
 // DefaultOAuthButtonText so a hand-built Config still renders a label.
 func (c *Config) OAuthButtonText() string {
@@ -431,6 +486,14 @@ func (c *Config) GetOAuthClientSecret() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return strings.TrimSpace(c.secrets.OAuthClientSecret)
+}
+
+// GetSMTPPassword returns the relay password from the secrets file. Empty is
+// the normal case for a relay on the local host, which asks for no AUTH.
+func (c *Config) GetSMTPPassword() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.secrets.SMTPPassword
 }
 
 // validateStorageSource requires exactly one backend: a WebDAV host or a local

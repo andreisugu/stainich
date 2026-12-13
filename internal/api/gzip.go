@@ -74,6 +74,14 @@ func wrapGzip(w http.ResponseWriter, r *http.Request) *gzipResponseWriter {
 	if r.Method == http.MethodHead || r.Header.Get("Range") != "" {
 		return nil
 	}
+	// The Socket.IO long-poll is text/plain, so the allowlist would cover it,
+	// but compressing it is exactly wrong: the poll holds its response open
+	// until an event arrives, and a compressor that has buffered 200 bytes
+	// would either delay that event or force a flush per event. Passing it
+	// through keeps one packet on the wire one packet.
+	if strings.HasPrefix(r.URL.Path, "/api/socket.io") {
+		return nil
+	}
 	if !acceptsGzip(r.Header.Get("Accept-Encoding")) {
 		return nil
 	}

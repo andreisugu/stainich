@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/andreisugu/stainich/internal/live"
 	"github.com/andreisugu/stainich/internal/passkey"
 )
 
@@ -83,6 +84,13 @@ func New(deps Deps) *Handler {
 	challenges := passkey.NewChallengeStore()
 	challenges.MaxEntries = passkeyChallengeMaxEntries
 	challenges.TTL = passkeyChallengeTTL
+	// The hub is created here when the caller supplies none: an empty hub costs
+	// one mutex acquire per write and Publish returns before encoding anything,
+	// so the Socket.IO surface is never a reason to hold back a feature.
+	hub := deps.Live
+	if hub == nil {
+		hub = live.New()
+	}
 	h := &Handler{
 		cfg:               deps.Config,
 		secrets:           deps.Secrets,
@@ -92,6 +100,8 @@ func New(deps Deps) *Handler {
 		scan:              deps.Scanner,
 		geo:               deps.Geo,
 		oidc:              deps.OIDC,
+		live:              hub,
+		mailer:            deps.Mailer,
 		webUI:             deps.WebUI,
 		mux:               newRouteMux(),
 		allowedOrigins:    map[string]struct{}{},
@@ -113,6 +123,17 @@ func New(deps Deps) *Handler {
 	}
 	h.registerRoutes()
 	return h
+}
+
+// Close releases the Socket.IO hub. Every poll blocks until the hub is closed or
+// its 20 second wait expires, so a graceful shutdown that waited for the
+// server's connections would hold a SIGTERM for the full poll timeout. Closing
+// the hub first makes those polls return at once.
+func (h *Handler) Close() {
+	if h == nil || h.live == nil {
+		return
+	}
+	h.live.Close()
 }
 
 // normalizeOrigin lowercases the scheme and host of a single origin and drops a
@@ -271,6 +292,18 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("POST /api/admin/maintenance/login", h.handleAdminMaintenanceLogin)
 	mux.HandleFunc("PUT /api/admin/config", h.handleAdminPutConfig)
 	mux.HandleFunc("POST /api/admin/notifications/templates/{name}", h.handleAdminNotificationTemplate)
+	// Mail is opt-in: the feature flag and these routes follow the relay the
+	// operator configured, so with no smtp block the trigger refuses and says so.
+	mux.HandleFunc("POST /api/admin/notifications/test-email", h.handleAdminTestEmail)
+	// Integrity: the summary and the report list read the on-disk report
+	// directory, the POST walks the library, and the file and csv routes hand
+	// back what that walk wrote.
+	mux.HandleFunc("GET /api/admin/integrity/summary", h.handleIntegritySummary)
+	mux.HandleFunc("GET /api/admin/integrity/report", h.handleIntegrityReportList)
+	mux.HandleFunc("POST /api/admin/integrity/report", h.handleIntegrityReportRun)
+	mux.HandleFunc("GET /api/admin/integrity/report/{id}/file", h.handleIntegrityReportFile)
+	mux.HandleFunc("GET /api/admin/integrity/report/{type}/csv", h.handleIntegrityReportCSV)
+	mux.HandleFunc("DELETE /api/admin/integrity/report/{id}", h.handleIntegrityReportDelete)
 	mux.HandleFunc("POST /api/admin/users/{id}/restore", h.handleAdminRestoreUser)
 	mux.HandleFunc("GET /api/admin/database-backups", h.handleListDatabaseBackups)
 	mux.HandleFunc("DELETE /api/admin/database-backups", h.handleDeleteDatabaseBackups)
@@ -337,7 +370,9 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("POST /api/duplicates/resolve", h.handleResolveDuplicates)
 	mux.HandleFunc("DELETE /api/duplicates/{id}", h.handleDeleteDuplicateGroup)
 
-	// ---- Socket.IO graceful stub ----
+	// ---- Socket.IO long-polling ----
+	// Engine.IO v4 over polling only: no websocket upgrade, no binary. The
+	// handshake opens a hub session, GET polls it, POST acknowledges it.
 	mux.HandleFunc("GET /api/socket.io/", h.handleSocketIOGet)
 	mux.HandleFunc("POST /api/socket.io/", h.handleSocketIOPost)
 

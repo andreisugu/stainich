@@ -27,8 +27,8 @@ database. No Postgres, no Redis, no ML container, no ffmpeg.
 
 ## Features
 
-**API surface.** 265 `/api` routes covering the Immich v3.4.2 mobile contract —
-248 of the 287 operations in the v3.4.2 OpenAPI document, as measured in
+**API surface.** 279 `/api` routes covering the Immich v3.4.2 mobile contract —
+262 of the 287 operations in the v3.4.2 OpenAPI document, as measured in
 `docs/api-parity.md`:
 server info and version endpoints, password login, bearer/API-key/cookie auth,
 sessions, API keys, users and admin user management, asset upload with SHA-1
@@ -63,6 +63,38 @@ wins, and `read_only: true` refuses every write below that prefix with a `403`.
 
 **Web UI.** A small embedded single-page UI is served at `/`, with no build step
 and no external assets.
+
+**Live events.** `/api/socket.io/` speaks Engine.IO v4 over long-polling, so the
+app and the Web UI learn about an upload, trash, restore, metadata edit or
+permanent delete from another session instead of polling for it. The hub behind
+it is bounded — 64 sessions, 16 queued events each with drop-oldest, a 60-second
+reap — and a server with no client connected pays one mutex acquire per write and
+encodes nothing. Shutdown closes the hub before draining connections, so a
+`SIGTERM` never waits out an open poll.
+
+**Mail (optional).** With an `smtp` block in `config.yml`, an admin can send a
+test message from `POST /api/admin/notifications/test-email`; without one the
+route answers `400` and `/api/server/features` reports `email: false`. The mailer
+is `net/smtp` plus `crypto/tls` — STARTTLS, implicit TLS on 465, plain relay,
+AUTH PLAIN — and refuses a recipient, sender or subject carrying a line break
+rather than escaping it.
+
+**Runtime settings.** Six admin settings can be changed over the API and survive
+a restart: the login banner, public usernames, custom CSS, the trash window and
+its switch, and the face threshold. They are stored in the database, cached in
+process, and overlaid on `/system-config`, `/config`, `/public/config`,
+`/server/config` and `/server/theme`. Everything else in that document stays a
+file: a `PUT` that would change a file-managed key is refused by name, while the
+full `SystemConfigDto` the admin page submits is accepted as long as only those
+six differ from what it just read.
+
+**Integrity reports.** `POST /api/admin/integrity/report` walks the library one
+directory at a time and compares it against the database, reporting files that
+are missing on storage and files no row names. It streams rather than collecting
+paths — one storage listing and one index range per directory — keeps exact
+counts while storing at most 50,000 findings, writes the report under
+`data_dir/integrity/`, and keeps the newest five. `GET /summary`, the report
+list, the stored JSON and per-type CSV exports read what that walk wrote.
 
 ## Limits, stated plainly
 

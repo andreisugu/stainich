@@ -425,3 +425,126 @@ func TestLoadRejectsRelativeStoragePath(t *testing.T) {
 		t.Fatalf("error %q does not mention an absolute path", err)
 	}
 }
+
+// TestLoadSMTPDefaults: an enabled relay without a port submits on 587, and a
+// disabled block changes nothing else.
+func TestLoadSMTPDefaults(t *testing.T) {
+	cfg, err := Load(writeConfig(t, testStorage+`
+smtp:
+  enabled: true
+  host: "mail.example.com"
+  from: "photos@example.com"
+  username: "stainich"
+`))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.SMTP.Enabled {
+		t.Fatal("smtp.enabled was not loaded")
+	}
+	if cfg.SMTP.Port != DefaultSMTPPort {
+		t.Fatalf("smtp.port = %d, want %d", cfg.SMTP.Port, DefaultSMTPPort)
+	}
+	if cfg.SMTP.Host != "mail.example.com" || cfg.SMTP.From != "photos@example.com" {
+		t.Fatalf("smtp = %#v", cfg.SMTP)
+	}
+	if cfg.SMTP.IgnoreCert {
+		t.Fatal("ignore_cert defaulted to true")
+	}
+
+	// A port that is set is kept: 465 is the implicit-TLS spelling.
+	cfg, err = Load(writeConfig(t, testStorage+`
+smtp:
+  enabled: true
+  host: "mail.example.com"
+  port: 465
+  from: "photos@example.com"
+`))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.SMTP.Port != 465 {
+		t.Fatalf("smtp.port = %d, want 465", cfg.SMTP.Port)
+	}
+
+	// Disabled: no defaulting happens, so the block stays as written.
+	cfg, err = Load(writeConfig(t, testStorage+`
+smtp:
+  enabled: false
+`))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.SMTP.Port != 0 {
+		t.Fatalf("disabled smtp.port = %d, want 0", cfg.SMTP.Port)
+	}
+}
+
+// TestLoadSMTPValidation: an enabled relay with no host, or no sender, is a
+// configuration that would never work, so it fails startup the way oauth does.
+func TestLoadSMTPValidation(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "no host",
+			body: "smtp:\n  enabled: true\n  from: \"photos@example.com\"\n",
+			want: "smtp.host",
+		},
+		{
+			name: "no from",
+			body: "smtp:\n  enabled: true\n  host: \"mail.example.com\"\n",
+			want: "smtp.from",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, testStorage+tc.body))
+			if err == nil {
+				t.Fatal("Load accepted an enabled smtp block that cannot work")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error %q does not mention %q", err, tc.want)
+			}
+		})
+	}
+
+	// A disabled block with neither value is fine: it is the default state.
+	if _, err := Load(writeConfig(t, testStorage+"smtp:\n  enabled: false\n")); err != nil {
+		t.Fatalf("Load rejected a disabled smtp block: %v", err)
+	}
+}
+
+// TestGetSMTPPassword: the password comes from the secrets file, never from
+// config.yml, and an absent one reads as empty rather than as an error.
+func TestGetSMTPPassword(t *testing.T) {
+	dir := t.TempDir()
+	secretsPath := filepath.Join(dir, "secrets.yml")
+	if err := os.WriteFile(secretsPath,
+		[]byte("webdav_user: u\nwebdav_pass: p\nsmtp_password: relay-secret\n"), 0o600); err != nil {
+		t.Fatalf("write secrets: %v", err)
+	}
+	cfg, err := Load(writeConfig(t, testStorage+`
+secrets_file: "`+secretsPath+`"
+smtp:
+  enabled: true
+  host: "mail.example.com"
+  from: "photos@example.com"
+`))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := cfg.GetSMTPPassword(); got != "relay-secret" {
+		t.Fatalf("GetSMTPPassword() = %q, want %q", got, "relay-secret")
+	}
+
+	cfg, err = Load(writeConfig(t, testStorage))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := cfg.GetSMTPPassword(); got != "" {
+		t.Fatalf("GetSMTPPassword() with no secrets file = %q, want empty", got)
+	}
+}

@@ -185,6 +185,22 @@ func (h *Hub) Publish(userID, eventName string, payload any) {
 	}
 }
 
+// EnqueueRaw queues an already-framed Engine.IO packet on sid. The API uses it
+// for the Socket.IO namespace connect ack, which is not one of the events
+// Publish frames. It reports whether the session still exists; a queue that is
+// full drops its oldest entry, exactly as Publish does.
+func (h *Hub) EnqueueRaw(sid, packet string) bool {
+	if strings.TrimSpace(sid) == "" || packet == "" || h.isClosed() {
+		return false
+	}
+	s := h.session(sid)
+	if s == nil {
+		return false
+	}
+	s.push(packet, h.now())
+	return true
+}
+
 // Poll drains sid's queue, waiting up to wait for the first event when it is
 // empty. It returns as soon as the queue has something, the deadline passes,
 // ctx is cancelled, or the hub is closed, which is what lets a SIGTERM shut the

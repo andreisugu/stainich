@@ -58,12 +58,34 @@ server_name: "Stainich"
 #   # password form first. Off by default.
 #   auto_launch: false
 
+# --- SMTP mail (optional) -----------------------------------------------
+# Outbound mail, sent with net/smtp and crypto/tls from the standard library:
+# STARTTLS on submission, implicit TLS on 465, and plain relay on a local host.
+# With `enabled: false` (the default) no relay is built, /api/server/features
+# reports email: false, and POST /api/admin/notifications/test-email refuses.
+#
+# The password is NOT set here: put `smtp_password` in the 0600 secrets file. A
+# relay that accepts unauthenticated mail from this host needs none.
+# smtp:
+#   enabled: true
+#   # Relay hostname or address.
+#   host: "mail.example.com"
+#   # Default: 587 (submission). 465 means TLS from the first byte.
+#   port: 587
+#   # Authenticate with AUTH PLAIN when a username is set.
+#   username: "stainich"
+#   # Sender header: a bare address or "Stainich <photos@example.com>".
+#   from: "photos@example.com"
+#   # Skip verification of the relay's certificate, for a self-signed relay.
+#   ignore_cert: false
+
 # --- Storage ------------------------------------------------------------
 # Holds the SQLite database, the thumbnail cache and avatars.
 data_dir: "/var/lib/stainich"
-# YAML with webdav_user, webdav_pass, optional internal_token and optional
-# oauth_client_secret. The OAuth secret is only read when the oauth block below
-# is enabled, and a public PKCE-only client leaves it out.
+# YAML with webdav_user, webdav_pass, optional internal_token, optional
+# oauth_client_secret and optional smtp_password. The OAuth secret is only read
+# when the oauth block above is enabled, and a public PKCE-only client leaves it
+# out; the SMTP password is only read when the smtp block is enabled.
 secrets_file: "/etc/stainich/secrets.yml"
 # Where the media trees live. Set exactly one of webdav_base_url and
 # storage_path; both or neither fails startup with a message naming the keys.

@@ -10,11 +10,14 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/andreisugu/stainich/internal/config"
 	"github.com/andreisugu/stainich/internal/geodata"
+	"github.com/andreisugu/stainich/internal/live"
+	"github.com/andreisugu/stainich/internal/mailer"
 	"github.com/andreisugu/stainich/internal/media"
 	"github.com/andreisugu/stainich/internal/oidc"
 	"github.com/andreisugu/stainich/internal/passkey"
@@ -61,6 +64,15 @@ type Deps struct {
 	// a deployment without one pays no memory for it.
 	OIDC  *oidc.Client
 	WebUI http.Handler // optional embedded Web UI served for non-/api paths
+	// Live is the optional Socket.IO event hub. Nil means New() creates one:
+	// the hub costs one mutex and an empty map when nobody is polling, so it is
+	// never worth switching off. Supplying one lets a caller (a test, or a
+	// future second listener) hold the hub it publishes to.
+	Live *live.Hub
+	// Mailer is the optional SMTP relay. Nil means this server sends no mail:
+	// the email feature flag then says false and the test-email route refuses,
+	// instead of pretending a relay it does not have.
+	Mailer *mailer.Config
 }
 
 // Handler serves all Immich v3.4.2 /api/* endpoints and delegates non-API paths
@@ -87,11 +99,21 @@ type Handler struct {
 	scan              *scanner.Scanner
 	geo               *geodata.Index
 	oidc              *oidc.Client
+	live              *live.Hub
+	mailer            *mailer.Config
 	webUI             http.Handler
 	mux               *routeMux
 	usageCache        usageCacheMap
 	authCache         authCacheMap
 	videoFailures     videoFailureCache
+	// runtimeCfg holds the safe runtime settings persisted in the meta table.
+	// It is loaded once and refreshed on write, so the config and theme
+	// endpoints overlay it without a query per request.
+	runtimeCfgMu sync.RWMutex
+	runtimeCfg   *runtimeOverrides
+	// integrityRunning is 1 while the streaming DB-vs-storage check runs, so a
+	// second trigger answers 409 instead of starting a walk beside the first.
+	integrityRunning atomic.Int32
 }
 
 // AuthContext represents an authenticated caller (session, API key, or shared link).

@@ -84,16 +84,16 @@ func (h *Handler) handleServerConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"isInitialized":    initialized,
 		"isOnboarded":      true,
-		"trashDays":        trashDays,
+		"trashDays":        h.runtimeTrashDays(trashDays),
 		"userDeleteDelay":  7,
 		"externalDomain":   "",
 		"oauthButtonText":  oauthButtonText,
-		"loginPageMessage": "",
-		"publicUsers":      false,
+		"loginPageMessage": h.runtimeLoginPageMessage(""),
+		"publicUsers":      h.runtimePublicUsers(false),
 		"mapDarkStyleUrl":  "",
 		"mapLightStyleUrl": "",
 		"maintenanceMode":  false,
-		"minFaces":         3,
+		"minFaces":         h.runtimeMinFaces(defaultMinFaces),
 	})
 }
 
@@ -124,7 +124,7 @@ func (h *Handler) handleServerFeatures(w http.ResponseWriter, r *http.Request) {
 		"oauth":               h.oidc != nil,
 		"oauthAutoLaunch":     h.oidc != nil && h.cfg != nil && h.cfg.OAuth.AutoLaunch,
 		"sidecar":             true,
-		"email":               false,
+		"email":               h.mailer != nil && h.mailer.Enabled(),
 		"ocr":                 true,
 		"realtimeTranscoding": false,
 	})
@@ -217,7 +217,7 @@ func (h *Handler) handleServerStatistics(w http.ResponseWriter, r *http.Request)
 }
 
 func (h *Handler) handleServerTheme(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"customCss": ""})
+	writeJSON(w, http.StatusOK, map[string]any{"customCss": h.runtimeCustomCSS()})
 }
 
 func (h *Handler) handleServerVersionHistory(w http.ResponseWriter, r *http.Request) {

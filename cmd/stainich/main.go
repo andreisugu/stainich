@@ -26,6 +26,7 @@ import (
 	"github.com/andreisugu/stainich/internal/api"
 	"github.com/andreisugu/stainich/internal/config"
 	"github.com/andreisugu/stainich/internal/importer"
+	"github.com/andreisugu/stainich/internal/mailer"
 	"github.com/andreisugu/stainich/internal/media"
 	"github.com/andreisugu/stainich/internal/oidc"
 	"github.com/andreisugu/stainich/internal/scanner"
@@ -149,10 +150,15 @@ func loadConfig(path, secretsPath string) (*config.Config, *config.Secrets, erro
 		return nil, nil, err
 	}
 	_, user, pass := cfg.GetWebDAV()
+	// Every secret the process needs starts from what config.Load already read
+	// out of the configured secrets_file: this overlay names a second file, and
+	// an entry it omits must not be wiped by the SaveSecrets below.
 	sec := &config.Secrets{
-		WebDAVUser:    user,
-		WebDAVPass:    pass,
-		InternalToken: cfg.GetInternalToken(),
+		WebDAVUser:        user,
+		WebDAVPass:        pass,
+		InternalToken:     cfg.GetInternalToken(),
+		OAuthClientSecret: cfg.GetOAuthClientSecret(),
+		SMTPPassword:      cfg.GetSMTPPassword(),
 	}
 	if strings.TrimSpace(secretsPath) != "" {
 		raw, err := os.ReadFile(secretsPath)
@@ -176,6 +182,12 @@ func loadConfig(path, secretsPath string) (*config.Config, *config.Secrets, erro
 		}
 		if fileSec.InternalToken != "" {
 			sec.InternalToken = fileSec.InternalToken
+		}
+		if fileSec.OAuthClientSecret != "" {
+			sec.OAuthClientSecret = fileSec.OAuthClientSecret
+		}
+		if fileSec.SMTPPassword != "" {
+			sec.SMTPPassword = fileSec.SMTPPassword
 		}
 		cfg.SecretsFile = ""
 		if err := cfg.SaveSecrets(*sec); err != nil {
@@ -233,6 +245,24 @@ func openOIDC(cfg *config.Config) (*oidc.Client, error) {
 		return nil, fmt.Errorf("oauth: %w", err)
 	}
 	return client, nil
+}
+
+// openMailer builds the SMTP relay configuration for the API. Nil means the
+// operator configured no relay: the email feature flag then says false and the
+// test-email route refuses, so a deployment without mail pays nothing and
+// promises nothing.
+func openMailer(cfg *config.Config) *mailer.Config {
+	if cfg == nil || !cfg.SMTP.Enabled {
+		return nil
+	}
+	return &mailer.Config{
+		Host:       cfg.SMTP.Host,
+		Port:       cfg.SMTP.Port,
+		Username:   cfg.SMTP.Username,
+		Password:   cfg.GetSMTPPassword(),
+		From:       cfg.SMTP.From,
+		IgnoreCert: cfg.SMTP.IgnoreCert,
+	}
 }
 
 // ---------------- serve ----------------
@@ -301,8 +331,13 @@ func runServe(args []string) error {
 		Scanner: sc,
 		Geo:     geo,
 		OIDC:    oidcClient,
+		Mailer:  openMailer(cfg),
 		WebUI:   web.Handler(),
 	})
+	// The Socket.IO long-poll blocks for up to 20 seconds, so the hub is closed
+	// on both paths out: the deferred close covers an early return, and the one
+	// before Shutdown releases the open polls before the server waits for them.
+	defer handler.Close()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -324,6 +359,10 @@ func runServe(args []string) error {
 		}
 	case <-ctx.Done():
 		log.Printf("stainich: shutting down")
+		// Release every blocked Socket.IO poll first: Shutdown waits for active
+		// requests, and a 20 second long-poll would otherwise hold the signal
+		// for its whole window.
+		handler.Close()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		shutdownErr := srv.Shutdown(shutdownCtx)
 		cancel()

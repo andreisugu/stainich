@@ -299,7 +299,8 @@ func (h *Handler) handleAdminDetectInstall(w http.ResponseWriter, r *http.Reques
 }
 
 // The remaining admin answers are refusals: maintenance login is not used by this
-// server, its config is a file, and notification templates are not configurable.
+// server and notification templates are not configurable. The config writer below
+// is the exception, and only for the allowlisted runtime subset.
 func (h *Handler) handleAdminMaintenanceLogin(w http.ResponseWriter, r *http.Request) {
 	if auth := h.requireAdmin(w, r); auth == nil {
 		return
@@ -307,12 +308,11 @@ func (h *Handler) handleAdminMaintenanceLogin(w http.ResponseWriter, r *http.Req
 	writeError(w, http.StatusBadRequest, "Maintenance login is not used by this server")
 }
 
+// handleAdminPutConfig writes the same allowlisted runtime subset as
+// PUT /api/system-config. The Immich admin UI submits the full SystemConfigDto
+// either way, so both spellings land on one handler rather than two policies.
 func (h *Handler) handleAdminPutConfig(w http.ResponseWriter, r *http.Request) {
-	if auth := h.requireAdmin(w, r); auth == nil {
-		return
-	}
-	writeError(w, http.StatusBadRequest,
-		"Configuration is managed by stainich's config file, not over the API")
+	h.handlePutRuntimeConfig(w, r)
 }
 
 func (h *Handler) handleAdminNotificationTemplate(w http.ResponseWriter, r *http.Request) {
