@@ -142,6 +142,11 @@ func loadConfig(path, secretsPath string) (*config.Config, *config.Secrets, erro
 	if strings.TrimSpace(secretsPath) != "" {
 		raw, err := os.ReadFile(secretsPath)
 		if err != nil {
+			// A local-storage deployment has no WebDAV credentials to load, so a
+			// missing file named only by a shared unit is not a startup failure.
+			if cfg.StoragePath != "" && errors.Is(err, os.ErrNotExist) {
+				return cfg, sec, nil
+			}
 			return nil, nil, fmt.Errorf("read secrets %s: %w", secretsPath, err)
 		}
 		var fileSec config.Secrets
@@ -172,10 +177,21 @@ func openStore(cfg *config.Config) (*store.Store, error) {
 	return store.Open(cfg.DBPath())
 }
 
+// openDAV opens the one storage handle every command works through. A
+// storage_path deployment gets the local backend and needs no credentials; the
+// signing configuration is applied either way, so redirects behave the same.
 func openDAV(cfg *config.Config, sec *config.Secrets) (*storage.Client, error) {
 	ttl := time.Duration(cfg.StreamTTLSeconds) * time.Second
-	dav, err := storage.NewClient(cfg.WebDAVBaseURL, sec.WebDAVUser, sec.WebDAVPass,
-		cfg.StreamBaseURL, cfg.GetStreamSecret(), ttl)
+	var (
+		dav *storage.Client
+		err error
+	)
+	if cfg.StoragePath != "" {
+		dav, err = storage.NewLocal(cfg.StoragePath, cfg.StreamBaseURL, cfg.GetStreamSecret(), ttl)
+	} else {
+		dav, err = storage.NewClient(cfg.WebDAVBaseURL, sec.WebDAVUser, sec.WebDAVPass,
+			cfg.StreamBaseURL, cfg.GetStreamSecret(), ttl)
+	}
 	if err != nil {
 		return nil, err
 	}

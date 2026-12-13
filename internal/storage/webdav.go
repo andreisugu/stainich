@@ -31,6 +31,11 @@ var ErrSigningDisabled = errors.New("storage: stream signing disabled (no secret
 // authentication failure.
 var ErrNotFound = errors.New("storage: not found")
 
+// IsNotFound reports whether err says the resource is absent, whichever backend
+// answered: a WebDAV 404/410 or a local os.ErrNotExist both arrive wrapped in
+// ErrNotFound.
+func IsNotFound(err error) bool { return errors.Is(err, ErrNotFound) }
+
 // ErrUnsignablePath reports that a path cannot be carried by the signed-url
 // contract: the router verifier refuses any path containing "..", including a
 // trailing ellipsis in a filename. Callers fall back to the streaming proxy.
@@ -102,6 +107,10 @@ const DefaultStreamSignPath = "/stream/"
 
 // Client is a small WebDAV client bound to one base URL.
 type Client struct {
+	// localRoot switches every method to the native filesystem backend. It is
+	// empty for a WebDAV client, which is why the same type serves both: callers
+	// hold one handle and never ask which backend is behind it.
+	localRoot      string
 	baseURL        string
 	basePath       string
 	user           string
@@ -203,8 +212,14 @@ func (c *Client) SetRetryPolicy(p RetryPolicy) {
 	c.retry = p
 }
 
-// CloseIdleConnections releases pooled keep-alive connections.
-func (c *Client) CloseIdleConnections() { c.http.CloseIdleConnections() }
+// CloseIdleConnections releases pooled keep-alive connections. A local client
+// holds none, so it has nothing to release.
+func (c *Client) CloseIdleConnections() {
+	if c.localRoot != "" || c.http == nil {
+		return
+	}
+	c.http.CloseIdleConnections()
+}
 
 // CanSignStream reports whether signed redirect URLs can be produced.
 func (c *Client) CanSignStream() bool {
@@ -326,6 +341,9 @@ func (c *Client) ListDir(ctx context.Context, relDir string) ([]Entry, error) {
 // fails the whole directory with an explicit error. Callers must treat an error
 // as "this directory is not fully known" rather than as a partial success.
 func (c *Client) ListDirFunc(ctx context.Context, relDir string, fn func(Entry) error) error {
+	if c.localRoot != "" {
+		return c.listDirLocal(relDir, fn)
+	}
 	clean, err := cleanRelDir(relDir)
 	if err != nil {
 		return err
@@ -429,6 +447,9 @@ func listingError(err error, dir string, timeout time.Duration, parent context.C
 
 // MkcolAll creates relDir and every missing parent (201/200/301/405 are OK).
 func (c *Client) MkcolAll(ctx context.Context, relDir string) error {
+	if c.localRoot != "" {
+		return c.mkcolAllLocal(relDir)
+	}
 	clean, err := cleanRelDir(relDir)
 	if err != nil {
 		return err
@@ -468,6 +489,9 @@ func (c *Client) MkcolAll(ctx context.Context, relDir string) error {
 // ReadRange fetches length bytes at offset. It returns the bytes and the total
 // object size (from Content-Range when the server honours the range).
 func (c *Client) ReadRange(ctx context.Context, relPath string, offset, length int64) ([]byte, int64, error) {
+	if c.localRoot != "" {
+		return c.readRangeLocal(relPath, offset, length)
+	}
 	clean, err := cleanRelPath(relPath)
 	if err != nil {
 		return nil, 0, err
@@ -533,6 +557,9 @@ func (c *Client) ReadRange(ctx context.Context, relPath string, offset, length i
 // OpenStream opens a streaming GET of relPath. Only the response head is
 // retried: once the body is handed to the caller a retry cannot restart it.
 func (c *Client) OpenStream(ctx context.Context, relPath string) (io.ReadCloser, int64, string, error) {
+	if c.localRoot != "" {
+		return c.openStreamLocal(relPath)
+	}
 	clean, err := cleanRelPath(relPath)
 	if err != nil {
 		return nil, 0, "", err
@@ -566,6 +593,9 @@ func (c *Client) PutStreamExisting(ctx context.Context, relPath string, r io.Rea
 }
 
 func (c *Client) putStream(ctx context.Context, relPath string, r io.Reader, size int64, contentType string, createParents bool) error {
+	if c.localRoot != "" {
+		return c.putStreamLocal(relPath, r, createParents)
+	}
 	clean, err := cleanRelPath(relPath)
 	if err != nil {
 		return err
@@ -603,6 +633,9 @@ func (c *Client) putStream(ctx context.Context, relPath string, r io.Reader, siz
 
 // DeleteFile removes relPath. A missing file is not an error.
 func (c *Client) DeleteFile(ctx context.Context, relPath string) error {
+	if c.localRoot != "" {
+		return c.deleteFileLocal(relPath)
+	}
 	clean, err := cleanRelPath(relPath)
 	if err != nil {
 		return err
@@ -637,6 +670,9 @@ var proxyBufPool = sync.Pool{
 // ProxyStream forwards relPath to the client with zero buffering, preserving
 // range semantics so players and <video> tags can seek.
 func (c *Client) ProxyStream(w http.ResponseWriter, r *http.Request, relPath, contentType string) error {
+	if c.localRoot != "" {
+		return c.proxyStreamLocal(w, r, relPath, contentType)
+	}
 	clean, err := cleanRelPath(relPath)
 	if err != nil {
 		return err

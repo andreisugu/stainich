@@ -85,6 +85,7 @@ type Config struct {
 	UploadPrefix      string          `yaml:"upload_prefix"`        // default "immich/library"
 	EncodedPrefix     string          `yaml:"encoded_video_prefix"` // default "immich/encoded-video"
 	BackupNASPath     string          `yaml:"backup_nas_path"`      // default "backups/stainich.db.gz"
+	StoragePath       string          `yaml:"storage_path"`         // serve the same trees from a local directory
 	ScanIntervalMin   int             `yaml:"scan_interval_min"`    // default 60; 0 disables
 	ScanWorkers       int             `yaml:"scan_workers"`         // concurrent file reads during a scan; default 8
 	ThumbCacheMaxGB   int             `yaml:"thumb_cache_max_gb"`   // soft limit on the disk thumb cache
@@ -140,6 +141,7 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
 	cfg.WebDAVBaseURL = strings.TrimRight(cfg.WebDAVBaseURL, "/")
+	cfg.StoragePath = strings.TrimSpace(cfg.StoragePath)
 	cfg.StreamBaseURL = strings.TrimRight(cfg.StreamBaseURL, "/")
 	cfg.LANStreamBaseURL = strings.TrimRight(cfg.LANStreamBaseURL, "/")
 	cfg.StreamSignPath = normalizeStreamSignPath(cfg.StreamSignPath)
@@ -307,6 +309,10 @@ func (c *Config) validate() error {
 		return err
 	}
 
+	if err := c.validateStorageSource(); err != nil {
+		return err
+	}
+
 	for i := range c.Libraries {
 		c.Libraries[i].Prefix = strings.Trim(strings.TrimSpace(c.Libraries[i].Prefix), "/")
 	}
@@ -325,6 +331,42 @@ func (c *Config) validate() error {
 					a.Prefix, a.Name, b.Prefix, b.Name)
 			}
 		}
+	}
+	return nil
+}
+
+// validateStorageSource requires exactly one backend: a WebDAV host or a local
+// directory. Both together is ambiguous, because two different trees would
+// answer for the same prefix; neither leaves nothing to serve at all.
+func (c *Config) validateStorageSource() error {
+	switch {
+	case c.WebDAVBaseURL != "" && c.StoragePath != "":
+		return fmt.Errorf("webdav_base_url %q and storage_path %q are both set; set exactly one of them",
+			c.WebDAVBaseURL, c.StoragePath)
+	case c.WebDAVBaseURL == "" && c.StoragePath == "":
+		return errors.New("no storage configured: set webdav_base_url for a WebDAV host or storage_path for a local directory")
+	default:
+		return c.validateStoragePath()
+	}
+}
+
+// UsesLocalStorage reports whether the library is served from a local
+// directory. Credentials and a secrets file are not needed in that case.
+func (c *Config) UsesLocalStorage() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.StoragePath != ""
+}
+
+// validateStoragePath requires storage_path to be absolute, so a relative value
+// cannot silently resolve against the service's working directory, which
+// differs between the unit and an operator's shell.
+func (c *Config) validateStoragePath() error {
+	if c.StoragePath == "" {
+		return nil
+	}
+	if !filepath.IsAbs(c.StoragePath) {
+		return fmt.Errorf("storage_path %q must be an absolute path such as \"/mnt/photos\"", c.StoragePath)
 	}
 	return nil
 }

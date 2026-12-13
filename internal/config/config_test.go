@@ -7,6 +7,10 @@ import (
 	"testing"
 )
 
+// testStorage is the minimal storage declaration. Load requires exactly one
+// backend, so every config written to exercise an unrelated key carries it.
+const testStorage = "webdav_base_url: \"https://storage.example.com\"\n"
+
 func writeConfig(t *testing.T, body string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "config.yml")
@@ -25,11 +29,11 @@ func TestLoadDefaultStreamMode(t *testing.T) {
 		yaml string
 		want string
 	}{
-		{name: "unset defaults to auto", yaml: "listen_addr: 127.0.0.1:1\n", want: "auto"},
-		{name: "proxy survives load", yaml: "default_stream_mode: proxy\n", want: "proxy"},
-		{name: "redirect survives load", yaml: "default_stream_mode: redirect\n", want: "redirect"},
-		{name: "auto survives load", yaml: "default_stream_mode: auto\n", want: "auto"},
-		{name: "case and spaces normalised", yaml: "default_stream_mode: \"  PROXY  \"\n", want: "proxy"},
+		{name: "unset defaults to auto", yaml: testStorage + "listen_addr: 127.0.0.1:1\n", want: "auto"},
+		{name: "proxy survives load", yaml: testStorage + "default_stream_mode: proxy\n", want: "proxy"},
+		{name: "redirect survives load", yaml: testStorage + "default_stream_mode: redirect\n", want: "redirect"},
+		{name: "auto survives load", yaml: testStorage + "default_stream_mode: auto\n", want: "auto"},
+		{name: "case and spaces normalised", yaml: testStorage + "default_stream_mode: \"  PROXY  \"\n", want: "proxy"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -47,7 +51,7 @@ func TestLoadDefaultStreamMode(t *testing.T) {
 	}
 
 	t.Run("unknown value fails startup", func(t *testing.T) {
-		_, err := Load(writeConfig(t, "default_stream_mode: sidechannel\n"))
+		_, err := Load(writeConfig(t, testStorage+"default_stream_mode: sidechannel\n"))
 		if err == nil {
 			t.Fatal("Load accepted default_stream_mode: sidechannel")
 		}
@@ -134,7 +138,7 @@ func TestRequireWritableBlocksOnlyReadOnlyLibraries(t *testing.T) {
 // TestLoadReadOnlyFlag keeps the YAML wiring honest: read_only is parsed and
 // reaches the config the API consults.
 func TestLoadReadOnlyFlag(t *testing.T) {
-	cfg, err := Load(writeConfig(t, `
+	cfg, err := Load(writeConfig(t, testStorage+`
 libraries:
   - name: nsfw
     prefix: external/nsfw
@@ -161,7 +165,7 @@ libraries:
 // file once per library, so they are refused at startup instead of producing
 // duplicate assets.
 func TestLoadRejectsOverlappingLibraries(t *testing.T) {
-	_, err := Load(writeConfig(t, `
+	_, err := Load(writeConfig(t, testStorage+`
 libraries:
   - name: gallery
     prefix: external
@@ -177,7 +181,7 @@ libraries:
 		}
 	}
 
-	if _, err := Load(writeConfig(t, `
+	if _, err := Load(writeConfig(t, testStorage+`
 libraries:
   - name: a
     prefix: external
@@ -215,10 +219,10 @@ func TestLoadStreamSignPath(t *testing.T) {
 		yaml string
 		want string
 	}{
-		{name: "unset uses the historical default", yaml: "listen_addr: 127.0.0.1:1\n", want: "/stream/"},
-		{name: "custom prefix survives load", yaml: "stream_sign_path: /stainich-stream/\n", want: "/stainich-stream/"},
-		{name: "missing slashes are completed", yaml: "stream_sign_path: signed\n", want: "/signed/"},
-		{name: "surrounding space is trimmed", yaml: "stream_sign_path: \"  /media/  \"\n", want: "/media/"},
+		{name: "unset uses the historical default", yaml: testStorage + "listen_addr: 127.0.0.1:1\n", want: "/stream/"},
+		{name: "custom prefix survives load", yaml: testStorage + "stream_sign_path: /stainich-stream/\n", want: "/stainich-stream/"},
+		{name: "missing slashes are completed", yaml: testStorage + "stream_sign_path: signed\n", want: "/signed/"},
+		{name: "surrounding space is trimmed", yaml: testStorage + "stream_sign_path: \"  /media/  \"\n", want: "/media/"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -234,7 +238,7 @@ func TestLoadStreamSignPath(t *testing.T) {
 
 	t.Run("ambiguous prefix fails startup", func(t *testing.T) {
 		for _, bad := range []string{"\"/a?b/\"", "\"/a#b/\"", "\"/a/../b/\"", "\"//a//\""} {
-			_, err := Load(writeConfig(t, "stream_sign_path: "+bad+"\n"))
+			_, err := Load(writeConfig(t, testStorage+"stream_sign_path: "+bad+"\n"))
 			if err == nil {
 				t.Fatalf("Load accepted stream_sign_path: %s", bad)
 			}
@@ -269,7 +273,7 @@ func TestExampleConfigLoads(t *testing.T) {
 // TestPathPrefixesAreTrimmed pins the normalisation of path_prefixes values so
 // an entry written with a leading or trailing slash still maps cleanly.
 func TestPathPrefixesAreTrimmed(t *testing.T) {
-	cfg, err := Load(writeConfig(t, `
+	cfg, err := Load(writeConfig(t, testStorage+`
 path_prefixes:
   "/mnt/photos": "/external/"
 `))
@@ -285,7 +289,7 @@ path_prefixes:
 // trimmed and lose a trailing slash, an empty entry is kept as it is (the API
 // drops it), and the list is not otherwise rewritten.
 func TestLoadAllowedOrigins(t *testing.T) {
-	cfg, err := Load(writeConfig(t, "allowed_origins:\n"+
+	cfg, err := Load(writeConfig(t, testStorage+"allowed_origins:\n"+
 		"  - \"  https://App.Example.com/  \"\n"+
 		"  - \"http://localhost:8080/\"\n"+
 		"  - \"\"\n"))
@@ -303,7 +307,7 @@ func TestLoadAllowedOrigins(t *testing.T) {
 	}
 
 	// Unset stays nil, which the API treats as "only same-origin and public_url".
-	empty, err := Load(writeConfig(t, "listen_addr: 127.0.0.1:1\n"))
+	empty, err := Load(writeConfig(t, testStorage+"listen_addr: 127.0.0.1:1\n"))
 	if err != nil {
 		t.Fatalf("Load empty: %v", err)
 	}
@@ -339,5 +343,85 @@ func TestDBPathPrefersTheLegacyDatabase(t *testing.T) {
 	}
 	if got := cfg.DBPath(); got != current {
 		t.Fatalf("DBPath = %q, want %q", got, current)
+	}
+}
+
+// TestLoadStoragePathOnly pins the local-filesystem backend: storage_path on its
+// own is a complete configuration. No WebDAV host is named, the value is trimmed,
+// and a secrets file that is configured but absent is not a startup failure
+// because there are no credentials to read.
+func TestLoadStoragePathOnly(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := Load(writeConfig(t, "storage_path: \"  "+dir+"  \"\n"+
+		"secrets_file: \""+filepath.Join(dir, "missing-secrets.yml")+"\"\n"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.StoragePath != dir {
+		t.Fatalf("StoragePath = %q, want %q", cfg.StoragePath, dir)
+	}
+	if cfg.WebDAVBaseURL != "" {
+		t.Fatalf("WebDAVBaseURL = %q, want empty", cfg.WebDAVBaseURL)
+	}
+	if !cfg.UsesLocalStorage() {
+		t.Fatal("UsesLocalStorage() = false for a storage_path config")
+	}
+	_, user, pass := cfg.GetWebDAV()
+	if user != "" || pass != "" {
+		t.Fatalf("credentials = %q/%q, want none", user, pass)
+	}
+}
+
+// TestLoadWebDAVOnlyIsNotLocal keeps the existing shape: a config that names a
+// WebDAV host has no local root, so the WebDAV client is the one built.
+func TestLoadWebDAVOnlyIsNotLocal(t *testing.T) {
+	cfg, err := Load(writeConfig(t, testStorage))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.UsesLocalStorage() {
+		t.Fatal("UsesLocalStorage() = true for a webdav_base_url config")
+	}
+	if cfg.StoragePath != "" {
+		t.Fatalf("StoragePath = %q, want empty", cfg.StoragePath)
+	}
+}
+
+// TestLoadRequiresExactlyOneStorageBackend: two backends would answer for the
+// same prefix and none leaves nothing to serve, so both are startup errors that
+// name the keys the operator has to change.
+func TestLoadRequiresExactlyOneStorageBackend(t *testing.T) {
+	dir := t.TempDir()
+
+	_, err := Load(writeConfig(t, testStorage+"storage_path: \""+dir+"\"\n"))
+	if err == nil {
+		t.Fatal("Load accepted webdav_base_url and storage_path together")
+	}
+	for _, want := range []string{"webdav_base_url", "storage_path", "exactly one"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not mention %q", err, want)
+		}
+	}
+
+	_, err = Load(writeConfig(t, "listen_addr: 127.0.0.1:1\n"))
+	if err == nil {
+		t.Fatal("Load accepted a config with no storage backend")
+	}
+	for _, want := range []string{"webdav_base_url", "storage_path"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not mention %q", err, want)
+		}
+	}
+}
+
+// TestLoadRejectsRelativeStoragePath: a relative root would resolve against the
+// service's working directory, which is not the one an operator tested in.
+func TestLoadRejectsRelativeStoragePath(t *testing.T) {
+	_, err := Load(writeConfig(t, "storage_path: \"srv/photos\"\n"))
+	if err == nil {
+		t.Fatal("Load accepted a relative storage_path")
+	}
+	if !strings.Contains(err.Error(), "absolute") {
+		t.Fatalf("error %q does not mention an absolute path", err)
 	}
 }

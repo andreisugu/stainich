@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 )
@@ -23,6 +24,11 @@ type RangedReader struct {
 	ctx    context.Context
 	url    string
 	size   int64
+
+	// file backs a reader opened from local storage. When it is set there is no
+	// network at all: ReadAt is a pread into the kernel page cache and Close
+	// releases the descriptor.
+	file *os.File
 
 	// Limit caps the bytes fetched over the network; 0 means defaultRangeLimit.
 	Limit int64
@@ -47,6 +53,9 @@ const (
 // OpenRange stats relPath and returns a reader over it. It fails when the server
 // does not advertise byte ranges, so callers can fall back to a plain read.
 func (c *Client) OpenRange(ctx context.Context, relPath string) (*RangedReader, error) {
+	if c.localRoot != "" {
+		return c.openRangeLocal(relPath)
+	}
 	clean, err := cleanRelPath(relPath)
 	if err != nil {
 		return nil, err
@@ -86,6 +95,9 @@ func (c *Client) OpenRange(ctx context.Context, relPath string) (*RangedReader, 
 func (r *RangedReader) Size() int64 { return r.size }
 
 func (r *RangedReader) ReadAt(p []byte, off int64) (int, error) {
+	if r.file != nil {
+		return r.file.ReadAt(p, off)
+	}
 	if off < 0 {
 		return 0, errors.New("storage: negative offset")
 	}
@@ -174,8 +186,14 @@ func (r *RangedReader) block(start int64) ([]byte, error) {
 	return body, nil
 }
 
-// Close releases the cached blocks. Nothing is held open on the remote side.
+// Close releases the cached blocks, or the file descriptor in local mode.
+// Nothing is held open on the remote side. The descriptor is kept, not cleared,
+// so a read after Close reports the closed file instead of falling through to
+// the network path.
 func (r *RangedReader) Close() error {
+	if r.file != nil {
+		return r.file.Close()
+	}
 	r.mu.Lock()
 	r.blocks = nil
 	r.order = nil

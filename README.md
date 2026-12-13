@@ -105,7 +105,12 @@ and no external assets.
   database, and also stream over sync.
 - **One process, one writer.** SQLite runs in WAL mode on a single connection;
   there is no horizontal scale-out and no external cache.
-- **WebDAV is required.** There is no local-disk storage backend.
+- **Two storage backends, one behaviour.** The media trees are served either
+  from a WebDAV host (`webdav_base_url`) or from a local directory
+  (`storage_path`) such as a USB or NFS mount on a small board. Set exactly one
+  of the two keys; both or neither fails startup with a message naming them. A
+  local deployment needs no `secrets_file`, and every route, scan and stream is
+  the same code path on either backend.
 - **Version pinning.** The server reports Immich 3.4.2. An app that targets a
   different API generation may call routes that do not exist here and get a
   `404`, or expect fields this server does not send.
@@ -122,7 +127,8 @@ and no external assets.
   `CGO_ENABLED=0`; `make build` covers the host you are on and
   `.github/workflows/release.yml` publishes one archive per target.
 - A WebDAV host with read/write access to the trees you configure, reachable
-  over HTTP or HTTPS with Basic auth.
+  over HTTP or HTTPS with Basic auth, or a local directory holding those trees
+  (`storage_path`, no credentials needed).
 - A writable data directory for `stainich.db`, thumbnails and avatars.
 
 ## Five-minute quick start

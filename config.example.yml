@@ -30,11 +30,22 @@ server_name: "Stainich"
 # --- Storage ------------------------------------------------------------
 # Holds the SQLite database, the thumbnail cache and avatars.
 data_dir: "/var/lib/stainich"
-# YAML with webdav_user, webdav_pass and optional internal_token.
+# YAML with webdav_user, webdav_pass and optional internal_token. Needed only
+# for a WebDAV host: a storage_path deployment has no credentials to read, so
+# leave this out there.
 secrets_file: "/etc/stainich/secrets.yml"
-# WebDAV root that exposes the media trees. Every prefix below is relative to
-# this URL.
+# Where the media trees live. Set exactly one of webdav_base_url and
+# storage_path; both or neither fails startup with a message naming the keys.
+#
+# 1. WebDAV host: every prefix below is relative to this URL.
 webdav_base_url: "https://storage.example.com"
+# 2. Local filesystem instead of a WebDAV host: an absolute path to the
+#    directory that holds the same trees, on a disk mounted into the host. The
+#    Raspberry Pi case is a USB or NFS mount; a sync job that fills a directory
+#    works the same way. The prefixes below then name directories under it.
+#    Reading and writing are plain filesystem calls, so a scan or a video
+#    thumbnail costs no HTTP request at all.
+# storage_path: "/mnt/photos"
 
 # --- Uploads and scanning -----------------------------------------------
 # WebDAV tree that phone uploads land in. Default: immich/library
