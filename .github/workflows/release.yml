@@ -1,0 +1,210 @@
+name: Release
+
+# Two entry points:
+#   * a `v*` tag builds, tests, packages and publishes a GitHub Release
+#   * workflow_dispatch runs the same build and leaves the archives as
+#     workflow artifacts, so a matrix change can be inspected without tagging.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -s -l cmd internal)"
+          if [ -n "$unformatted" ]; then
+            echo "gofmt needed for:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test
+        run: CGO_ENABLED=0 go test ./...
+
+      - name: go test (vthumb)
+        run: CGO_ENABLED=0 go test -tags vthumb ./...
+
+      - name: workers-test
+        run: python3 -m unittest discover -s workers -p 'test_*.py' -v
+
+  build:
+    name: "${{ matrix.slug }}${{ matrix.suffix }}"
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every entry is a target that was compiled locally with
+        # GOTOOLCHAIN=local CGO_ENABLED=0 before being added here. `suffix` is
+        # empty for the default build and "-vthumb" for the opt-in H.264
+        # decoder; `goarm` is only set for the 32-bit ARM targets.
+        include:
+          - { slug: linux-amd64, goos: linux, goarch: amd64, goarm: "", suffix: "", tags: "" }
+          - { slug: linux-amd64, goos: linux, goarch: amd64, goarm: "", suffix: "-vthumb", tags: "-tags vthumb" }
+          - { slug: linux-arm64, goos: linux, goarch: arm64, goarm: "", suffix: "", tags: "" }
+          - { slug: linux-arm64, goos: linux, goarch: arm64, goarm: "", suffix: "-vthumb", tags: "-tags vthumb" }
+          - { slug: linux-armv7, goos: linux, goarch: arm, goarm: "7", suffix: "", tags: "" }
+          - { slug: linux-armv7, goos: linux, goarch: arm, goarm: "7", suffix: "-vthumb", tags: "-tags vthumb" }
+          - { slug: linux-armv6, goos: linux, goarch: arm, goarm: "6", suffix: "", tags: "" }
+          - { slug: linux-armv6, goos: linux, goarch: arm, goarm: "6", suffix: "-vthumb", tags: "-tags vthumb" }
+          - { slug: linux-riscv64, goos: linux, goarch: riscv64, goarm: "", suffix: "", tags: "" }
+          - { slug: linux-riscv64, goos: linux, goarch: riscv64, goarm: "", suffix: "-vthumb", tags: "-tags vthumb" }
+          - { slug: darwin-arm64, goos: darwin, goarch: arm64, goarm: "", suffix: "", tags: "" }
+          - { slug: darwin-arm64, goos: darwin, goarch: arm64, goarm: "", suffix: "-vthumb", tags: "-tags vthumb" }
+          - { slug: darwin-amd64, goos: darwin, goarch: amd64, goarm: "", suffix: "", tags: "" }
+          - { slug: darwin-amd64, goos: darwin, goarch: amd64, goarm: "", suffix: "-vthumb", tags: "-tags vthumb" }
+          - { slug: freebsd-amd64, goos: freebsd, goarch: amd64, goarm: "", suffix: "", tags: "" }
+          - { slug: freebsd-amd64, goos: freebsd, goarch: amd64, goarm: "", suffix: "-vthumb", tags: "-tags vthumb" }
+          - { slug: windows-amd64, goos: windows, goarch: amd64, goarm: "", suffix: "", tags: "" }
+          - { slug: windows-amd64, goos: windows, goarch: amd64, goarm: "", suffix: "-vthumb", tags: "-tags vthumb" }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # A tag supplies the version; a manual run gets a commit-derived one so the
+      # binary never claims to be a release it is not.
+      - name: Resolve version
+        id: version
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=0.0.0-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+          export GOOS="${{ matrix.goos }}" GOARCH="${{ matrix.goarch }}"
+          if [ -n "${{ matrix.goarm }}" ]; then export GOARM="${{ matrix.goarm }}"; fi
+          binary=stainich
+          if [ "$GOOS" = windows ]; then binary=stainich.exe; fi
+          mkdir -p dist
+          go build ${{ matrix.tags }} -trimpath \
+            -ldflags="-s -w -X main.version=${{ steps.version.outputs.version }}" \
+            -o "dist/$binary" ./cmd/stainich
+
+      - name: Package archive
+        id: package
+        run: |
+          set -euo pipefail
+          version="${{ steps.version.outputs.version }}"
+          base="stainich-${version}-${{ matrix.slug }}${{ matrix.suffix }}"
+          binary=stainich
+          if [ "${{ matrix.goos }}" = windows ]; then binary=stainich.exe; fi
+          mkdir -p pkg
+          install -m 0755 "dist/$binary" "pkg/$binary"
+          install -m 0644 README.md LICENSE config.example.yml pkg/
+          if [ "${{ matrix.goos }}" = windows ]; then
+            ( cd pkg && zip -q -X "../${base}.zip" "$binary" README.md LICENSE config.example.yml )
+            echo "archive=${base}.zip" >> "$GITHUB_OUTPUT"
+          else
+            tar -czf "${base}.tar.gz" -C pkg --owner=0 --group=0 --numeric-owner \
+              "$binary" README.md LICENSE config.example.yml
+            echo "archive=${base}.tar.gz" >> "$GITHUB_OUTPUT"
+          fi
+          ls -l "${base}."*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: "${{ matrix.slug }}${{ matrix.suffix }}"
+          path: ${{ steps.package.outputs.archive }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # fetch-depth: 0 so `git describe` can find the previous tag for
+      # --notes-start-tag.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          read -r -d '' notes <<'EOF' || true
+          Static (`CGO_ENABLED=0`), stripped, `-trimpath` builds. Every archive
+          holds the `stainich` binary (or `stainich.exe`), `README.md`, `LICENSE`
+          and `config.example.yml`.
+
+          ## Standard vs `-vthumb`
+
+          * **standard** — the default build, no third-party video decoder.
+          * **`-vthumb`** — adds the opt-in H.264 video-thumbnail decoder
+            (`gen2brain/h264` + `gen2brain/demux`, about 0.7 MiB). It carries an
+            H.264 patent caveat, which is why it is a separate artifact.
+
+          ## Picking a target
+
+          | Host | Artifact |
+          | --- | --- |
+          | x86_64 PC, server, VPS | `linux-amd64` |
+          | Raspberry Pi 3/4/5, Oracle ARM (64-bit OS) | `linux-arm64` |
+          | Raspberry Pi 2/3/4, ARMv7 SBCs (32-bit OS) | `linux-armv7` |
+          | Raspberry Pi Zero, Pi 1 (ARMv6) | `linux-armv6` |
+          | RISC-V SBCs | `linux-riscv64` |
+          | macOS Apple Silicon / Intel | `darwin-arm64` / `darwin-amd64` |
+          | FreeBSD, TrueNAS | `freebsd-amd64` |
+          | Windows 64-bit | `windows-amd64` |
+
+          Verify a download with `sha256sum -c SHA256SUMS.txt`.
+          EOF
+
+          args=(--title "Stainich $TAG" --generate-notes --notes "$notes")
+          if previous="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null)"; then
+            args+=(--notes-start-tag "$previous")
+          fi
+          # A hyphen in the tag (v0.1.0-rc1) marks a prerelease.
+          case "$TAG" in
+            *-*) args+=(--prerelease) ;;
+          esac
+
+          gh release create "$TAG" \
+            dist/*.tar.gz dist/*.zip dist/SHA256SUMS.txt \
+            "${args[@]}"

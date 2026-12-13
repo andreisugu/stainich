@@ -114,8 +114,10 @@ and no external assets.
 ## Requirements
 
 - Go 1.25.0 or newer to build (the module declares `go 1.25.0`).
-- Linux `amd64` or `arm64` for the binaries built here; other targets should
-  work with `CGO_ENABLED=0`.
+- Linux `amd64`, `arm64`, `armv7`, `armv6` or `riscv64`, macOS `arm64` or
+  `amd64`, FreeBSD `amd64`, or Windows `amd64`. Every target builds with
+  `CGO_ENABLED=0`; `make build` covers the host you are on and
+  `.github/workflows/release.yml` publishes one archive per target.
 - A WebDAV host with read/write access to the trees you configure, reachable
   over HTTP or HTTPS with Basic auth.
 - A writable data directory for `stainich.db`, thumbnails and avatars.
@@ -248,6 +250,19 @@ All three figures are `go build -trimpath -ldflags="-s -w"` on Go 1.25.5. They
 were re-measured after the rename to Stainich and did not move: the one extra
 byte per module path in the symbol table fits in the section padding the linker
 already emits.
+
+**Multi-arch releases.** Pushing a `v*` tag runs
+`.github/workflows/release.yml`, which tests and then packages every target as
+`stainich-<version>-<os>-<arch>.tar.gz` (`.zip` on Windows) holding the binary,
+`README.md`, `LICENSE` and `config.example.yml`, and publishes them with
+`SHA256SUMS.txt`: `linux` `amd64`/`arm64`/`armv7`/`armv6`/`riscv64`, `darwin`
+`arm64`/`amd64`, `freebsd` `amd64` and `windows` `amd64`, each with a `-vthumb`
+variant. On a Raspberry Pi, choose `linux-armv6` for a Pi Zero or Pi 1,
+`linux-armv7` for a 32-bit Pi 2/3/4, and `linux-arm64` for a 64-bit Pi OS.
+Running the workflow manually builds the same matrix as workflow artifacts
+without publishing anything. One behavioural difference across targets:
+`/api/server/storage` reports real filesystem figures on Unix and zeros on
+Windows, which has no comparable `statfs`.
 
 **Memory.** The process sets `GOGC=50` and a 96 MiB soft Go memory limit at
 startup, so it does not need `GOMEMLIMIT` in the environment. With an empty

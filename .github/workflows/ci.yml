@@ -47,13 +47,21 @@ jobs:
       - name: workers-test
         run: python3 -m unittest discover -s workers -p 'test_*.py' -v
 
+  # Smoke guard for the architectures the release matrix ships. The six figure
+  # build costs minutes on a Pi and the release workflow covers the rest; this
+  # exists so a PR cannot merge with a build that only compiles on amd64.
   cross-build:
-    name: "Cross-build linux/${{ matrix.goarch }}"
+    name: "Cross-build ${{ matrix.slug }}"
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        goarch: [amd64, arm64]
+        include:
+          - { slug: linux-amd64, goos: linux, goarch: amd64, goarm: "" }
+          - { slug: linux-arm64, goos: linux, goarch: arm64, goarm: "" }
+          - { slug: linux-armv7, goos: linux, goarch: arm, goarm: "7" }
+          - { slug: darwin-arm64, goos: darwin, goarch: arm64, goarm: "" }
+          - { slug: windows-amd64, goos: windows, goarch: amd64, goarm: "" }
     steps:
       - uses: actions/checkout@v4
 
@@ -64,7 +72,12 @@ jobs:
 
       - name: go build
         env:
-          GOOS: linux
-          GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
-        run: go build -trimpath -ldflags="-s -w" -o "stainich-linux-${GOARCH}" ./cmd/stainich
+        run: |
+          set -euo pipefail
+          export GOOS="${{ matrix.goos }}" GOARCH="${{ matrix.goarch }}"
+          if [ -n "${{ matrix.goarm }}" ]; then export GOARM="${{ matrix.goarm }}"; fi
+          binary=stainich
+          if [ "$GOOS" = windows ]; then binary=stainich.exe; fi
+          go build -trimpath -ldflags="-s -w" -o "dist/$binary" ./cmd/stainich
+          ls -l "dist/$binary"

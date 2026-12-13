@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"os"
 	"runtime"
-	"syscall"
 	"time"
 
 	"github.com/andreisugu/stainich/internal/config"
@@ -144,16 +143,7 @@ func (h *Handler) handleServerStorage(w http.ResponseWriter, r *http.Request) {
 	if h.cfg != nil && h.cfg.DataDir != "" {
 		dir = h.cfg.DataDir
 	}
-	var total, used, available uint64
-	var stat syscall.Statfs_t
-	if err := syscall.Statfs(dir, &stat); err == nil {
-		total = stat.Blocks * uint64(stat.Bsize)
-		available = stat.Bavail * uint64(stat.Bsize)
-		free := stat.Bfree * uint64(stat.Bsize)
-		if free <= total {
-			used = total - free
-		}
-	}
+	total, used, available := diskUsage(dir)
 	percent := 0.0
 	if total > 0 {
 		percent = float64(used) / float64(total) * 100
