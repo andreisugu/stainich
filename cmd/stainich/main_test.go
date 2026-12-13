@@ -10,12 +10,12 @@ import (
 	"time"
 )
 
-// TestShutdownCancelsInFlightRequests pins the BaseContext wiring. On the freeVM
-// host stainich logged "graceful shutdown: context deadline exceeded" whenever a
-// client sat on an open Socket.IO long-poll or sync stream: the handler waited
-// on a request context nothing ever cancelled, so Shutdown burned its whole 20s
-// deadline. With BaseContext the process context cancels in-flight requests and
-// Shutdown returns as soon as the handlers do.
+// TestShutdownCancelsInFlightRequests pins the BaseContext wiring. On the
+// deployment host stainich logged "graceful shutdown: context deadline
+// exceeded" whenever a client sat on an open Socket.IO long-poll or sync
+// stream: the handler waited on a request context nothing ever cancelled, so
+// Shutdown burned its whole 20s deadline. With BaseContext the process context
+// cancels in-flight requests and Shutdown returns as soon as the handlers do.
 func TestShutdownCancelsInFlightRequests(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

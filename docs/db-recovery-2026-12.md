@@ -143,7 +143,7 @@ from the salvage included 75,327 whose result JSON duplicated a table that
 already held it, and pruning them is part of the reclaim recorded in
 [`performance-and-security-audit.md`](performance-and-security-audit.md).
 
-### In systemd on `freeVM`
+### In systemd
 
 Drop-ins rather than unit rewrites, applied to `stainich-clip-index`,
 `stainich-backup` and `stainich-face-redetect`:

@@ -2,9 +2,10 @@ package store
 
 // WAL durability and size bounds.
 //
-// The freeVM host mounts its root filesystem with ext4 commit=30, so a commit
-// that returns before the journal hits the disk can be lost on a power cut, and
-// a WAL that is never truncated reaches hundreds of megabytes of stale frames.
+// The deployment host mounts its root filesystem with ext4 commit=30, so a
+// commit that returns before the journal hits the disk can be lost on a power
+// cut, and a WAL that is never truncated reaches hundreds of megabytes of
+// stale frames.
 // These tests pin the pragmas that fix both and the truncating checkpoint that
 // Close runs.
 
