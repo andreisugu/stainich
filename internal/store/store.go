@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -34,6 +35,36 @@ import (
 
 // monthCountsMarker records that asset_month_counts matches the assets table.
 const monthCountsMarker = "asset_month_counts_v1"
+
+// ftsRowidMarker records that assets_fts is keyed by assets.rowid, the layout
+// every reindex and delete relies on. A database written before that is realigned
+// once, on open.
+const ftsRowidMarker = "assets_fts_rowid_v1"
+
+// ftsRebuildSQL refills the search index from the asset tables in one pass.
+//
+// It fills the rowid explicitly: assets_fts.asset_id is UNINDEXED, so nothing can
+// look a row up by asset, while FTS5 does index rowid. Every column the index is
+// meant to hold is here, including the EXIF profile description and the OCR text
+// — a rebuild that dropped a column lost that text from search silently.
+const ftsRebuildSQL = `INSERT INTO assets_fts (rowid, asset_id, text)
+	SELECT a.rowid, a.id, trim(
+		COALESCE(a.original_file_name,'') || ' ' ||
+		COALESCE(a.original_mime_type,'') || ' ' ||
+		COALESCE(a.type,'') || ' ' ||
+		COALESCE(e.description,'') || ' ' ||
+		COALESCE(e.city,'') || ' ' ||
+		COALESCE(e.state,'') || ' ' ||
+		COALESCE(e.country,'') || ' ' ||
+		COALESCE(e.make,'') || ' ' ||
+		COALESCE(e.model,'') || ' ' ||
+		COALESCE(e.lens_model,'') || ' ' ||
+		COALESCE(e.profile_description,'') || ' ' ||
+		COALESCE(oc.text,'')
+	)
+	FROM assets a
+	LEFT JOIN asset_exif e ON e.asset_id = a.id
+	LEFT JOIN asset_ocr oc ON oc.asset_id = a.id`
 
 // readPoolSize bounds the reader connections that share the WAL with the single
 // writer. The mobile client keeps a long sync stream open while it renders
@@ -67,6 +98,10 @@ type Store struct {
 	rdb        *sql.DB          // bounded read pool; == db for in-memory databases
 	path       string
 	bulkImport bool
+	// jobMu guards jobWaiters, the per-job notification channels WaitJobResult
+	// blocks on instead of re-reading the row every 50ms.
+	jobMu      sync.Mutex
+	jobWaiters map[string]map[chan struct{}]struct{}
 }
 
 // Path returns the database path this store was opened with. Tests use it to
@@ -136,26 +171,55 @@ func (s *Store) FinalizeImport() error {
 	// Rebuild FTS5 index in one pass.
 	tx, err := s.db.Begin()
 	if err == nil {
-		_, _ = tx.Exec(`DELETE FROM assets_fts`)
-		_, _ = tx.Exec(`INSERT INTO assets_fts (asset_id, text)
-			SELECT a.id, trim(
-				COALESCE(a.original_file_name,'') || ' ' ||
-				COALESCE(a.original_mime_type,'') || ' ' ||
-				COALESCE(a.type,'') || ' ' ||
-				COALESCE(e.description,'') || ' ' ||
-				COALESCE(e.city,'') || ' ' ||
-				COALESCE(e.state,'') || ' ' ||
-				COALESCE(e.country,'') || ' ' ||
-				COALESCE(e.make,'') || ' ' ||
-				COALESCE(e.model,'') || ' ' ||
-				COALESCE(e.lens_model,'') || ' ' ||
-				COALESCE(oc.text,'')
-			)
-			FROM assets a LEFT JOIN asset_exif e ON e.asset_id = a.id
-			LEFT JOIN asset_ocr oc ON oc.asset_id = a.id`)
+		_, delErr := tx.Exec(`DELETE FROM assets_fts`)
+		_, insErr := tx.Exec(ftsRebuildSQL)
+		// The marker is only true if the rebuild actually happened: claiming it
+		// after a failed insert would leave the index keyed the old way for good.
+		if delErr == nil && insErr == nil {
+			_, _ = tx.Exec(`INSERT INTO meta("key", value) VALUES(?, '1')
+				ON CONFLICT("key") DO UPDATE SET value = excluded.value`, ftsRowidMarker)
+		}
 		_ = tx.Commit()
 	}
 	return s.SetForeignKeys(true)
+}
+
+// backfillFTSRowids realigns assets_fts with assets.rowid once, on the migration
+// that follows this change.
+//
+// assets_fts.asset_id is UNINDEXED, so "DELETE FROM assets_fts WHERE asset_id = ?"
+// has nothing to search on and FTS5 walks the whole content table — 221,314 rows
+// and about half a second, held under the single writer, for one asset's reindex.
+// FTS5 does index rowid, so the index is keyed by the asset's own rowid and each
+// reindex and hard delete becomes a point lookup.
+func (s *Store) backfillFTSRowids() error {
+	var marker string
+	err := s.db.QueryRow(`SELECT value FROM meta WHERE "key" = ?`, ftsRowidMarker).Scan(&marker)
+	if err == nil && marker == "1" {
+		return nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("store: fts rowid marker: %w", err)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("store: fts rowid backfill: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM assets_fts`); err != nil {
+		return fmt.Errorf("store: fts rowid backfill: %w", err)
+	}
+	if _, err := tx.Exec(ftsRebuildSQL); err != nil {
+		return fmt.Errorf("store: fts rowid backfill: %w", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO meta("key", value) VALUES(?, '1')
+		ON CONFLICT("key") DO UPDATE SET value = excluded.value`, ftsRowidMarker); err != nil {
+		return fmt.Errorf("store: fts rowid marker: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: fts rowid backfill: %w", err)
+	}
+	return nil
 }
 
 // Open opens (creating if needed) the SQLite database at dbPath, applies the
@@ -189,7 +253,8 @@ func Open(dbPath string) (*Store, error) {
 	s := &Store{db: db, path: dbPath, clipMat: &clipMatrixState{
 		matrices: map[string]*clipMatrix{},
 		disabled: map[string]string{},
-	}, centroids: &centroidCache{owners: map[string]*centroidSet{}}}
+	}, centroids: &centroidCache{owners: map[string]*centroidSet{}},
+		jobWaiters: map[string]map[chan struct{}]struct{}{}}
 	if err := s.applyPragmas(); err != nil {
 		db.Close()
 		return nil, err
@@ -506,6 +571,9 @@ var schemaStatements = []string{
 		update_id     TEXT NOT NULL
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_people_owner ON people(owner_id)`,
+	// The people list pages in SQL now: the filter and the sort order are both
+	// (owner, hidden, name, id), so one index serves the count and the page.
+	`CREATE INDEX IF NOT EXISTS idx_people_owner_hidden_name ON people(owner_id, is_hidden, name, id)`,
 	`CREATE INDEX IF NOT EXISTS idx_people_update ON people(update_id)`,
 	`CREATE TABLE IF NOT EXISTS asset_faces (
 		id              TEXT PRIMARY KEY,
@@ -877,7 +945,10 @@ func (s *Store) migrate() error {
 	if err := s.ensureColumn("jobs", "lease_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
-	return s.backfillMonthCounts()
+	if err := s.backfillMonthCounts(); err != nil {
+		return err
+	}
+	return s.backfillFTSRowids()
 }
 
 // ensureColumn adds column to table when it is missing (SQLite has no
@@ -1036,6 +1107,11 @@ func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
+	// Nothing this store handed out may outlive it: the cache mappings go back to
+	// the kernel and every goroutine blocked in WaitJobResult is woken before the
+	// connections close under them.
+	s.closeClipMatrices()
+	s.closeJobWaiters()
 	if s.rdb != nil && s.rdb != s.db {
 		_ = s.rdb.Close()
 	}

@@ -186,6 +186,10 @@ func (s *Store) BuildClipIndex(buckets int, progress func(format string, args ..
 	if err := withBusyRetry(func() error { return s.saveClipIndexState(state) }, progress); err != nil {
 		return ClipIndexState{}, err
 	}
+	// The vectors and ids the resident matrix and its cache file were built from
+	// are gone, so the next search has to start from the new index. Dropped after
+	// the state write: a rebuild that never landed leaves the old matrix valid.
+	s.invalidateClipMatrices()
 	progress("indexed %d vectors into %d buckets", indexed, len(centroids))
 	return state, nil
 }

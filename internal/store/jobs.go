@@ -293,6 +293,9 @@ func (s *Store) CompleteJob(id, workerID, claimToken, result string) error {
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store: complete job: %w", err)
 	}
+	// After the commit, never before: a waiter that wakes up has to find the row
+	// it was told about.
+	s.signalJob(id)
 	s.publishCentroids(faceBatch)
 	// The search index is rebuilt after the commit: reindexAsset takes its own
 	// transaction and must not run on the connection this one just released.
@@ -395,6 +398,9 @@ func (s *Store) FailJob(id, workerID, claimToken, message string) error {
 		return fmt.Errorf("store: fail job: %w", err)
 	}
 	if n, _ := res.RowsAffected(); n > 0 {
+		// Woken here too: the row moved (to 'failed', or back to 'queued' for a
+		// retry), and a waiter has to look rather than sleep on the old status.
+		s.signalJob(id)
 		return nil
 	}
 	var status, leaseID string
@@ -406,6 +412,65 @@ func (s *Store) FailJob(id, workerID, claimToken, message string) error {
 		return nil
 	}
 	return ErrClaimLost
+}
+
+// signalJob wakes everyone waiting on one job. It runs after a status change
+// commits, and it never blocks: each waiter has a one-slot channel and looks at
+// the row itself, so a wakeup that arrives while nobody is looking is dropped.
+func (s *Store) signalJob(id string) {
+	s.jobMu.Lock()
+	for ch := range s.jobWaiters[id] {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	s.jobMu.Unlock()
+}
+
+// subscribeJob registers a wakeup channel for one job and returns it with the
+// unsubscribe to run when the wait ends. Subscribing before the caller reads the
+// row is what closes the race: a completion that lands between the read and the
+// block lands on this channel, so the wait cannot miss it.
+func (s *Store) subscribeJob(id string) (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	s.jobMu.Lock()
+	if s.jobWaiters == nil {
+		s.jobWaiters = map[string]map[chan struct{}]struct{}{}
+	}
+	waiters := s.jobWaiters[id]
+	if waiters == nil {
+		waiters = make(map[chan struct{}]struct{}, 1)
+		s.jobWaiters[id] = waiters
+	}
+	waiters[ch] = struct{}{}
+	s.jobMu.Unlock()
+	return ch, func() {
+		s.jobMu.Lock()
+		if pending := s.jobWaiters[id]; pending != nil {
+			delete(pending, ch)
+			if len(pending) == 0 {
+				delete(s.jobWaiters, id)
+			}
+		}
+		s.jobMu.Unlock()
+	}
+}
+
+// closeJobWaiters wakes every blocked WaitJobResult so a closing store does not
+// leave goroutines parked on a job whose row it can no longer read.
+func (s *Store) closeJobWaiters() {
+	s.jobMu.Lock()
+	for id, waiters := range s.jobWaiters {
+		for ch := range waiters {
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
+		}
+		delete(s.jobWaiters, id)
+	}
+	s.jobMu.Unlock()
 }
 
 // RenewJobLeases keeps a worker's claimed jobs alive and returns the ids it

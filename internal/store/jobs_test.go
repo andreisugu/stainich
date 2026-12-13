@@ -403,3 +403,223 @@ func TestCompleteJobStoresOnlyResultsNobodyElseHas(t *testing.T) {
 		t.Fatalf("WaitJobResult = %q, %v; want the stored embedding", got, ok)
 	}
 }
+
+// waitForJobResult runs one WaitJobResult in the background and hands back its
+// outcome, so a test can assert how fast it came back and what it saw.
+type jobWaitOutcome struct {
+	result  string
+	ok      bool
+	elapsed time.Duration
+}
+
+func waitForJobResult(s *Store, jobID string, deadline time.Duration) chan jobWaitOutcome {
+	out := make(chan jobWaitOutcome, 1)
+	start := time.Now()
+	go func() {
+		result, ok := s.WaitJobResult(jobID, deadline)
+		out <- jobWaitOutcome{result: result, ok: ok, elapsed: time.Since(start)}
+	}()
+	return out
+}
+
+// claimTextJob queues and claims one clip-text job, which is the job type whose
+// result a waiter actually reads.
+func claimTextJob(t *testing.T, s *Store, query string) string {
+	t.Helper()
+	jobID, err := s.EnqueueTextQuery(query)
+	if err != nil {
+		t.Fatalf("enqueue text query: %v", err)
+	}
+	claimed, err := s.ClaimJobs("worker-a", []string{"clip-text"}, 10, 60)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("claim: %v (%d jobs)", err, len(claimed))
+	}
+	if claimed[0].ID != jobID {
+		t.Fatalf("claimed job %q, want %q", claimed[0].ID, jobID)
+	}
+	return jobID
+}
+
+// TestWaitJobResultWakesOnComplete: the waiter is notified when the job lands,
+// not when the next poll tick happens. A poll-based wait cannot answer in under
+// its 50ms interval, so both the elapsed time and the statement count say which
+// implementation is running.
+func TestWaitJobResultWakesOnComplete(t *testing.T) {
+	queries := installQueryCounter(t)
+	s := newTestStore(t)
+	defer s.Close()
+	jobID := claimTextJob(t, s, "red bicycle")
+	var claimToken string
+	if err := s.reader().QueryRow(`SELECT lease_id FROM jobs WHERE id = ?`, jobID).Scan(&claimToken); err != nil {
+		t.Fatalf("read claim token: %v", err)
+	}
+
+	result := `{"embedding":[0.25,-0.5,0.75]}`
+	queries.reset()
+	waiting := waitForJobResult(s, jobID, 2*time.Second)
+	// Long enough that the waiter is definitely blocked, far shorter than the
+	// poll interval the old implementation slept for.
+	time.Sleep(2 * time.Millisecond)
+	if err := s.CompleteJob(jobID, "worker-a", claimToken, result); err != nil {
+		t.Fatalf("complete job: %v", err)
+	}
+
+	select {
+	case got := <-waiting:
+		if !got.ok {
+			t.Fatalf("the wait reported no result")
+		}
+		if got.result != result {
+			t.Fatalf("the wait returned %q, want the stored result", got.result)
+		}
+		if got.elapsed >= 50*time.Millisecond {
+			t.Fatalf("the wait took %v: it is still polling instead of waking", got.elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("the waiter never woke")
+	}
+	// One read before blocking, one after the signal. Not a poll loop.
+	if n := queries.count("SELECT status, result FROM jobs"); n > 2 {
+		t.Fatalf("the wait read the job row %d times, want at most 2", n)
+	}
+	// The subscription is gone with the wait.
+	if len(s.jobWaiters) != 0 {
+		t.Fatalf("%d waiters left registered after the wait returned", len(s.jobWaiters))
+	}
+}
+
+// TestWaitJobResultReturnsEarlyOnFail: a failed job cannot produce a result, so
+// the wait stops as soon as it is told, rather than sleeping out its deadline.
+func TestWaitJobResultReturnsEarlyOnFail(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+	jobID := claimTextJob(t, s, "green bridge")
+	var claimToken string
+	if err := s.reader().QueryRow(`SELECT lease_id FROM jobs WHERE id = ?`, jobID).Scan(&claimToken); err != nil {
+		t.Fatalf("read claim token: %v", err)
+	}
+	// After five attempts a failure is terminal; before that the job requeues.
+	if _, err := s.db.Exec(`UPDATE jobs SET attempts = 5 WHERE id = ?`, jobID); err != nil {
+		t.Fatalf("raise attempts: %v", err)
+	}
+
+	waiting := waitForJobResult(s, jobID, 5*time.Second)
+	time.Sleep(2 * time.Millisecond)
+	if err := s.FailJob(jobID, "worker-a", claimToken, "worker said no"); err != nil {
+		t.Fatalf("fail job: %v", err)
+	}
+
+	select {
+	case got := <-waiting:
+		if got.ok || got.result != "" {
+			t.Fatalf("a failed job returned a result: (%q, %v)", got.result, got.ok)
+		}
+		if got.elapsed >= 50*time.Millisecond {
+			t.Fatalf("the wait took %v to notice the failure", got.elapsed)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the waiter never woke after the job failed")
+	}
+	if len(s.jobWaiters) != 0 {
+		t.Fatalf("%d waiters left registered after the wait returned", len(s.jobWaiters))
+	}
+}
+
+// TestWaitJobResultTimesOutWithoutSpinning: a job nobody completes makes the wait
+// sit on its deadline. Exactly one statement for the whole wait is what proves it
+// is not re-reading the row.
+func TestWaitJobResultTimesOutWithoutSpinning(t *testing.T) {
+	queries := installQueryCounter(t)
+	s := newTestStore(t)
+	defer s.Close()
+	jobID, err := s.EnqueueTextQuery("nobody answers this")
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	queries.reset()
+	const deadline = 120 * time.Millisecond
+	start := time.Now()
+	result, ok := s.WaitJobResult(jobID, deadline)
+	elapsed := time.Since(start)
+	if ok || result != "" {
+		t.Fatalf("a pending job returned a result: (%q, %v)", result, ok)
+	}
+	if elapsed < deadline/2 {
+		t.Fatalf("the wait returned after %v, before its %v deadline", elapsed, deadline)
+	}
+	if n := queries.count("SELECT status, result FROM jobs"); n != 1 {
+		t.Fatalf("the wait read the job row %d times, want exactly 1", n)
+	}
+	if len(s.jobWaiters) != 0 {
+		t.Fatalf("%d waiters left registered after the timeout", len(s.jobWaiters))
+	}
+}
+
+// TestWaitJobResultOnFinishedJob: a job that is already done answers on the first
+// read, and a job that does not exist answers without waiting for the deadline.
+func TestWaitJobResultOnFinishedJob(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+	jobID := claimTextJob(t, s, "already done")
+	var claimToken string
+	if err := s.reader().QueryRow(`SELECT lease_id FROM jobs WHERE id = ?`, jobID).Scan(&claimToken); err != nil {
+		t.Fatalf("read claim token: %v", err)
+	}
+	result := `{"embedding":[1,0]}`
+	if err := s.CompleteJob(jobID, "worker-a", claimToken, result); err != nil {
+		t.Fatalf("complete job: %v", err)
+	}
+	start := time.Now()
+	got, ok := s.WaitJobResult(jobID, time.Second)
+	if !ok || got != result {
+		t.Fatalf("finished job returned (%q, %v)", got, ok)
+	}
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("a finished job took %v to answer", elapsed)
+	}
+
+	// A job that never existed keeps its old semantics: it stays pending until
+	// the deadline rather than reporting a failure that is not there.
+	start = time.Now()
+	if _, ok := s.WaitJobResult(NewUUIDv4(), 30*time.Millisecond); ok {
+		t.Fatalf("an unknown job reported a result")
+	}
+	if elapsed := time.Since(start); elapsed < 20*time.Millisecond {
+		t.Fatalf("an unknown job gave up after %v, want it to wait out the deadline", elapsed)
+	}
+}
+
+// TestWaitJobResultTwoWaiters: several goroutines can wait on one job, and one
+// completion wakes all of them.
+func TestWaitJobResultTwoWaiters(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+	jobID := claimTextJob(t, s, "shared job")
+	var claimToken string
+	if err := s.reader().QueryRow(`SELECT lease_id FROM jobs WHERE id = ?`, jobID).Scan(&claimToken); err != nil {
+		t.Fatalf("read claim token: %v", err)
+	}
+	result := `{"embedding":[0.5,0.5]}`
+	first := waitForJobResult(s, jobID, 2*time.Second)
+	second := waitForJobResult(s, jobID, 2*time.Second)
+	time.Sleep(5 * time.Millisecond)
+	if err := s.CompleteJob(jobID, "worker-a", claimToken, result); err != nil {
+		t.Fatalf("complete job: %v", err)
+	}
+	for i, waiting := range []chan jobWaitOutcome{first, second} {
+		select {
+		case got := <-waiting:
+			if !got.ok || got.result != result {
+				t.Fatalf("waiter %d got (%q, %v)", i, got.result, got.ok)
+			}
+			if got.elapsed >= 50*time.Millisecond {
+				t.Fatalf("waiter %d took %v", i, got.elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("waiter %d never woke", i)
+		}
+	}
+	if len(s.jobWaiters) != 0 {
+		t.Fatalf("%d waiters left registered", len(s.jobWaiters))
+	}
+}

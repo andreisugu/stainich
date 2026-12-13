@@ -481,7 +481,18 @@ func (s *Store) reindexAsset(assetID string) error {
 		return fmt.Errorf("store: reindex asset: %w", err)
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM assets_fts WHERE asset_id = ?`, assetID); err != nil {
+	// The index is keyed by the asset's own rowid (see backfillFTSRowids). Looking
+	// the row up by asset_id instead would scan every FTS row — the column is
+	// UNINDEXED — so this lookup is what keeps a reindex a point operation.
+	var rowid int64
+	err = tx.QueryRow(`SELECT rowid FROM assets WHERE id = ?`, assetID).Scan(&rowid)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("store: reindex asset: %w", err)
+	}
+	if _, err := tx.Exec(`DELETE FROM assets_fts WHERE rowid = ?`, rowid); err != nil {
 		return fmt.Errorf("store: reindex asset: %w", err)
 	}
 	text := ftsText(a, a.Exif)
@@ -491,8 +502,8 @@ func (s *Store) reindexAsset(assetID string) error {
 			text += " " + ocr
 		}
 	}
-	if _, err := tx.Exec(`INSERT INTO assets_fts(asset_id, text) VALUES(?, ?)`,
-		assetID, text); err != nil {
+	if _, err := tx.Exec(`INSERT INTO assets_fts(rowid, asset_id, text) VALUES(?, ?, ?)`,
+		rowid, assetID, text); err != nil {
 		return fmt.Errorf("store: reindex asset: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -1013,8 +1024,8 @@ func (s *Store) UpdateAssetFields(ownerID, id string, isFav *bool, visibility *s
 		return s.GetAsset(id)
 	}
 	// FTS text covers description and EXIF text fields only. Visibility,
-	// favorite, GPS, rating and date edits must not trigger an FTS reindex:
-	// assets_fts.asset_id is UNINDEXED, so each reindex scans 221k rows (~0.5s).
+	// favorite, GPS, rating and date edits have nothing to add to the index, so
+	// they skip the reindex entirely rather than rewrite an unchanged row.
 	if desc != nil {
 		if err := s.reindexAsset(id); err != nil {
 			return nil, err
@@ -1177,7 +1188,11 @@ func (s *Store) HardDeleteAssets(ownerID string, ids []string) ([]string, error)
 			`DELETE FROM shared_link_assets WHERE asset_id IN (` + in + `)`,
 			`DELETE FROM asset_faces WHERE asset_id IN (` + in + `)`,
 			`DELETE FROM asset_exif WHERE asset_id IN (` + in + `)`,
-			`DELETE FROM assets_fts WHERE asset_id IN (` + in + `)`,
+			// By rowid, and before the assets rows go: the index is keyed by the
+			// asset's rowid, and an asset_id match on an UNINDEXED column would
+			// scan the whole content table for each chunk.
+			`DELETE FROM assets_fts WHERE rowid IN
+				(SELECT rowid FROM assets WHERE id IN (` + in + `))`,
 			`DELETE FROM assets WHERE id IN (` + in + `)`,
 		} {
 			if _, err := tx.Exec(stmt, args...); err != nil {

@@ -199,6 +199,112 @@ func (s *Store) ListPeople(ownerID string, withHidden bool) ([]Person, error) {
 	return people, nil
 }
 
+// PeopleFilter is the people list as the API exposes it: the same filters
+// handleListPeople used to apply in Go, plus the page it asked for.
+type PeopleFilter struct {
+	WithHidden bool
+	IsFavorite *bool
+	IsHidden   *bool
+	Name       string
+	Page       int
+	Size       int
+}
+
+// PeoplePage is one page of people plus the totals the list header shows. The
+// counts describe everything the filter matched, not just this page.
+type PeoplePage struct {
+	People      []Person
+	Visible     int
+	Hidden      int
+	HasNextPage bool
+}
+
+// ListPeoplePage returns one page of an owner's people and the visible/hidden
+// totals of the filtered set.
+//
+// The filtering, the ordering, the counts and the slice all happen in SQL. The
+// handler used to read every person, filter them into a new slice and slice that:
+// on a large library that is thousands of rows allocated and thrown away per
+// request, for a page of at most a thousand.
+//
+// Semantics match handleListPeople exactly: withHidden=false still hides hidden
+// people even when IsHidden asks for them, and the name match is a case-insensitive
+// substring. instr() rather than LIKE because a name is data: a person called
+// "100% cotton" must not match the pattern any percent searches for.
+func (s *Store) ListPeoplePage(ownerID string, f PeopleFilter) (PeoplePage, error) {
+	where := "p.owner_id = ?"
+	args := []any{ownerID}
+	if !f.WithHidden {
+		where += " AND p.is_hidden = 0"
+	}
+	if f.IsFavorite != nil {
+		where += " AND p.is_favorite = ?"
+		args = append(args, b2i(*f.IsFavorite))
+	}
+	if f.IsHidden != nil {
+		where += " AND p.is_hidden = ?"
+		args = append(args, b2i(*f.IsHidden))
+	}
+	// lower() is ASCII-only without ICU, which is the one place this filter is
+	// narrower than the strings.ToLower it replaces: a name that is not ASCII
+	// case-folds only where SQLite folds it.
+	if name := strings.ToLower(strings.TrimSpace(f.Name)); name != "" {
+		where += " AND instr(lower(p.name), ?) > 0"
+		args = append(args, name)
+	}
+
+	var page PeoplePage
+	if err := s.reader().QueryRow(`SELECT
+			COALESCE(SUM(CASE WHEN p.is_hidden = 0 THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN p.is_hidden <> 0 THEN 1 ELSE 0 END), 0)
+		FROM people p WHERE `+where, args...).Scan(&page.Visible, &page.Hidden); err != nil {
+		return PeoplePage{}, fmt.Errorf("store: count people: %w", err)
+	}
+
+	size := f.Size
+	if size <= 0 {
+		size = 500
+	}
+	if size > 1000 {
+		size = 1000
+	}
+	number := f.Page
+	if number < 1 {
+		number = 1
+	}
+	offset := (number - 1) * size
+
+	pageArgs := make([]any, 0, len(args)+2)
+	pageArgs = append(pageArgs, args...)
+	pageArgs = append(pageArgs, size, offset)
+	rows, err := s.reader().Query(`SELECT `+personSelectColumns+` FROM people p
+		WHERE `+where+` ORDER BY (p.name = '') ASC, p.name ASC, p.id ASC
+		LIMIT ? OFFSET ?`, pageArgs...)
+	if err != nil {
+		return PeoplePage{}, fmt.Errorf("store: list people page: %w", err)
+	}
+	// A page hint of 16, not size: the point of paging in SQL is not to allocate
+	// a thousand Person structs for the pages that hold two.
+	page.People = make([]Person, 0, 16)
+	for rows.Next() {
+		p, err := scanPerson(rows)
+		if err != nil {
+			rows.Close()
+			return PeoplePage{}, fmt.Errorf("store: list people page: %w", err)
+		}
+		page.People = append(page.People, *p)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return PeoplePage{}, fmt.Errorf("store: list people page: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return PeoplePage{}, fmt.Errorf("store: list people page: %w", err)
+	}
+	page.HasNextPage = offset+len(page.People) < page.Visible+page.Hidden
+	return page, nil
+}
+
 // GetPerson loads one person.
 func (s *Store) GetPerson(ownerID, id string) (*Person, error) {
 	row := s.reader().QueryRow(`SELECT `+personSelectColumns+` FROM people p

@@ -594,21 +594,42 @@ func (s *Store) EnqueueTextQuery(query string) (string, error) {
 	return jobID, nil
 }
 
-// WaitJobResult polls a job until it is done or the deadline passes, returning
-// the stored result. A false second value means "still pending".
+// WaitJobResult waits for a job to finish and returns its stored result. A false
+// second value means "not done": either the job failed, the deadline passed, or
+// the store closed under the wait.
+//
+// It blocks on the job's own channel rather than re-reading the row every 50ms.
+// The subscription is taken before the first read, so a completion that lands in
+// between is still delivered; every wakeup re-reads the status, because the
+// channel only says "something moved".
 func (s *Store) WaitJobResult(jobID string, deadline time.Duration) (string, bool) {
-	until := time.Now().Add(deadline)
+	if deadline < 0 {
+		deadline = 0
+	}
+	ch, unsubscribe := s.subscribeJob(jobID)
+	defer unsubscribe()
+	timer := time.NewTimer(deadline)
+	defer timer.Stop()
 	for {
 		var status, result string
 		err := s.reader().QueryRow(`SELECT status, result FROM jobs WHERE id = ?`, jobID).
 			Scan(&status, &result)
-		if err == nil && status == "done" {
+		switch {
+		case err == nil && status == "done":
 			return result, true
-		}
-		if time.Now().After(until) {
+		case err == nil && status == "failed":
+			return "", false
+		case err != nil && !errors.Is(err, sql.ErrNoRows):
+			// The job cannot be observed any more (the store is closing): stop
+			// rather than sleep out a deadline nothing will shorten.
 			return "", false
 		}
-		time.Sleep(50 * time.Millisecond)
+		select {
+		case <-ch:
+			// Woken by CompleteJob or FailJob: read the row again.
+		case <-timer.C:
+			return "", false
+		}
 	}
 }
 
