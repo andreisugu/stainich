@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/andreisugu/stainich/internal/config"
 	"github.com/andreisugu/stainich/internal/geodata"
 )
 
@@ -107,17 +108,23 @@ func runGeodataBackfill(args []string) error {
 	dryRun := fs.Bool("dry-run", false, "report the rows that would be named without writing")
 	fs.Parse(args)
 
-	cfg, _, err := loadConfig(*configPath, "")
-	if err != nil {
-		return err
-	}
 	dir, err := resolveDataDir(*dataDir, *configPath)
 	if err != nil {
 		return err
 	}
-	// The openStore helper reads cfg.DataDir, and DBPath keeps a pre-rename
-	// database working, so the flag is applied to the config rather than used
-	// to build a path of its own.
+	cfg, _, err := loadConfig(*configPath, "")
+	if err != nil {
+		if strings.TrimSpace(*dataDir) == "" {
+			return err
+		}
+		// An explicit --data-dir is enough: the config is read for its data_dir
+		// and its storage settings, neither of which a backfill needs, so an
+		// unreadable config must not block a run on a directory given by hand.
+		cfg = &config.Config{DataDir: dir}
+	}
+	// openStore reads cfg.DataDir, and DBPath keeps a pre-rename database
+	// working, so the flag is applied to the config rather than used to build a
+	// path of its own.
 	cfg.DataDir = dir
 	geo, err := openGeodata(dir)
 	if err != nil {
