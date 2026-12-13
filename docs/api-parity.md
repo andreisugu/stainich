@@ -123,9 +123,20 @@ touching storage. `archive/zip` costs 53,248 bytes of binary (14,303,416 ->
 Who this is for: the browser, not the phone. The v3.4.2 Flutter app's
 `download.service.dart` is 181 lines of per-asset `getAssetMedia` and never calls
 `/download/archive`, so what closed here is the web client's selection download,
-which asks `/download/info` for the size and then for the zip. The `key`/`slug`
-query pair a shared link would send is not honoured — this route wants the
-account key — so shared-link zips are still unbuilt. `edited` is accepted and
+which asks `/download/info` for the size and then for the zip. Both routes take a
+shared link as well as an account: `?key=` or `x-immich-share-key` authenticates
+the link, and `allowDownload`, the expiry and the link password are enforced
+exactly as `/assets/{id}/original` enforces them, so a link with downloads
+switched off answers 403 and one that has expired or is missing its password
+answers 401. The answer is then scoped to the link rather than to the account:
+an `INDIVIDUAL` link is limited to its own asset ids, an `ALBUM` link to one
+album read, and locked-folder and trashed assets are dropped in both cases. An
+`albumId` the link does not carry is refused with 403 instead of being sized, and
+an id the link never named is left out of the estimate and out of the zip. That
+scope is resolved once per request, so a 500-id archive costs one album read
+rather than one per id — the guard test counts the `album_assets` statements.
+`slug` is still not a credential: slugs are stored and edited but never resolved
+back to a link, so `?slug=` authenticates nothing. `edited` is accepted and
 answered with the original, which is what Immich returns for an asset that has no
 edited version; this server keeps edits as parameters and re-encodes nothing.
 

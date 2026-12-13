@@ -102,8 +102,85 @@ func (h *Handler) handleCalendarHeatmap(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+// w5SharedDownloadGate enforces what a shared link has to be before it may
+// download anything, and writes the refusal itself: downloads allowed, and the
+// link not expired. Passwords are checked in authenticate, which is where every
+// other shared-link route checks them.
+func (h *Handler) w5SharedDownloadGate(w http.ResponseWriter, link *store.SharedLink) bool {
+	if link == nil || !link.AllowDownload {
+		writeError(w, http.StatusForbidden, "this shared link does not allow downloads")
+		return false
+	}
+	if link.ExpiresAt != nil && !link.ExpiresAt.IsZero() && time.Now().After(*link.ExpiresAt) {
+		writeError(w, http.StatusUnauthorized, "shared link expired")
+		return false
+	}
+	return true
+}
+
+// w5SharedDownloadScope resolves the asset ids a shared link may download, once,
+// in the order the answer reports them. Both link types cost a fixed number of
+// statements: one album read, or one batched read for the link's own ids, which
+// also drops ids the owner does not own and ids that are trashed. Locked-folder
+// assets are dropped in both branches, because a shared link never bypasses the
+// locked folder.
+func (h *Handler) w5SharedDownloadScope(link *store.SharedLink) ([]string, error) {
+	if link == nil {
+		return nil, nil
+	}
+	if link.AlbumID != nil && *link.AlbumID != "" {
+		assets, err := h.st.GetAlbumAssets(*link.AlbumID)
+		if err != nil {
+			return nil, err
+		}
+		ids := make([]string, 0, len(assets))
+		for i := range assets {
+			if assets[i].OwnerID != link.UserID || assets[i].Visibility == "locked" {
+				continue
+			}
+			ids = append(ids, assets[i].ID)
+		}
+		return ids, nil
+	}
+	if len(link.AssetIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := h.st.AssetsByIDs(link.UserID, link.AssetIDs)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(rows))
+	for i := range rows {
+		if rows[i].Visibility == "locked" {
+			continue
+		}
+		ids = append(ids, rows[i].ID)
+	}
+	return ids, nil
+}
+
+// w5IDSet indexes ids for membership tests.
+func w5IDSet(ids []string) map[string]struct{} {
+	out := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		out[id] = struct{}{}
+	}
+	return out
+}
+
+// w5KeepInSet keeps the requested ids the set holds, in request order.
+func w5KeepInSet(ids []string, allowed map[string]struct{}) []string {
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if _, ok := allowed[id]; ok {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 func (h *Handler) handleDownloadInfo(w http.ResponseWriter, r *http.Request) {
-	auth := h.requireUser(w, r)
+	auth := h.requireAuth(w, r)
 	if auth == nil || auth.User == nil {
 		return
 	}
@@ -115,8 +192,30 @@ func (h *Handler) handleDownloadInfo(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	albumID := strings.TrimSpace(req.AlbumID)
 	ids := req.AssetIDs
-	if strings.TrimSpace(req.AlbumID) != "" {
+	if auth.IsSharedLink() {
+		if !h.w5SharedDownloadGate(w, auth.SharedLink) {
+			return
+		}
+		// An album the link does not carry is refused before anything is read:
+		// sizing somebody else's album is the leak this route could open.
+		if albumID != "" && (auth.SharedLink.AlbumID == nil || *auth.SharedLink.AlbumID != albumID) {
+			writeError(w, http.StatusForbidden, "album is not shared by this link")
+			return
+		}
+		scope, err := h.w5SharedDownloadScope(auth.SharedLink)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not size the download")
+			return
+		}
+		if albumID != "" {
+			ids = scope
+		} else {
+			ids = w5KeepInSet(req.AssetIDs, w5IDSet(scope))
+		}
+	}
+	if albumID != "" && !auth.IsSharedLink() {
 		album, assets, _, err := h.st.GetAlbum(req.AlbumID, true)
 		if err != nil || album.OwnerID != auth.User.ID {
 			writeError(w, http.StatusNotFound, "album not found")
@@ -151,9 +250,24 @@ func (h *Handler) handleDownloadInfo(w http.ResponseWriter, r *http.Request) {
 // as the estimate does, so the ids the client was told to ask for are the ids it
 // gets back.
 func (h *Handler) handleDownloadArchive(w http.ResponseWriter, r *http.Request) {
-	auth := h.requireUser(w, r)
+	auth := h.requireAuth(w, r)
 	if auth == nil || auth.User == nil {
 		return
+	}
+	// A shared link's scope is resolved once, before the body is even read: the
+	// check below runs per asset, and w5CanReadAsset would repeat one album read
+	// for every one of them.
+	var sharedScope map[string]struct{}
+	if auth.IsSharedLink() {
+		if !h.w5SharedDownloadGate(w, auth.SharedLink) {
+			return
+		}
+		scope, err := h.w5SharedDownloadScope(auth.SharedLink)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not resolve the shared link assets")
+			return
+		}
+		sharedScope = w5IDSet(scope)
 	}
 	var req struct {
 		ArchiveName string   `json:"archiveName"`
@@ -201,7 +315,18 @@ func (h *Handler) handleDownloadArchive(w http.ResponseWriter, r *http.Request) 
 	}
 	assets := make([]*store.Asset, 0, len(rows))
 	for i := range rows {
-		if rows[i].OriginalPath == "" || !h.w5CanReadAsset(auth, &rows[i]) {
+		if rows[i].OriginalPath == "" {
+			continue
+		}
+		if sharedScope != nil {
+			// The scope is already owner-scoped, un-trashed and locked-free, so
+			// membership plus the same two guards answer for every id without the
+			// album read w5CanReadAsset would repeat per asset.
+			if _, ok := sharedScope[rows[i].ID]; !ok ||
+				rows[i].Visibility == "locked" || rows[i].OwnerID != auth.SharedLink.UserID {
+				continue
+			}
+		} else if !h.w5CanReadAsset(auth, &rows[i]) {
 			continue
 		}
 		assets = append(assets, &rows[i])
