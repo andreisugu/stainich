@@ -36,6 +36,24 @@ import (
 // monthCountsMarker records that asset_month_counts matches the assets table.
 const monthCountsMarker = "asset_month_counts_v1"
 
+// usageCountsMarker records that asset_usage_counts matches the assets table.
+const usageCountsMarker = "asset_usage_counts_v1"
+
+// usageCountsRebuildSQL refills asset_usage_counts from assets in one pass.
+//
+// The table is an aggregate, not a cache with a TTL: a full rebuild is what makes
+// it exact after anything that bypasses the triggers, such as the SQL importer,
+// and it is cheap because the result has one row per (owner, visibility, trashed,
+// type) — a handful, not the library.
+const usageCountsRebuildSQL = `INSERT INTO asset_usage_counts
+		(owner_id, visibility, trashed, type, count, bytes)
+	SELECT owner_id, visibility,
+		CASE WHEN deleted_at IS NULL THEN 0 ELSE 1 END,
+		type, COUNT(*), COALESCE(SUM(size_bytes), 0)
+	FROM assets
+	GROUP BY owner_id, visibility,
+		CASE WHEN deleted_at IS NULL THEN 0 ELSE 1 END, type`
+
 // ftsRowidMarker records that assets_fts is keyed by assets.rowid, the layout
 // every reindex and delete relies on. A database written before that is realigned
 // once, on open.
@@ -180,6 +198,12 @@ func (s *Store) FinalizeImport() error {
 				ON CONFLICT("key") DO UPDATE SET value = excluded.value`, ftsRowidMarker)
 		}
 		_ = tx.Commit()
+	}
+	// The import wrote assets before the triggers could account for them, so the
+	// aggregate is rebuilt rather than trusted: every storage figure the app
+	// shows comes from asset_usage_counts.
+	if err := s.rebuildUsageCounts(); err != nil {
+		return err
 	}
 	return s.SetForeignKeys(true)
 }
@@ -871,6 +895,65 @@ var schemaStatements = []string{
 		ON CONFLICT(owner_id, visibility, trashed, month)
 		DO UPDATE SET count = count + 1;
 	END`,
+	// asset_usage_counts is the storage-totals aggregate: one row per owner,
+	// visibility, trash state and asset type. /api/users/me and /api/server/stats
+	// used to answer by scanning every asset row for its type and size — 221,315
+	// index entries on the live library, 12.5 s for the first /users/me after a
+	// cache miss and 2 s for a search-metadata page. The table turns that into a
+	// primary-key lookup of at most six rows, and the triggers below keep it exact
+	// for every insert, update and hard delete, bulk imports included.
+	`CREATE TABLE IF NOT EXISTS asset_usage_counts (
+		owner_id   TEXT NOT NULL,
+		visibility TEXT NOT NULL,
+		trashed    INTEGER NOT NULL,
+		type       TEXT NOT NULL,
+		count      INTEGER NOT NULL,
+		bytes      INTEGER NOT NULL,
+		PRIMARY KEY (owner_id, visibility, trashed, type)
+	) WITHOUT ROWID`,
+	`CREATE TRIGGER IF NOT EXISTS assets_usage_insert AFTER INSERT ON assets
+	BEGIN
+		INSERT INTO asset_usage_counts (owner_id, visibility, trashed, type, count, bytes)
+		VALUES (new.owner_id, new.visibility,
+			CASE WHEN new.deleted_at IS NULL THEN 0 ELSE 1 END,
+			new.type, 1, COALESCE(new.size_bytes, 0))
+		ON CONFLICT(owner_id, visibility, trashed, type)
+		DO UPDATE SET count = count + 1, bytes = bytes + COALESCE(new.size_bytes, 0);
+	END`,
+	`CREATE TRIGGER IF NOT EXISTS assets_usage_delete AFTER DELETE ON assets
+	BEGIN
+		UPDATE asset_usage_counts SET count = count - 1, bytes = bytes - COALESCE(old.size_bytes, 0)
+		WHERE owner_id = old.owner_id AND visibility = old.visibility
+		  AND trashed = CASE WHEN old.deleted_at IS NULL THEN 0 ELSE 1 END
+		  AND type = old.type;
+		DELETE FROM asset_usage_counts
+		WHERE owner_id = old.owner_id AND visibility = old.visibility
+		  AND trashed = CASE WHEN old.deleted_at IS NULL THEN 0 ELSE 1 END
+		  AND type = old.type AND count <= 0;
+	END`,
+	`CREATE TRIGGER IF NOT EXISTS assets_usage_update
+	AFTER UPDATE OF owner_id, visibility, deleted_at, type, size_bytes ON assets
+	WHEN old.owner_id IS NOT new.owner_id
+	  OR old.visibility IS NOT new.visibility
+	  OR (old.deleted_at IS NULL) <> (new.deleted_at IS NULL)
+	  OR old.type IS NOT new.type
+	  OR old.size_bytes IS NOT new.size_bytes
+	BEGIN
+		UPDATE asset_usage_counts SET count = count - 1, bytes = bytes - COALESCE(old.size_bytes, 0)
+		WHERE owner_id = old.owner_id AND visibility = old.visibility
+		  AND trashed = CASE WHEN old.deleted_at IS NULL THEN 0 ELSE 1 END
+		  AND type = old.type;
+		DELETE FROM asset_usage_counts
+		WHERE owner_id = old.owner_id AND visibility = old.visibility
+		  AND trashed = CASE WHEN old.deleted_at IS NULL THEN 0 ELSE 1 END
+		  AND type = old.type AND count <= 0;
+		INSERT INTO asset_usage_counts (owner_id, visibility, trashed, type, count, bytes)
+		VALUES (new.owner_id, new.visibility,
+			CASE WHEN new.deleted_at IS NULL THEN 0 ELSE 1 END,
+			new.type, 1, COALESCE(new.size_bytes, 0))
+		ON CONFLICT(owner_id, visibility, trashed, type)
+		DO UPDATE SET count = count + 1, bytes = bytes + COALESCE(new.size_bytes, 0);
+	END`,
 	// Key-value pairs the app attaches to an asset.
 	`CREATE TABLE IF NOT EXISTS asset_metadata (
 		asset_id   TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
@@ -968,6 +1051,9 @@ func (s *Store) migrate() error {
 		return err
 	}
 	if err := s.backfillMonthCounts(); err != nil {
+		return err
+	}
+	if err := s.backfillUsageCounts(); err != nil {
 		return err
 	}
 	return s.backfillFTSRowids()
@@ -1117,6 +1203,53 @@ func (s *Store) backfillMonthCounts() error {
 	return nil
 }
 
+// backfillUsageCounts rebuilds asset_usage_counts once for a database that
+// predates it (and trivially for a fresh one).
+//
+// The marker is what makes this a one-time cost: every later change reaches the
+// table through the assets triggers, so the only paths that need a rebuild are
+// the ones that write assets without them — an older database, or an importer
+// that filled the table before the triggers existed.
+func (s *Store) backfillUsageCounts() error {
+	var marker string
+	err := s.db.QueryRow(`SELECT value FROM meta WHERE "key" = ?`, usageCountsMarker).Scan(&marker)
+	if err == nil && marker == "1" {
+		return nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("store: usage counts marker: %w", err)
+	}
+	return s.rebuildUsageCounts()
+}
+
+// rebuildUsageCounts replaces asset_usage_counts with an exact aggregate over
+// assets in one transaction, then records the backfill marker.
+//
+// FinalizeImport calls it too: a bulk import can insert assets while foreign keys
+// and the triggers are off, and an aggregate that is merely plausible is worse
+// than no aggregate at all — every storage figure the app shows comes from here.
+func (s *Store) rebuildUsageCounts() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("store: usage counts rebuild: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM asset_usage_counts`); err != nil {
+		return fmt.Errorf("store: usage counts rebuild: %w", err)
+	}
+	if _, err := tx.Exec(usageCountsRebuildSQL); err != nil {
+		return fmt.Errorf("store: usage counts rebuild: %w", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO meta("key", value) VALUES(?, '1')
+		ON CONFLICT("key") DO UPDATE SET value = excluded.value`, usageCountsMarker); err != nil {
+		return fmt.Errorf("store: usage counts marker: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: usage counts rebuild: %w", err)
+	}
+	return nil
+}
+
 // Close releases the reader pool and the writer connection.
 //
 // It truncates the WAL between the two: once the read pool is gone no local
@@ -1237,18 +1370,21 @@ func (s *Store) SnapshotGzipBytes() ([]byte, error) {
 // GetStats summarises the library. An empty ownerID covers every user.
 func (s *Store) GetStats(ownerID string) (Stats, error) {
 	var st Stats
-	assetFilter := ""
+	// A read of asset_usage_counts, not of assets: the aggregate is one row per
+	// (owner, visibility, trashed, type), so a library of any size answers in
+	// microseconds. The old owner-scoped index scan fetched 221,315 rows per call.
+	usageFilter := " WHERE trashed = 0"
 	args := []any{}
 	if ownerID != "" {
-		assetFilter = " AND owner_id = ?"
+		usageFilter += " AND owner_id = ?"
 		args = append(args, ownerID)
 	}
 	err := s.reader().QueryRow(`SELECT
-			COALESCE(SUM(CASE WHEN type = 'IMAGE' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN type = 'VIDEO' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN type = 'IMAGE' THEN size_bytes ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN type = 'VIDEO' THEN size_bytes ELSE 0 END), 0)
-		FROM assets WHERE deleted_at IS NULL`+assetFilter, args...).
+			COALESCE(SUM(CASE WHEN type = 'IMAGE' THEN count ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN type = 'VIDEO' THEN count ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN type = 'IMAGE' THEN bytes ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN type = 'VIDEO' THEN bytes ELSE 0 END), 0)
+		FROM asset_usage_counts`+usageFilter, args...).
 		Scan(&st.Photos, &st.Videos, &st.PhotoBytes, &st.VideoBytes)
 	if err != nil {
 		return Stats{}, fmt.Errorf("store: stats assets: %w", err)
@@ -1282,14 +1418,16 @@ func (s *Store) GetStats(ownerID string) (Stats, error) {
 	return st, nil
 }
 
-// userUsageSQL feeds the storage widgets and the auth-user sync entity. It is
-// a package variable so the plan test can pin the covering index.
+// userUsageSQL feeds the storage widgets and the auth-user sync entity. It reads
+// the asset_usage_counts aggregate — at most a few rows for one owner — instead
+// of the asset rows themselves, so it stays a primary-key lookup at any library
+// size. It is a package variable so the plan test can pin the table.
 var userUsageSQL = `SELECT
-			COALESCE(SUM(CASE WHEN type = 'IMAGE' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN type = 'VIDEO' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN type = 'IMAGE' THEN size_bytes ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN type = 'VIDEO' THEN size_bytes ELSE 0 END), 0)
-		FROM assets WHERE owner_id = ? AND deleted_at IS NULL`
+			COALESCE(SUM(CASE WHEN type = 'IMAGE' THEN count ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN type = 'VIDEO' THEN count ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN type = 'IMAGE' THEN bytes ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN type = 'VIDEO' THEN bytes ELSE 0 END), 0)
+		FROM asset_usage_counts WHERE owner_id = ? AND trashed = 0`
 
 // GetUserUsage returns the non-trashed photo/video counts and byte totals of a
 // single user.

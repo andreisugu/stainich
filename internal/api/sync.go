@@ -705,20 +705,29 @@ func (h *Handler) streamPeople(ctx context.Context, out *syncStream, ownerID str
 		}
 	}
 
-	people, err := h.st.ListPeopleAfter(ownerID, checkpointUpdateID(acks, "PersonV1"))
-	if err != nil {
-		return err
-	}
-	for i := range people {
+	after := checkpointUpdateID(acks, "PersonV1")
+	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		p := &people[i]
-		if err := out.emit("PersonV1", p.UpdateID, syncPersonV1Data(p)); err != nil {
+		page, err := h.st.ListPeopleAfterLimit(ownerID, after, syncPageSize)
+		if err != nil {
 			return err
 		}
+		for i := range page {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			p := &page[i]
+			if err := out.emit("PersonV1", p.UpdateID, syncPersonV1Data(p)); err != nil {
+				return err
+			}
+		}
+		if len(page) < syncPageSize {
+			return nil
+		}
+		after = page[len(page)-1].UpdateID
 	}
-	return nil
 }
 
 func (h *Handler) streamAssetFaces(ctx context.Context, out *syncStream, ownerID, entityType string, acks map[string]string) error {

@@ -6,8 +6,10 @@ import (
 )
 
 // TestUserUsageQueryPinsCoveringIndex keeps the storage totals off the assets
-// table: on the live 221k-asset library the old owner index fetched every row
-// for type and size, costing seconds on each auth-user sync and stats call.
+// table: the query that answered it before the aggregate existed walked 221,315
+// index entries for type and size, which measured 12.5 s for the first
+// /users/me on the live library. The plan must be a primary-key search of
+// asset_usage_counts, with no "SCAN assets" anywhere in it.
 func TestUserUsageQueryPinsCoveringIndex(t *testing.T) {
 	s := newTestStore(t)
 
@@ -29,7 +31,13 @@ func TestUserUsageQueryPinsCoveringIndex(t *testing.T) {
 		t.Fatalf("explain close: %v", err)
 	}
 	joined := strings.Join(plan, "\n")
-	if !strings.Contains(joined, "idx_assets_owner_usage") {
-		t.Fatalf("usage query does not use idx_assets_owner_usage:\n%s", joined)
+	if !strings.Contains(joined, "asset_usage_counts") {
+		t.Fatalf("usage query does not read asset_usage_counts:\n%s", joined)
+	}
+	if strings.Contains(joined, "SCAN assets") {
+		t.Fatalf("usage query scans the assets table:\n%s", joined)
+	}
+	if !strings.Contains(joined, "USING PRIMARY KEY (owner_id=?)") {
+		t.Fatalf("usage query is not a primary-key lookup on the owner:\n%s", joined)
 	}
 }

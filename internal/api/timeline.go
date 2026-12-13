@@ -79,103 +79,98 @@ func (h *Handler) handleTimelineBucket(w http.ResponseWriter, r *http.Request) {
 		isTrashed = &notTrashed
 	}
 
-	assets, err := h.st.GetTimeBucketAssets(auth.User.ID, timeBucket, albumID, isFav, isTrashed, visibility, q.Get("order"))
+	rows, err := h.st.GetTimeBucketRows(auth.User.ID, timeBucket, albumID, isFav, isTrashed, visibility, q.Get("order"))
 	if err != nil {
 		writeJSON(w, http.StatusOK, emptyBucketDTO())
 		return
 	}
+	writeJSON(w, http.StatusOK, bucketDTO(rows))
+}
 
-	ids := make([]string, 0, len(assets))
-	cities := make([]any, 0, len(assets))
-	countries := make([]any, 0, len(assets))
-	durations := make([]string, 0, len(assets))
-	fileCreatedAt := make([]string, 0, len(assets))
-	isFavorite := make([]bool, 0, len(assets))
-	isImage := make([]bool, 0, len(assets))
-	isTrashedList := make([]bool, 0, len(assets))
-	livePhotoVideoID := make([]any, 0, len(assets))
-	localOffsetHours := make([]float64, 0, len(assets))
-	ownerID := make([]string, 0, len(assets))
-	projectionType := make([]any, 0, len(assets))
-	ratio := make([]float64, 0, len(assets))
-	stacks := make([]any, 0, len(assets))
-	thumbhash := make([]any, 0, len(assets))
-	visibilityList := make([]string, 0, len(assets))
+// timelineBucketDTO is the column-oriented page the app decodes: sixteen parallel
+// arrays, one entry per asset. A struct, not a map plus sixteen []any, because the
+// page is a month of the library at once and every element of a []any costs an
+// interface header and a boxing allocation that the encoder then has to reflect
+// over.
+//
+// The element types are pointers, not values, and carry no omitempty: the app
+// indexes these arrays by asset, so an absent place name has to arrive as an
+// explicit null rather than as a missing or empty string.
+type timelineBucketDTO struct {
+	ID               []string               `json:"id"`
+	City             []*string              `json:"city"`
+	Country          []*string              `json:"country"`
+	Duration         []string               `json:"duration"`
+	FileCreatedAt    []string               `json:"fileCreatedAt"`
+	IsFavorite       []bool                 `json:"isFavorite"`
+	IsImage          []bool                 `json:"isImage"`
+	IsTrashed        []bool                 `json:"isTrashed"`
+	LivePhotoVideoID []*string              `json:"livePhotoVideoId"`
+	LocalOffsetHours []float64              `json:"localOffsetHours"`
+	OwnerID          []string               `json:"ownerId"`
+	ProjectionType   []*string              `json:"projectionType"`
+	Ratio            []float64              `json:"ratio"`
+	Stack            []*timelineBucketStack `json:"stack"`
+	Thumbhash        []*string              `json:"thumbhash"`
+	Visibility       []string               `json:"visibility"`
+}
 
-	for i := range assets {
-		a := &assets[i]
-		ids = append(ids, a.ID)
-		durations = append(durations, bucketDuration(a.DurationMs))
-		fileCreatedAt = append(fileCreatedAt, isoTime(a.FileCreatedAt))
-		isFavorite = append(isFavorite, a.IsFavorite)
-		isImage = append(isImage, a.Type == "IMAGE")
-		isTrashedList = append(isTrashedList, a.DeletedAt != nil)
-		livePhotoVideoID = append(livePhotoVideoID, a.LivePhotoVideoID)
-		localOffsetHours = append(localOffsetHours, 0)
-		ownerID = append(ownerID, a.OwnerID)
-		r := 1.0
-		if a.Width != nil && a.Height != nil && *a.Height > 0 {
-			r = float64(*a.Width) / float64(*a.Height)
+// timelineBucketStack is the stack column of a bucket page. Stainich does not
+// group the timeline into stacks, so every entry is a nil pointer: the column is
+// part of the wire contract, and what the app needs from it is one null per asset.
+type timelineBucketStack struct{}
+
+func bucketDTO(rows []store.TimeBucketRow) timelineBucketDTO {
+	out := timelineBucketDTO{
+		ID:               make([]string, 0, len(rows)),
+		City:             make([]*string, 0, len(rows)),
+		Country:          make([]*string, 0, len(rows)),
+		Duration:         make([]string, 0, len(rows)),
+		FileCreatedAt:    make([]string, 0, len(rows)),
+		IsFavorite:       make([]bool, 0, len(rows)),
+		IsImage:          make([]bool, 0, len(rows)),
+		IsTrashed:        make([]bool, 0, len(rows)),
+		LivePhotoVideoID: make([]*string, 0, len(rows)),
+		LocalOffsetHours: make([]float64, 0, len(rows)),
+		OwnerID:          make([]string, 0, len(rows)),
+		ProjectionType:   make([]*string, 0, len(rows)),
+		Ratio:            make([]float64, 0, len(rows)),
+		Stack:            make([]*timelineBucketStack, 0, len(rows)),
+		Thumbhash:        make([]*string, 0, len(rows)),
+		Visibility:       make([]string, 0, len(rows)),
+	}
+	for i := range rows {
+		r := &rows[i]
+		out.ID = append(out.ID, r.ID)
+		out.City = append(out.City, strOrNil(r.City))
+		out.Country = append(out.Country, strOrNil(r.Country))
+		out.Duration = append(out.Duration, bucketDuration(r.DurationMs))
+		out.FileCreatedAt = append(out.FileCreatedAt, isoTime(r.FileCreatedAt))
+		out.IsFavorite = append(out.IsFavorite, r.IsFavorite)
+		out.IsImage = append(out.IsImage, r.Type == "IMAGE")
+		out.IsTrashed = append(out.IsTrashed, r.IsTrashed)
+		out.LivePhotoVideoID = append(out.LivePhotoVideoID, r.LivePhotoVideoID)
+		out.LocalOffsetHours = append(out.LocalOffsetHours, 0)
+		out.OwnerID = append(out.OwnerID, r.OwnerID)
+		out.ProjectionType = append(out.ProjectionType, strOrNil(r.ProjectionType))
+		ratio := 1.0
+		if r.Width != nil && r.Height != nil && *r.Height > 0 {
+			ratio = float64(*r.Width) / float64(*r.Height)
 		}
-		ratio = append(ratio, r)
-		stacks = append(stacks, nil)
-		thumbhash = append(thumbhash, strOrNil(a.Thumbhash))
-		vis := a.Visibility
+		out.Ratio = append(out.Ratio, ratio)
+		out.Stack = append(out.Stack, nil)
+		out.Thumbhash = append(out.Thumbhash, strOrNil(r.Thumbhash))
+		vis := r.Visibility
 		if vis == "" {
 			vis = "timeline"
 		}
-		visibilityList = append(visibilityList, vis)
-
-		var city, country, projection any
-		if a.Exif != nil {
-			city = strOrNil(a.Exif.City)
-			country = strOrNil(a.Exif.Country)
-			projection = strOrNil(a.Exif.ProjectionType)
-		}
-		cities = append(cities, city)
-		countries = append(countries, country)
-		projectionType = append(projectionType, projection)
+		out.Visibility = append(out.Visibility, vis)
 	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"id":               ids,
-		"city":             cities,
-		"country":          countries,
-		"duration":         durations,
-		"fileCreatedAt":    fileCreatedAt,
-		"isFavorite":       isFavorite,
-		"isImage":          isImage,
-		"isTrashed":        isTrashedList,
-		"livePhotoVideoId": livePhotoVideoID,
-		"localOffsetHours": localOffsetHours,
-		"ownerId":          ownerID,
-		"projectionType":   projectionType,
-		"ratio":            ratio,
-		"stack":            stacks,
-		"thumbhash":        thumbhash,
-		"visibility":       visibilityList,
-	})
+	return out
 }
 
-func emptyBucketDTO() map[string]any {
-	return map[string]any{
-		"id":               []string{},
-		"city":             []any{},
-		"country":          []any{},
-		"duration":         []string{},
-		"fileCreatedAt":    []string{},
-		"isFavorite":       []bool{},
-		"isImage":          []bool{},
-		"isTrashed":        []bool{},
-		"livePhotoVideoId": []any{},
-		"localOffsetHours": []float64{},
-		"ownerId":          []string{},
-		"projectionType":   []any{},
-		"ratio":            []float64{},
-		"stack":            []any{},
-		"thumbhash":        []any{},
-		"visibility":       []string{},
-	}
+func emptyBucketDTO() timelineBucketDTO {
+	return bucketDTO(nil)
 }
 
 // w5ZeroDuration is what a photo reports for a duration it does not have. The

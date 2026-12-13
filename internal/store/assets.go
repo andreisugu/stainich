@@ -954,7 +954,19 @@ func randomAssetQuery(f AssetFilter, offset int) (string, []any) {
 // counted from their faces with every other filter applied — it used to count a
 // hardcoded pair of clauses and ignore the rest, and one of those clauses had an
 // unterminated string literal, so every person count failed with a syntax error.
+//
+// A filter that is only owner, visibility, trash state and type is answered from
+// asset_usage_counts, where the same question is a primary-key sum over a handful
+// of rows instead of a scan of every asset index entry.
 func (s *Store) CountAssets(f AssetFilter) (int, error) {
+	if usageCountable(f) {
+		whereSQL, args := usageWhere(f)
+		var total int
+		if err := s.reader().QueryRow(`SELECT COALESCE(SUM(count), 0) FROM asset_usage_counts`+whereSQL, args...).Scan(&total); err != nil {
+			return 0, fmt.Errorf("store: count usage rows: %w", err)
+		}
+		return total, nil
+	}
 	var total int
 	if f.PersonID != "" {
 		personWhere, personArgs := personAssetWhere(f)
@@ -969,6 +981,66 @@ func (s *Store) CountAssets(f AssetFilter) (int, error) {
 		return 0, fmt.Errorf("store: count assets: %w", err)
 	}
 	return total, nil
+}
+
+// usageCountable reports whether asset_usage_counts can answer this filter.
+//
+// The table is keyed by owner, visibility, trash state and type, so it answers
+// exactly the filters that are combinations of those four and nothing else. Any
+// other clause — album or person membership, favourites, EXIF place and camera,
+// a date range, free text — is not in it, and returning a count that ignored it
+// would be worse than a slow one.
+func usageCountable(f AssetFilter) bool {
+	return f.AlbumID == "" &&
+		f.PersonID == "" &&
+		len(f.PersonIDs) == 0 &&
+		f.IsFavorite == nil &&
+		f.City == "" &&
+		f.Country == "" &&
+		f.Make == "" &&
+		f.Model == "" &&
+		f.TakenAfter == nil &&
+		f.TakenBefore == nil &&
+		strings.TrimSpace(f.Query) == ""
+}
+
+// usageWhere mirrors assetWhereParts clause for clause onto asset_usage_counts,
+// which is why the fast path cannot drift from the full count. The one column
+// that is not a straight copy is the trash state: the table stores the derivation
+// (0 for a live asset, 1 for a trashed one) instead of deleted_at.
+func usageWhere(f AssetFilter) (string, []any) {
+	where := make([]string, 0, 4)
+	args := make([]any, 0, 4)
+	if f.OwnerID != "" {
+		where = append(where, "owner_id = ?")
+		args = append(args, f.OwnerID)
+	}
+	if f.Type != "" {
+		where = append(where, "type = ?")
+		args = append(args, f.Type)
+	}
+	if f.Visibility != "" {
+		where = append(where, "visibility = ?")
+		args = append(args, f.Visibility)
+	}
+	if f.IsTrashed != nil {
+		trashed := 0
+		if *f.IsTrashed {
+			trashed = 1
+		}
+		where = append(where, "trashed = ?")
+		args = append(args, trashed)
+	}
+	// Locked assets stay hidden from every "normal" browse query unless the
+	// caller explicitly asks for visibility=locked. Same clause as assetWhereParts.
+	if f.Visibility == "" {
+		where = append(where, "visibility <> ?")
+		args = append(args, "locked")
+	}
+	if len(where) == 0 {
+		return "", nil
+	}
+	return " WHERE " + strings.Join(where, " AND "), args
 }
 
 // QueryAssets runs a filtered, paginated asset search. It returns the page and

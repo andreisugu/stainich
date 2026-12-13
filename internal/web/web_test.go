@@ -36,6 +36,18 @@ func TestIndex(t *testing.T) {
 			t.Errorf("GET /: body missing %q", want)
 		}
 	}
+	// Cloudflare Rocket Loader rewrites <script src> to a made-up type attribute,
+	// which the strict script-src CSP then blocks: the page renders and never
+	// boots. data-cfasync="false" is the documented opt-out, and it has to be on
+	// every script tag Stainich ships.
+	for _, tag := range []string{
+		`<script data-cfasync="false" src="/thumbhash.js" defer></script>`,
+		`<script data-cfasync="false" src="/app.js" defer></script>`,
+	} {
+		if !strings.Contains(body, tag) {
+			t.Errorf("GET /: body missing %q", tag)
+		}
+	}
 }
 
 func TestStaticScriptsAndStyles(t *testing.T) {

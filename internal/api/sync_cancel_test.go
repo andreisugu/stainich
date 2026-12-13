@@ -394,3 +394,70 @@ func TestSyncCancelWireShape(t *testing.T) {
 		requireSyncKeys(t, tombstone.entityType, data, tombstone.keys...)
 	}
 }
+
+// TestSyncPeopleStreamPaginates keeps the people stream in step with the asset
+// and face streams. It used to ask for every person in one statement, so a library
+// with a few thousand named people built the whole slice and then encoded it while
+// the client waited on the first byte. Each page now stops at syncPageSize, checks
+// the request context, and advances the cursor to the last update_id it sent.
+func TestSyncPeopleStreamPaginates(t *testing.T) {
+	log := installQueryCounter(t)
+	handler, st, token, userID := newSyncTestHandler(t)
+
+	const total = 2*syncPageSize + 7
+	for i := 0; i < total; i++ {
+		if err := st.UpsertPerson(&store.Person{
+			OwnerID: userID,
+			Name:    fmt.Sprintf("Paged Person %04d", i),
+		}); err != nil {
+			t.Fatalf("upsert person %d: %v", i, err)
+		}
+	}
+
+	log.reset()
+	req := httptest.NewRequest(http.MethodPost, "/api/sync/stream",
+		strings.NewReader(`{"reset":true,"types":["PeopleV1"]}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sync stream status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+
+	seen := make(map[string]bool, total)
+	people := 0
+	complete := false
+	for _, line := range w5ParseSync(t, rec.Body.Bytes()) {
+		switch line.Type {
+		case "PersonV1":
+			people++
+			id, _ := line.Data["id"].(string)
+			if id == "" {
+				t.Fatalf("PersonV1 line has no id: %+v", line.Data)
+			}
+			if seen[id] {
+				t.Fatalf("PersonV1 sent %s twice, so the cursor did not advance", id)
+			}
+			seen[id] = true
+		case "SyncCompleteV1":
+			complete = true
+		}
+	}
+	if people != total {
+		t.Fatalf("stream sent %d people, want %d", people, total)
+	}
+	if !complete {
+		t.Fatal("the stream never reported SyncCompleteV1")
+	}
+
+	pages := 0
+	for _, statement := range log.statements() {
+		if strings.Contains(statement, "FROM people p") && strings.Contains(statement, "update_id") {
+			pages++
+		}
+	}
+	wantPages := (total + syncPageSize - 1) / syncPageSize
+	if pages != wantPages {
+		t.Fatalf("people stream issued %d page statements, want %d: %v", pages, wantPages, log.statements())
+	}
+}

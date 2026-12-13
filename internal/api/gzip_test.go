@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/andreisugu/stainich/internal/web"
 )
 
 // The gzip middleware is a ResponseWriter concern, not an endpoint concern, so
@@ -393,5 +395,52 @@ func TestGzipDoesNotAlterPlainResponses(t *testing.T) {
 	}
 	if got := string(rec.Body.Bytes()); got != gzipTestPayload {
 		t.Fatalf("body = %q, want %q", got, gzipTestPayload)
+	}
+}
+
+// TestGzipPassesPrecompressedWebUIAsset is the cross-package guard: internal/web
+// already stores a BestCompression copy of every static asset and answers /app.js
+// with Content-Encoding: gzip, and the API wraps the whole mux in its own
+// compressor. The two must not stack — a double-compressed script is not a
+// script, and the Web UI's loading screen is exactly where that shows up.
+func TestGzipPassesPrecompressedWebUIAsset(t *testing.T) {
+	rawRec := httptest.NewRecorder()
+	web.Handler().ServeHTTP(rawRec, httptest.NewRequest(http.MethodGet, "/app.js", nil))
+	if rawRec.Code != http.StatusOK {
+		t.Fatalf("raw /app.js status = %d, want 200", rawRec.Code)
+	}
+	raw := rawRec.Body.Bytes()
+	if len(raw) == 0 {
+		t.Fatal("the embedded app.js is empty")
+	}
+
+	handler := New(Deps{WebUI: web.Handler()})
+	rec := serveGzip(t, handler, http.MethodGet, "/app.js", "gzip, deflate, br", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /app.js: status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Content-Encoding"); got != "gzip" {
+		t.Fatalf("GET /app.js: content-encoding = %q, want gzip", got)
+	}
+	body := rec.Body.Bytes()
+
+	// Exactly one layer of gzip: the first reader must hand back JavaScript, and
+	// the gzip magic that would prove a second layer must not appear.
+	zr, err := gzip.NewReader(bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("GET /app.js: not a gzip body: %v", err)
+	}
+	once, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatalf("GET /app.js: gunzip: %v", err)
+	}
+	if err := zr.Close(); err != nil {
+		t.Fatalf("GET /app.js: close reader: %v", err)
+	}
+	if len(once) >= 2 && once[0] == 0x1f && once[1] == 0x8b {
+		t.Fatal("GET /app.js is compressed twice: gunzipping once still leaves a gzip stream")
+	}
+	if !bytes.Equal(once, raw) {
+		t.Fatalf("GET /app.js: %d bytes after one gunzip, the embedded asset is %d", len(once), len(raw))
 	}
 }

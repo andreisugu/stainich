@@ -87,6 +87,13 @@ func TestAuthRateLimiterIsBounded(t *testing.T) {
 // not counted as a guess.
 func TestLoginRateLimiterRefusesTheEleventhAttempt(t *testing.T) {
 	fx := newHardeningServer(t)
+	// Freeze the refill clock the way the bucket test above does. Real time is
+	// not part of this invariant: the limiter refills one token every six
+	// seconds, so a burst that takes longer than that — which it does under
+	// -race, where ten logins cost about eight seconds — earns a token back
+	// mid-flight and the eleventh attempt is allowed, which reads as a 401.
+	frozen := time.Now()
+	fx.handler.authLimiter.now = func() time.Time { return frozen }
 	wrong := map[string]any{"email": "hardening@example.com", "password": "not-the-password"}
 
 	for attempt := 1; attempt <= authRateBurst; attempt++ {

@@ -288,9 +288,11 @@ func (h *Handler) handleSearchStatistics(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	filter := h.w5SearchFilter(auth, &req)
-	filter.Page = 0
-	filter.Size = 0
-	_, total, err := h.st.QueryAssets(filter)
+	// CountAssets answers the total in one statement. QueryAssets with no page
+	// built a full Asset struct for every match and then loaded their EXIF to
+	// read none of it: 221k assets and their EXIF rows into Go memory, which was
+	// tens of seconds and hundreds of MiB for one number.
+	total, err := h.st.CountAssets(filter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not count assets")
 		return
@@ -307,43 +309,19 @@ func (h *Handler) handleSearchSuggestions(w http.ResponseWriter, r *http.Request
 	if query == "" {
 		query = strings.TrimSpace(r.URL.Query().Get("q"))
 	}
-	needle := strings.ToLower(query)
-	seen := make(map[string]bool, 32)
-	out := make([]string, 0, 16)
-	add := func(value string) {
-		value = strings.TrimSpace(value)
-		if value == "" || seen[value] {
-			return
-		}
-		if needle != "" && !strings.Contains(strings.ToLower(value), needle) {
-			return
-		}
-		seen[value] = true
-		out = append(out, value)
+	// SearchSuggestions asks the same question in two small queries: the city
+	// counts come from asset_exif's city column, the camera names from the 500
+	// most recent assets. The shape this handler used to build — every distinct
+	// city with its EXIF struct, then 500 assets with 500 more EXIF structs — was
+	// all discarded but three string fields.
+	out, err := h.st.SearchSuggestions(auth.User.ID, query, 100)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not load suggestions")
+		return
 	}
-	cities, _ := h.st.GetDistinctCities(auth.User.ID)
-	for _, city := range cities {
-		if city.Exif != nil {
-			add(city.Exif.City)
-		}
-	}
-	notTrashed := false
-	assets, _, err := h.st.QueryAssets(store.AssetFilter{
-		OwnerID:   auth.User.ID,
-		IsTrashed: &notTrashed,
-		Size:      500,
-		Order:     "desc",
-		SkipCount: true,
-	})
-	if err == nil {
-		for i := range assets {
-			if assets[i].Exif == nil {
-				continue
-			}
-			add(assets[i].Exif.Make)
-			add(assets[i].Exif.Model)
-			add(assets[i].Exif.City)
-		}
+	if out == nil {
+		// The app decodes this into a list; null would be a different type.
+		out = []string{}
 	}
 	writeJSON(w, http.StatusOK, out)
 }
