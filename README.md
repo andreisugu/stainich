@@ -469,6 +469,11 @@ opening a pull request: the gate commands and the release guard are not
 optional. Report vulnerabilities privately as described in `SECURITY.md`, not in
 a public issue.
 
+## Community
+
+Setup questions, bug reports, and feature requests are welcome on Discord:
+**[discord.gg/hMpK3QpXKn](https://discord.gg/hMpK3QpXKn)**
+
 ## Licence
 
 Stainich is licensed under the GNU Affero General Public License v3.0
