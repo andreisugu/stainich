@@ -1291,6 +1291,12 @@ func (s *Store) migrate() error {
 	if err := s.ensureColumn("memories", "update_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
+	// The v4 album pin. albums holds a hundred-odd rows, so the ALTER rewrites
+	// nothing worth measuring; the assets table is the one that cannot take a
+	// column rewrite at 221k rows.
+	if err := s.ensureColumn("albums", "is_pinned", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
 	// These indexes read columns the ALTER above may have just added, so they
 	// cannot live in schemaStatements: on an older database that would create the
 	// index before the column exists and kill the service on start.

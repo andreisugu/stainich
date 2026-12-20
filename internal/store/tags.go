@@ -22,7 +22,14 @@ type Tag struct {
 	UpdateID  string    `json:"updateId"`
 }
 
-const tagSelectColumns = `id, owner_id, name, value, color, parent_id, created_at, updated_at, update_id`
+// tagColumns is a tag row in the order scanTag reads it. The qualified form is
+// what a query that joins tag_asset onto tags needs, because unqualified names
+// would be ambiguous to the reader even where SQLite resolves them.
+var (
+	tagColumns           = []string{"id", "owner_id", "name", "value", "color", "parent_id", "created_at", "updated_at", "update_id"}
+	tagSelectColumns     = strings.Join(tagColumns, ", ")
+	tagJoinSelectColumns = withPrefix("t.", tagColumns)
+)
 
 func scanTag(sc rowScanner) (*Tag, error) {
 	var (
@@ -244,6 +251,122 @@ func (s *Store) AssetsForTag(ownerID, tagID string) ([]string, error) {
 		out = append(out, id)
 	}
 	return out, rows.Err()
+}
+
+// bulkTagChunk bounds the two id lists of one bulk untag statement. tag_asset is
+// keyed by (tag_id, asset_id), so a chunk of each stays inside a bounded number
+// of bound parameters and still deletes whole ranges of the key.
+const bulkTagChunk = 100
+
+// BulkUntagAssets removes the links named by a set of tags and a set of assets
+// in one transaction and returns how many links were actually removed. It is
+// DELETE /api/tags/assets, where a missing link is not an error: the client
+// sends the labels it took off a selection, and sending the same request twice
+// has to report 0 the second time rather than fail.
+//
+// Every tag id has to belong to ownerID, or the request would be a way to strip
+// links off somebody else's tags by guessing ids. One unknown or foreign tag
+// fails the batch with ErrNotFound and nothing is deleted.
+func (s *Store) BulkUntagAssets(ownerID string, tagIDs, assetIDs []string) (int, error) {
+	tags := uniqueStrings(tagIDs)
+	assets := uniqueStrings(assetIDs)
+	if len(tags) == 0 || len(assets) == 0 {
+		return 0, nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, fmt.Errorf("store: bulk untag assets: %w", err)
+	}
+	defer tx.Rollback()
+	// id is the primary key of tags, so the count equals len(tags) only when
+	// every id in the request is a tag this owner has.
+	owned := 0
+	for _, chunk := range chunkRows(tags, batchChunk) {
+		args := append([]any{ownerID}, stringArgs(chunk)...)
+		var n int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM tags
+			WHERE owner_id = ? AND id IN (`+placeholders(len(chunk))+`)`, args...).Scan(&n); err != nil {
+			return 0, fmt.Errorf("store: bulk untag tag lookup: %w", err)
+		}
+		owned += n
+	}
+	if owned != len(tags) {
+		return 0, ErrNotFound
+	}
+	removed := 0
+	for _, tagChunk := range chunkRows(tags, bulkTagChunk) {
+		for _, assetChunk := range chunkRows(assets, bulkTagChunk) {
+			res, err := tx.Exec(`DELETE FROM tag_asset
+				WHERE tag_id IN (`+placeholders(len(tagChunk))+`)
+				  AND asset_id IN (`+placeholders(len(assetChunk))+`)`,
+				append(stringArgs(tagChunk), stringArgs(assetChunk)...)...)
+			if err != nil {
+				return 0, fmt.Errorf("store: bulk untag assets: %w", err)
+			}
+			if n, err := res.RowsAffected(); err == nil {
+				removed += int(n)
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("store: bulk untag assets commit: %w", err)
+	}
+	return removed, nil
+}
+
+// TagsForAssets returns the tags each of assetIDs carries, keyed by asset id, so
+// a caller holding a selection can label it in one pass. It is POST
+// /api/tags/assets/search, which otherwise costs a query per asset.
+//
+// Only this owner's tags are selected: an asset shared into an album may carry
+// labels from another account, and those must not surface here. Order is by
+// tag value inside each asset, matching ListTags, and an asset with no tag is
+// simply absent from the map.
+func (s *Store) TagsForAssets(ownerID string, assetIDs []string) (map[string][]Tag, error) {
+	ids := uniqueStrings(assetIDs)
+	out := make(map[string][]Tag, len(ids))
+	for _, chunk := range chunkRows(ids, batchChunk) {
+		args := append([]any{ownerID}, stringArgs(chunk)...)
+		rows, err := s.reader().Query(`SELECT ta.asset_id, `+tagJoinSelectColumns+`
+			FROM tag_asset ta JOIN tags t ON t.id = ta.tag_id
+			WHERE t.owner_id = ? AND ta.asset_id IN (`+placeholders(len(chunk))+`)
+			ORDER BY t.value ASC`, args...)
+		if err != nil {
+			return nil, fmt.Errorf("store: tags for assets: %w", err)
+		}
+		for rows.Next() {
+			var (
+				assetID   string
+				t         Tag
+				parent    sql.NullString
+				createdAt string
+				updatedAt string
+			)
+			if err := rows.Scan(&assetID, &t.ID, &t.OwnerID, &t.Name, &t.Value, &t.Color,
+				&parent, &createdAt, &updatedAt, &t.UpdateID); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("store: tags for assets: %w", err)
+			}
+			t.ParentID = strPtr(parent)
+			if t.CreatedAt, err = parseTime(createdAt); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if t.UpdatedAt, err = parseTime(updatedAt); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[assetID] = append(out[assetID], t)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: tags for assets: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // FindTagByValue looks a tag up by its lowercased value, which PUT /tags needs to

@@ -797,6 +797,55 @@ func assetWhere(f AssetFilter) (string, []any) {
 	return " WHERE " + strings.Join(where, " AND "), args
 }
 
+// assetFilter is the timeline filter without the bucket-only fields, which is
+// what the shared WHERE builder takes.
+func (f TimeBucketFilter) assetFilter() AssetFilter {
+	return AssetFilter{
+		OwnerID:    f.OwnerID,
+		AlbumID:    f.AlbumID,
+		IsFavorite: f.IsFavorite,
+		IsTrashed:  f.IsTrashed,
+		Visibility: f.Visibility,
+	}
+}
+
+// where is assetWhere plus the hasCoordinates test. The test lives here rather
+// than in assetWhereParts because the timeline buckets are the only callers that
+// ask for it, and a plain search page must keep the WHERE it already had.
+func (f TimeBucketFilter) where() (string, []any) {
+	where, args := assetWhere(f.assetFilter())
+	clause := hasCoordinatesClause(f.HasCoordinates)
+	if clause == "" {
+		return where, args
+	}
+	if where == "" {
+		return " WHERE " + clause, args
+	}
+	return where + " AND " + clause, args
+}
+
+// hasCoordinatesClause is the EXISTS test that splits the geotagged slice of the
+// library out of the timeline, or "" when the filter does not ask for the split.
+//
+// It is a correlated EXISTS rather than a join because idx_asset_exif_geo —
+// asset_id first, the coordinate columns in its key — answers one probe per
+// candidate row, and the probe composes with both timeline queries as they are.
+// The rows query already LEFT JOINs asset_exif for city and country, and a second
+// join would have to be another outer one to keep the assets that have no EXIF
+// row at all; those assets legitimately have no position, so they belong on the
+// NOT EXISTS side, not on the dropped side.
+func hasCoordinatesClause(has *bool) string {
+	if has == nil {
+		return ""
+	}
+	if *has {
+		return `EXISTS (SELECT 1 FROM asset_exif e WHERE e.asset_id = a.id
+			AND e.latitude IS NOT NULL AND e.longitude IS NOT NULL)`
+	}
+	return `NOT EXISTS (SELECT 1 FROM asset_exif e WHERE e.asset_id = a.id
+		AND e.latitude IS NOT NULL AND e.longitude IS NOT NULL)`
+}
+
 // assetWhereParts is assetWhere without the WHERE prefix or the join, so a query
 // that drives from another table (the person searches, which start at
 // asset_faces) can splice the same conditions onto its own FROM clause.
@@ -1528,9 +1577,20 @@ func (s *Store) HardDeleteAssets(ownerID string, ids []string) ([]string, error)
 // per row, no table lookups, and no temporary b-tree for the group. Formatting
 // the Immich bucket string is left to the caller.
 func timeBucketsQuery(f AssetFilter, order string) (string, []any) {
+	return timeBucketsQueryWhere(f, order, "")
+}
+
+// timeBucketsQueryWhere is timeBucketsQuery with one more AND condition spliced
+// onto its WHERE, which is how the hasCoordinates split reaches the same
+// statement. An empty extra leaves the query byte-identical to the unfiltered
+// form.
+func timeBucketsQueryWhere(f AssetFilter, order, extra string) (string, []any) {
 	filter, args := assetWhere(f)
 	if filter == "" {
 		filter = " WHERE 1 = 1"
+	}
+	if extra != "" {
+		filter += " AND " + extra
 	}
 	q := `SELECT substr(a.file_created_at, 1, 7) AS month, COUNT(*)
 		FROM assets a` + filter + ` GROUP BY month ORDER BY month ` + orderDirection(order)
@@ -1539,18 +1599,28 @@ func timeBucketsQuery(f AssetFilter, order string) (string, []any) {
 
 // GetTimeBuckets groups an owner's assets into monthly timeline buckets.
 func (s *Store) GetTimeBuckets(ownerID, albumID string, isFav, isTrashed *bool, visibility, order string) ([]TimeBucket, error) {
-	// The common timeline request has no album, favourite or search filter, so
-	// it can read the pre-aggregated monthly counts maintained by triggers.
-	if ownerID != "" && albumID == "" && isFav == nil && isTrashed != nil && visibility != "" {
-		return s.monthCounts(ownerID, visibility, *isTrashed, order)
-	}
-	q, args := timeBucketsQuery(AssetFilter{
+	return s.GetTimeBucketsWithFilter(TimeBucketFilter{
 		OwnerID:    ownerID,
 		AlbumID:    albumID,
 		IsFavorite: isFav,
 		IsTrashed:  isTrashed,
 		Visibility: visibility,
-	}, order)
+		Order:      order,
+	})
+}
+
+// GetTimeBucketsWithFilter is GetTimeBuckets for a full filter, notably the
+// hasCoordinates split of the map view.
+func (s *Store) GetTimeBucketsWithFilter(f TimeBucketFilter) ([]TimeBucket, error) {
+	// The common timeline request has no album, favourite or search filter, so
+	// it can read the pre-aggregated monthly counts maintained by triggers.
+	// A hasCoordinates test disqualifies that path: asset_month_counts is keyed
+	// by month alone, so it has no way to count the geotagged rows of a month.
+	if f.OwnerID != "" && f.AlbumID == "" && f.IsFavorite == nil && f.IsTrashed != nil &&
+		f.Visibility != "" && f.HasCoordinates == nil {
+		return s.monthCounts(f.OwnerID, f.Visibility, *f.IsTrashed, f.Order)
+	}
+	q, args := timeBucketsQueryWhere(f.assetFilter(), f.Order, hasCoordinatesClause(f.HasCoordinates))
 	rows, err := s.reader().Query(q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: time buckets: %w", err)
@@ -1693,24 +1763,32 @@ type TimeBucketRow struct {
 // cost sixteen round trips and thousands of fields nobody read. The LEFT JOIN
 // here carries only the three EXIF columns the page returns.
 func (s *Store) GetTimeBucketRows(ownerID, timeBucket, albumID string, isFav, isTrashed *bool, visibility, order string) ([]TimeBucketRow, error) {
-	start, err := parseBucket(timeBucket)
-	if err != nil {
-		return nil, err
-	}
-	filter, args := assetWhere(AssetFilter{
+	return s.GetTimeBucketRowsWithFilter(TimeBucketFilter{
+		TimeBucket: timeBucket,
 		OwnerID:    ownerID,
 		AlbumID:    albumID,
 		IsFavorite: isFav,
 		IsTrashed:  isTrashed,
 		Visibility: visibility,
+		Order:      order,
 	})
+}
+
+// GetTimeBucketRowsWithFilter is GetTimeBucketRows for a full filter, notably
+// the hasCoordinates split of the map view.
+func (s *Store) GetTimeBucketRowsWithFilter(f TimeBucketFilter) ([]TimeBucketRow, error) {
+	start, err := parseBucket(f.TimeBucket)
+	if err != nil {
+		return nil, err
+	}
+	filter, args := f.where()
 	and := " WHERE "
 	if filter != "" {
 		and = " AND "
 	}
 	filter += and + "a.file_created_at >= ? AND a.file_created_at < ?"
 	args = append(args, ts(start), ts(start.AddDate(0, 1, 0)))
-	dir := orderDirection(order)
+	dir := orderDirection(f.Order)
 	q := `SELECT a.id, a.owner_id, a.type, a.thumbhash, a.file_created_at,
 			a.duration_ms, a.width, a.height, a.is_favorite, a.visibility,
 			a.live_photo_video_id, a.deleted_at, e.city, e.country, e.projection_type

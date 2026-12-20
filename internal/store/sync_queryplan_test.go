@@ -139,6 +139,17 @@ func TestSyncQueryPlans(t *testing.T) {
 			want:  []string{"USING INDEX idx_album_assets_update"},
 		},
 		{
+			// The album pin moves update_id, which is what carries it to the
+			// phone, so this stream has to keep paging in cursor order once a
+			// user starts pinning. The correlated live-count subquery in
+			// albumSelectColumns rides along and probes album_assets by its
+			// primary key; it must not turn the page into a sort.
+			name:  "ListAlbumsAfter",
+			query: listAlbumsAfterSQL,
+			args:  []any{owner.ID, owner.ID, ""},
+			want:  []string{"USING INDEX idx_albums_update"},
+		},
+		{
 			// The album v2 and album-exif streams page album links and then read
 			// the asset rows they named. This is that read: it must stay a
 			// primary-key seek per row, never a scan of assets.

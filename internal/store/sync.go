@@ -246,11 +246,15 @@ func (s *Store) ListAssetExifsAfter(ownerID, afterUpdateID string, limit int) ([
 const albumAccessSQL = `(al.owner_id = ? OR EXISTS (
 	SELECT 1 FROM album_users au2 WHERE au2.album_id = al.id AND au2.user_id = ?))`
 
+// listAlbumsAfterSQL streams albums visible to a user. idx_albums_update covers
+// update_id, which is the cursor and the sort, so a page is one range walk.
+var listAlbumsAfterSQL = `SELECT ` + albumSelectColumns + ` FROM albums al
+	WHERE al.deleted_at IS NULL AND ` + albumAccessSQL + ` AND al.update_id > ?
+	ORDER BY al.update_id ASC`
+
 // ListAlbumsAfter streams albums visible to a user.
 func (s *Store) ListAlbumsAfter(userID, afterUpdateID string) ([]Album, error) {
-	rows, err := s.reader().Query(`SELECT `+albumSelectColumns+` FROM albums al
-		WHERE al.deleted_at IS NULL AND `+albumAccessSQL+` AND al.update_id > ?
-		ORDER BY al.update_id ASC`, userID, userID, afterUpdateID)
+	rows, err := s.reader().Query(listAlbumsAfterSQL, userID, userID, afterUpdateID)
 	if err != nil {
 		return nil, fmt.Errorf("store: list albums after: %w", err)
 	}

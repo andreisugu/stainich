@@ -205,6 +205,10 @@ type Album struct {
 	UpdatedAt         time.Time  `json:"updatedAt"`
 	UpdateID          string     `json:"updateId"`
 	AssetCount        int        `json:"assetCount,omitempty"`
+	// IsPinned floats the album to the top of the list. Immich's client sorts
+	// pinned albums first itself, so the flag travels through sync and the
+	// store's own listing honours it too.
+	IsPinned bool `json:"isPinned"`
 }
 
 // AlbumUser represents album sharing membership.
@@ -328,6 +332,27 @@ type AssetFilter struct {
 type TimeBucket struct {
 	TimeBucket string `json:"timeBucket"` // YYYY-MM-01T00:00:00.000Z
 	Count      int    `json:"count"`
+}
+
+// TimeBucketFilter is the argument list of the timeline queries plus the filters
+// that arrived later. The older GetTimeBuckets and GetTimeBucketRows keep their
+// positional signatures and build one of these, so callers that predate
+// hasCoordinates are untouched.
+type TimeBucketFilter struct {
+	OwnerID string
+	// TimeBucket is the month a *Rows query pages; the bucket listings ignore
+	// it.
+	TimeBucket string
+	AlbumID    string
+	IsFavorite *bool
+	IsTrashed  *bool
+	Visibility string
+	Order      string
+	// HasCoordinates restricts the result to assets whose EXIF row carries both
+	// latitude and longitude (true) or to those without a position (false). nil
+	// means no restriction, which is also what keeps the asset_month_counts
+	// fast path available: those counts are keyed by month, not by position.
+	HasCoordinates *bool
 }
 
 // Stats summarizes library storage & asset counts.

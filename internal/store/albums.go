@@ -12,6 +12,9 @@ var albumColumns = []string{
 	"id", "owner_id", "name", "description", "thumbnail_asset_id",
 	"is_activity_enabled", "sort_order", "deleted_at", "created_at",
 	"updated_at", "update_id",
+	// is_pinned is the v4 album pin. It is the last column because the pin
+	// arrived after the table did; see scanAlbum for the read order.
+	"is_pinned",
 }
 
 // albumBaseSelectColumns is an album row without its asset count. Single-album
@@ -48,16 +51,18 @@ func scanAlbum(sc rowScanner) (*Album, error) {
 		al        Album
 		thumb     sql.NullString
 		activity  int
+		pinned    int
 		deletedAt sql.NullString
 		createdAt string
 		updatedAt string
 	)
 	if err := sc.Scan(&al.ID, &al.OwnerID, &al.Name, &al.Description, &thumb,
 		&activity, &al.Order, &deletedAt, &createdAt, &updatedAt,
-		&al.UpdateID, &al.AssetCount); err != nil {
+		&al.UpdateID, &pinned, &al.AssetCount); err != nil {
 		return nil, err
 	}
 	al.IsActivityEnabled = i2b(activity)
+	al.IsPinned = i2b(pinned)
 	al.ThumbnailAssetID = strPtr(thumb)
 	var err error
 	if al.DeletedAt, err = nullTime(deletedAt); err != nil {
@@ -76,7 +81,7 @@ func albumArgs(al *Album) []any {
 	return []any{
 		al.ID, al.OwnerID, al.Name, al.Description, nullStr(al.ThumbnailAssetID),
 		b2i(al.IsActivityEnabled), al.Order, tsPtr(al.DeletedAt),
-		ts(al.CreatedAt), ts(al.UpdatedAt), al.UpdateID,
+		ts(al.CreatedAt), ts(al.UpdatedAt), al.UpdateID, b2i(al.IsPinned),
 	}
 }
 
@@ -321,16 +326,21 @@ func (s *Store) GetAlbum(id string, includeAssets bool) (*Album, []Asset, []Albu
 	return al, assets, users, nil
 }
 
-// ListAlbums returns owned and shared albums, newest first, with live asset
-// counts. The count comes from a single grouped join over album_assets: the
-// per-album correlated subquery this replaces spent 7.9 s counting 9700 links
-// across 123 albums, because every count re-probed the assets table per link.
+// ListAlbums returns owned and shared albums, pinned first and then newest
+// first, with live asset counts. The count comes from a single grouped join over
+// album_assets: the per-album correlated subquery this replaces spent 7.9 s
+// counting 9700 links across 123 albums, because every count re-probed the
+// assets table per link.
 //
 // The grouped pass is scoped to the albums this user can see and counts only
 // live, unlocked assets. Aggregating every album_assets row in the database left
 // the count subquery walking links of other users' and deleted albums for a
 // number it then threw away, and it counted locked photos the album's own asset
 // list hides.
+//
+// The pinned albums lead because that is what a pin is for; is_pinned DESC then
+// created_at DESC leaves the unpinned albums in exactly the order they were in
+// before pinning existed, so nothing that reads this list reorders.
 func (s *Store) ListAlbums(userID string) ([]Album, error) {
 	rows, err := s.reader().Query(`SELECT `+albumBaseSelectColumns+`, COALESCE(live.n, 0)
 		FROM albums al
@@ -348,7 +358,7 @@ func (s *Store) ListAlbums(userID string) ([]Album, error) {
 		WHERE al.deleted_at IS NULL
 		  AND (al.owner_id = ? OR EXISTS (
 			SELECT 1 FROM album_users au WHERE au.album_id = al.id AND au.user_id = ?))
-		ORDER BY al.created_at DESC, al.id DESC`, userID, userID, userID, userID)
+		ORDER BY al.is_pinned DESC, al.created_at DESC, al.id DESC`, userID, userID, userID, userID)
 	if err != nil {
 		return nil, fmt.Errorf("store: list albums: %w", err)
 	}
@@ -552,6 +562,26 @@ func (s *Store) UpdateAlbum(userID, id string, name, desc, thumbAssetID, order *
 		return nil, err
 	}
 	return s.getAlbumMeta(id)
+}
+
+// SetAlbumPinned pins or unpins an album for its owner.
+//
+// update_id moves with the pin, which is what makes it reach the phone:
+// AlbumsV3 pages rows past the client's cursor, so a pin that only touched
+// is_pinned would never be streamed and the app would keep showing the old
+// order until something else changed the album. updated_at moves with it
+// because the row really is newer.
+func (s *Store) SetAlbumPinned(ownerID, albumID string, pinned bool) (*Album, error) {
+	res, err := s.db.Exec(`UPDATE albums SET is_pinned = ?, updated_at = ?, update_id = ?
+		WHERE id = ? AND owner_id = ? AND deleted_at IS NULL`,
+		b2i(pinned), ts(time.Now().UTC()), NewUpdateID(), albumID, ownerID)
+	if err != nil {
+		return nil, fmt.Errorf("store: set album pinned: %w", err)
+	}
+	if err := s.requireAffected(res, "album", albumID); err != nil {
+		return nil, err
+	}
+	return s.getAlbumMeta(albumID)
 }
 
 func (s *Store) getAlbumMeta(id string) (*Album, error) {
