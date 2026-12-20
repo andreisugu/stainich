@@ -212,8 +212,9 @@ def call(method, path, body=None, headers=None, token=None, admin=False,
             collected.setdefault(name.lower(), []).append(value)
         return Reply(response.status, raw, collected, seconds)
     except Exception as err:  # a transport failure is a failed check, not a crash
+        # Exception text can contain a request URL with share keys or passwords.
         return Reply(0, b"", {}, time.monotonic() - started,
-                     "%s: %s" % (type(err).__name__, err))
+                     type(err).__name__)
     finally:
         if connection is not None:
             connection.close()
@@ -2170,14 +2171,14 @@ def main():
 try:
     main()
 except Exception as err:
-    print("verify-all-live: unexpected failure: %s: %s" % (type(err).__name__, err),
+    print("verify-all-live: unexpected failure: %s" % type(err).__name__,
           file=sys.stderr)
     STATE["failures"] += 1
 finally:
     try:
         cleanup()
     except Exception as err:
-        print("verify-all-live: cleanup failed: %s: %s" % (type(err).__name__, err),
+        print("verify-all-live: cleanup failed: %s" % type(err).__name__,
               file=sys.stderr)
         STATE["failures"] += 1
 
