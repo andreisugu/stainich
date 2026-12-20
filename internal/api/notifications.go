@@ -8,6 +8,16 @@ import (
 	"github.com/andreisugu/stainich/internal/store"
 )
 
+// handleAppriseTags reports the server-side Apprise tag configuration. The
+// current server has no Apprise relay configured, so the v4 client receives an
+// explicit disabled response rather than a missing route or a null tag list.
+func (h *Handler) handleAppriseTags(w http.ResponseWriter, r *http.Request) {
+	if auth := h.requireUser(w, r); auth == nil {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "tags": []any{}})
+}
+
 func notificationToDTO(n *store.Notification) map[string]any {
 	var data any = map[string]any{}
 	if n.Data != "" {

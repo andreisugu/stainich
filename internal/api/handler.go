@@ -57,8 +57,8 @@ func (m *routeMux) patternContains(substr string) []string {
 	return out
 }
 
-// New constructs the Stainich HTTP handler and registers every Immich v3.4.2
-// compatible route plus the Stainich admin endpoints.
+// New constructs the Stainich HTTP handler and registers the Immich v4.0.0
+// compatible routes plus the Stainich admin endpoints.
 // maintenanceActive reports the cached maintenance flag, loading it from meta on
 // first use. The flag lives in the database, but reading it per request would put
 // a query in front of every thumbnail; the toggle refreshes this copy instead.
@@ -229,6 +229,8 @@ func (h *Handler) registerRoutes() {
 
 	// ---- Auth ----
 	mux.HandleFunc("POST /api/auth/login", h.handleLogin)
+	mux.HandleFunc("POST /api/auth/code", h.handleAuthCodeCreate)
+	mux.HandleFunc("POST /api/auth/exchange", h.handleAuthCodeExchange)
 	mux.HandleFunc("POST /api/auth/logout", h.handleLogout)
 	mux.HandleFunc("POST /api/auth/admin-sign-up", h.handleAdminSignUp)
 	mux.HandleFunc("POST /api/auth/validateToken", h.handleValidateToken)
@@ -280,6 +282,7 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("POST /api/sessions", h.handleCreateSession)
 	mux.HandleFunc("DELETE /api/sessions", h.handleDeleteAllSessions)
 	mux.HandleFunc("PUT /api/sessions/{id}", h.handleUpdateSession)
+	mux.HandleFunc("PATCH /api/sessions/{id}", h.handleUpdateSession)
 	mux.HandleFunc("DELETE /api/sessions/{id}", h.handleDeleteSession)
 	mux.HandleFunc("POST /api/sessions/{id}/lock", h.handleLockSession)
 	mux.HandleFunc("GET /api/api-keys", h.handleListAPIKeys)
@@ -288,6 +291,7 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("GET /api/api-keys/me", h.handleGetMyAPIKey)
 	mux.HandleFunc("GET /api/api-keys/{id}", h.handleGetAPIKey)
 	mux.HandleFunc("PUT /api/api-keys/{id}", h.handleUpdateAPIKey)
+	mux.HandleFunc("PATCH /api/api-keys/{id}", h.handleUpdateAPIKey)
 	mux.HandleFunc("POST /api/api-keys/{id}/rotate", h.handleRotateAPIKey)
 
 	// ---- Users ----
@@ -314,6 +318,7 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("GET /api/admin/users/{id}/statistics", h.handleAdminUserStatistics)
 	mux.HandleFunc("GET /api/admin/users/{id}/preferences", h.handleAdminUserPreferences)
 	mux.HandleFunc("PUT /api/admin/users/{id}/preferences", h.handleAdminUpdateUserPreferences)
+	mux.HandleFunc("PATCH /api/admin/users/{id}/preferences", h.handleAdminUpdateUserPreferences)
 	mux.HandleFunc("GET /api/admin/config", h.handleAdminConfig)
 	mux.HandleFunc("GET /api/admin/config/defaults", h.handleAdminConfigDefaults)
 	mux.HandleFunc("GET /api/admin/maintenance/status", h.handleAdminMaintenanceStatus)
@@ -344,6 +349,7 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("POST /api/admin/database-backups/start-restore", h.handleStartRestore)
 	mux.HandleFunc("POST /api/admin/users", h.handleAdminCreateUser)
 	mux.HandleFunc("PUT /api/admin/users/{id}", h.handleAdminUpdateUser)
+	mux.HandleFunc("PATCH /api/admin/users/{id}", h.handleAdminUpdateUser)
 	mux.HandleFunc("DELETE /api/admin/users/{id}", h.handleAdminDeleteUser)
 
 	// ---- Sync v2 ----
@@ -366,12 +372,16 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("DELETE /api/stacks", h.handleDeleteAllStacks)
 	mux.HandleFunc("GET /api/stacks/{id}", h.handleGetStack)
 	mux.HandleFunc("PUT /api/stacks/{id}", h.handleUpdateStack)
+	mux.HandleFunc("PATCH /api/stacks/{id}", h.handleUpdateStack)
 	mux.HandleFunc("DELETE /api/stacks/{id}", h.handleDeleteStack)
 	mux.HandleFunc("DELETE /api/stacks/{id}/assets/{assetId}", h.handleRemoveStackAsset)
 	mux.HandleFunc("GET /api/tags", h.handleListTags)
 	mux.HandleFunc("POST /api/tags", h.handleCreateTag)
 	mux.HandleFunc("PUT /api/tags", h.handleUpsertTags)
 	mux.HandleFunc("PUT /api/tags/assets", h.handleTagAssetsBulk)
+	mux.HandleFunc("PATCH /api/tags/{id}", h.handleUpdateTag)
+	mux.HandleFunc("DELETE /api/tags/assets", h.handleBulkUntagAssets)
+	mux.HandleFunc("POST /api/tags/assets/search", h.handleTagsForAssets)
 	mux.HandleFunc("GET /api/tags/{id}", h.handleGetTag)
 	mux.HandleFunc("PUT /api/tags/{id}", h.handleUpdateTag)
 	mux.HandleFunc("DELETE /api/tags/{id}", h.handleDeleteTag)
@@ -381,6 +391,7 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("POST /api/libraries", h.handleCreateLibrary)
 	mux.HandleFunc("GET /api/libraries/{id}", h.handleGetLibrary)
 	mux.HandleFunc("PUT /api/libraries/{id}", h.handleUpdateLibrary)
+	mux.HandleFunc("PATCH /api/libraries/{id}", h.handleUpdateLibrary)
 	mux.HandleFunc("DELETE /api/libraries/{id}", h.handleDeleteLibrary)
 	mux.HandleFunc("POST /api/libraries/{id}/scan", h.handleScanLibrary)
 	mux.HandleFunc("GET /api/libraries/{id}/statistics", h.handleLibraryStatistics)
@@ -388,6 +399,7 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("GET /api/notifications", h.handleListNotifications)
 	mux.HandleFunc("PUT /api/notifications", h.handleUpdateNotifications)
 	mux.HandleFunc("DELETE /api/notifications", h.handleDeleteNotifications)
+	mux.HandleFunc("GET /api/notifications/apprise/tags", h.handleAppriseTags)
 	mux.HandleFunc("GET /api/notifications/{id}", h.handleGetNotification)
 	mux.HandleFunc("PUT /api/notifications/{id}", h.handleUpdateNotifications)
 	mux.HandleFunc("DELETE /api/notifications/{id}", h.handleDeleteNotifications)
@@ -455,6 +467,7 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("PUT /api/albums/assets", h.handleBulkAddAlbumsAssets)
 	mux.HandleFunc("GET /api/albums/{id}", h.handleGetAlbum)
 	mux.HandleFunc("GET /api/albums/{id}/map-markers", h.handleAlbumMapMarkers)
+	mux.HandleFunc("PUT /api/albums/{id}", h.handleUpdateAlbum)
 	mux.HandleFunc("PATCH /api/albums/{id}", h.handleUpdateAlbum)
 	mux.HandleFunc("DELETE /api/albums/{id}", h.handleDeleteAlbum)
 	mux.HandleFunc("PUT /api/albums/{id}/assets", h.handleAddAlbumAssets)
@@ -507,6 +520,7 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("GET /api/memories/statistics", h.handleMemoryStatistics)
 	mux.HandleFunc("GET /api/memories/{id}", h.handleGetMemory)
 	mux.HandleFunc("PUT /api/memories/{id}", h.handleUpdateMemory)
+	mux.HandleFunc("PATCH /api/memories/{id}", h.handleUpdateMemory)
 	mux.HandleFunc("DELETE /api/memories/{id}", h.handleDeleteMemory)
 	mux.HandleFunc("PUT /api/memories/{id}/assets", h.handleAddMemoryAssets)
 	mux.HandleFunc("DELETE /api/memories/{id}/assets", h.handleRemoveMemoryAssets)

@@ -20,6 +20,7 @@ const syncPageSize = 500
 // syncTypesOrder mirrors Immich's SYNC_TYPES_ORDER so multi-type requests are
 // streamed in the order the official mobile client expects.
 var syncTypesOrder = []string{
+	"PendingResetV1",
 	"AuthUsersV1",
 	"AuthUsersV2",
 	"UsersV1",
@@ -34,6 +35,7 @@ var syncTypesOrder = []string{
 	"AlbumAssetsV2",
 	"AlbumsV1",
 	"AlbumsV2",
+	"AlbumsV3",
 	"AlbumUsersV1",
 	"AlbumToAssetsV1",
 	"AssetExifsV1",
@@ -351,19 +353,20 @@ func (h *Handler) handleSyncStream(w http.ResponseWriter, r *http.Request) {
 	// block, which decodes to the empty prefix the stream then extends.
 	out.flush()
 
-	if sess.IsPendingSync && !body.Reset {
-		// Force the client to drop its cache; it acks SyncResetV1 and re-requests.
+	wanted := make(map[string]bool, len(body.Types))
+	for _, t := range body.Types {
+		wanted[t] = true
+	}
+	pendingReset := sess.IsPendingSync && !body.Reset
+	if pendingReset && !wanted["PendingResetV1"] {
+		// Legacy clients do not know PendingResetV1. Preserve their original
+		// full-reset handshake unless they explicitly requested the v4 event.
 		if out.emit("SyncResetV1", "reset", struct{}{}) != nil {
 			return
 		}
 		_ = out.emit("SyncCompleteV1", store.NewUpdateID(), struct{}{})
 		out.flush()
 		return
-	}
-
-	wanted := make(map[string]bool, len(body.Types))
-	for _, t := range body.Types {
-		wanted[t] = true
 	}
 
 	for _, reqType := range syncTypesOrder {
@@ -375,7 +378,7 @@ func (h *Handler) handleSyncStream(w http.ResponseWriter, r *http.Request) {
 		if err := ctx.Err(); err != nil {
 			return
 		}
-		if err := h.streamSyncType(ctx, out, auth.User.ID, reqType, ackByType); err != nil {
+		if err := h.streamSyncTypePending(ctx, out, auth.User.ID, reqType, ackByType, pendingReset); err != nil {
 			// Client disconnected, shutdown, or the store failed; stop quietly.
 			return
 		}
@@ -394,7 +397,16 @@ func (h *Handler) handleSyncStream(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) streamSyncType(ctx context.Context, out *syncStream, ownerID, reqType string, acks map[string]string) error {
+	return h.streamSyncTypePending(ctx, out, ownerID, reqType, acks, false)
+}
+
+func (h *Handler) streamSyncTypePending(ctx context.Context, out *syncStream, ownerID, reqType string, acks map[string]string, pendingReset bool) error {
 	switch reqType {
+	case "PendingResetV1":
+		if !pendingReset {
+			return nil
+		}
+		return out.emit("SyncPendingResetV1", store.NewUpdateID(), struct{}{})
 	case "AuthUsersV1":
 		return h.streamAuthUsers(ctx, out, ownerID, false, acks)
 	case "AuthUsersV2":
@@ -409,6 +421,8 @@ func (h *Handler) streamSyncType(ctx context.Context, out *syncStream, ownerID, 
 		return h.streamAlbums(ctx, out, ownerID, false, acks)
 	case "AlbumsV2":
 		return h.streamAlbums(ctx, out, ownerID, true, acks)
+	case "AlbumsV3":
+		return h.streamAlbumsV3(ctx, out, ownerID, acks)
 	case "AlbumUsersV1":
 		return h.streamAlbumUsers(ctx, out, ownerID, acks)
 	case "AlbumToAssetsV1":
@@ -609,6 +623,18 @@ func (h *Handler) streamAssetExifs(ctx context.Context, out *syncStream, ownerID
 }
 
 func (h *Handler) streamAlbums(ctx context.Context, out *syncStream, userID string, v2 bool, acks map[string]string) error {
+	version := 1
+	if v2 {
+		version = 2
+	}
+	return h.streamAlbumsVersion(ctx, out, userID, version, acks)
+}
+
+func (h *Handler) streamAlbumsV3(ctx context.Context, out *syncStream, userID string, acks map[string]string) error {
+	return h.streamAlbumsVersion(ctx, out, userID, 3, acks)
+}
+
+func (h *Handler) streamAlbumsVersion(ctx context.Context, out *syncStream, userID string, version int, acks map[string]string) error {
 	deletes, err := h.st.ListSyncDeletesAfter(userID, "AlbumDeleteV1", checkpointUpdateID(acks, "AlbumDeleteV1"))
 	if err != nil {
 		return err
@@ -624,8 +650,10 @@ func (h *Handler) streamAlbums(ctx context.Context, out *syncStream, userID stri
 	}
 
 	entityType := "AlbumV1"
-	if v2 {
+	if version == 2 {
 		entityType = "AlbumV2"
+	} else if version == 3 {
+		entityType = "AlbumV3"
 	}
 	albums, err := h.st.ListAlbumsAfter(userID, checkpointUpdateID(acks, entityType))
 	if err != nil {
@@ -637,9 +665,12 @@ func (h *Handler) streamAlbums(ctx context.Context, out *syncStream, userID stri
 		}
 		al := &albums[i]
 		var data any
-		if v2 {
+		switch version {
+		case 2:
 			data = syncAlbumV2Data(al)
-		} else {
+		case 3:
+			data = syncAlbumV3Data(al)
+		default:
 			data = syncAlbumV1Data(al)
 		}
 		if err := out.emit(entityType, al.UpdateID, data); err != nil {
@@ -1384,6 +1415,20 @@ type albumV2DTO struct {
 	Order             string  `json:"order"`
 }
 
+// albumV3DTO is AlbumV2 plus the v4 pinning flag. Keep it a separate wire type:
+// adding isPinned to AlbumV2 would change the legacy sync contract.
+type albumV3DTO struct {
+	ID                string  `json:"id"`
+	Name              string  `json:"name"`
+	Description       string  `json:"description"`
+	CreatedAt         string  `json:"createdAt"`
+	UpdatedAt         string  `json:"updatedAt"`
+	ThumbnailAssetID  *string `json:"thumbnailAssetId"`
+	IsActivityEnabled bool    `json:"isActivityEnabled"`
+	Order             string  `json:"order"`
+	IsPinned          bool    `json:"isPinned"`
+}
+
 func syncAlbumV1Data(al *store.Album) albumV1DTO {
 	return albumV1DTO{
 		ID:                al.ID,
@@ -1408,6 +1453,21 @@ func syncAlbumV2Data(al *store.Album) albumV2DTO {
 		ThumbnailAssetID:  al.ThumbnailAssetID,
 		IsActivityEnabled: al.IsActivityEnabled,
 		Order:             syncAlbumOrder(al.Order),
+	}
+}
+
+func syncAlbumV3Data(al *store.Album) albumV3DTO {
+	v2 := syncAlbumV2Data(al)
+	return albumV3DTO{
+		ID:                v2.ID,
+		Name:              v2.Name,
+		Description:       v2.Description,
+		CreatedAt:         v2.CreatedAt,
+		UpdatedAt:         v2.UpdatedAt,
+		ThumbnailAssetID:  v2.ThumbnailAssetID,
+		IsActivityEnabled: v2.IsActivityEnabled,
+		Order:             v2.Order,
+		IsPinned:          al.IsPinned,
 	}
 }
 

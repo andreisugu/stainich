@@ -3,6 +3,7 @@ package api
 import (
 	"errors"
 	"net/http"
+	"sort"
 	"strings"
 
 	"github.com/andreisugu/stainich/internal/store"
@@ -193,6 +194,80 @@ func (h *Handler) handleTagAssetsBulk(w http.ResponseWriter, r *http.Request) {
 		count += added
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"count": count})
+}
+
+// handleBulkUntagAssets answers DELETE /tags/assets. Unlike the single-tag
+// route, the v4 bulk operation reports how many links were actually removed.
+func (h *Handler) handleBulkUntagAssets(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	var body struct {
+		AssetIDs []string `json:"assetIds"`
+		TagIDs   []string `json:"tagIds"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	removed, err := h.st.BulkUntagAssets(auth.User.ID, body.TagIDs, body.AssetIDs)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "tag not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not untag assets")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"count": removed})
+}
+
+// handleTagsForAssets answers POST /tags/assets/search. Immich v4 returns one
+// row per tag, with the requested asset ids grouped under that tag, rather than
+// the asset-id map used by the store internally.
+func (h *Handler) handleTagsForAssets(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	var body struct {
+		AssetIDs []string `json:"assetIds"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	byAsset, err := h.st.TagsForAssets(auth.User.ID, body.AssetIDs)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not read tags for assets")
+		return
+	}
+	assetsByTag := make(map[string][]string)
+	seenAssets := make(map[string]struct{}, len(body.AssetIDs))
+	for _, assetID := range body.AssetIDs {
+		if _, seen := seenAssets[assetID]; seen {
+			continue
+		}
+		seenAssets[assetID] = struct{}{}
+		for _, tag := range byAsset[assetID] {
+			assetsByTag[tag.ID] = append(assetsByTag[tag.ID], assetID)
+		}
+	}
+	tagIDs := make([]string, 0, len(assetsByTag))
+	for tagID := range assetsByTag {
+		tagIDs = append(tagIDs, tagID)
+	}
+	sort.Strings(tagIDs)
+	out := make([]map[string]any, 0, len(tagIDs))
+	for _, tagID := range tagIDs {
+		ids := assetsByTag[tagID]
+		if ids == nil {
+			ids = []string{}
+		}
+		out = append(out, map[string]any{"tagId": tagID, "assetIds": ids})
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // handleTagAssets answers PUT /tags/{id}/assets.

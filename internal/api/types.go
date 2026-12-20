@@ -1,4 +1,4 @@
-// Package api implements the Immich v3.4.2-compatible HTTP API plus Stainich
+// Package api implements the Immich v4.0.0-compatible HTTP API plus Stainich
 // admin endpoints (scan, backup, import status).
 package api
 
@@ -29,22 +29,24 @@ import (
 
 // ServerVersion is the Immich API compatibility target.
 const (
-	ImmichMajor = 3
-	ImmichMinor = 4
-	ImmichPatch = 2
+	ImmichMajor = 4
+	ImmichMinor = 0
+	ImmichPatch = 0
 	// ImmichFeatureLevel is what /server/version advertises. It is not the
 	// release version: clients use it to decide which optional endpoint
-	// families exist. Passkeys are implemented, so the level says so; the guard
-	// in capabilities_test.go fails the build if the level and the registered
-	// passkey routes ever disagree.
-	ImmichFeatureLevel = ServerFeatureLevelPasskeys
+	// families exist. Album pinning is implemented, so the level says so; the
+	// guard in capabilities_test.go keeps the advertisement tied to the route.
+	ImmichFeatureLevel = ServerFeatureLevelAlbumPinning
 	StainichVersion    = "1.0.0"
 )
 
-// Server feature levels from docs/immich-v3.4.2-ref/enum.ts (ServerFeatureLevel).
+// Server feature levels from the Immich v4.0.0 ServerFeatureLevel enum.
 const (
-	ServerFeatureLevelPassword = 1
-	ServerFeatureLevelPasskeys = 2
+	ServerFeatureLevelPassword         = 1
+	ServerFeatureLevelPasskeys         = 2
+	ServerFeatureLevelSyncPendingReset = 3
+	ServerFeatureLevelAlbumPinning     = 4
+	ServerFeatureLevelResumableUploads = 5
 )
 
 // Deps wires the concrete services into Handler.
@@ -76,7 +78,7 @@ type Deps struct {
 	Mailer *mailer.Config
 }
 
-// Handler serves all Immich v3.4.2 /api/* endpoints and delegates non-API paths
+// Handler serves all Immich v4.0.0 /api/* endpoints and delegates non-API paths
 // to the embedded Web UI.
 type Handler struct {
 	trustedProxies []*net.IPNet
@@ -86,6 +88,9 @@ type Handler struct {
 	// Access-Control-Allow-Origin at all.
 	allowedOrigins map[string]struct{}
 	authLimiter    *authRateLimiter
+	// authCodes is lazy: its map is allocated only when a phone-browser code is
+	// first created. It has no background cleanup goroutine.
+	authCodes authCodeStore
 	// passkeyChallenges holds the WebAuthn challenges this process issued. It is
 	// in memory on purpose: bounded in size and lifetime, and a restart cancels
 	// every outstanding ceremony.
@@ -242,7 +247,7 @@ func streamBaseIsPrivate(base string) bool {
 	return isPrivateOrTailnetIP(ip)
 }
 
-// ---- Shared Immich v3.4.2 DTO converters ----
+// ---- Shared Immich DTO converters (legacy shapes retained for sync) ----
 
 // publicProfilePath hides stale imported paths once the profile image has been
 // removed; the mobile app treats any non-empty profileImagePath as "has image".
@@ -438,6 +443,7 @@ func albumToDTO(al *store.Album, owner *store.User, users []store.AlbumUser, use
 		"hasSharedLink":         false,
 		"assetCount":            assetCount,
 		"isActivityEnabled":     al.IsActivityEnabled,
+		"isPinned":              al.IsPinned,
 		"order":                 order,
 	}
 	if owner != nil {

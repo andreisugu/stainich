@@ -29,13 +29,17 @@ func (h *Handler) handleUpdateMyUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Email       string `json:"email"`
-		Password    string `json:"password"`
-		Name        string `json:"name"`
-		AvatarColor string `json:"avatarColor"`
+		Email       string  `json:"email"`
+		Password    *string `json:"password"`
+		Name        string  `json:"name"`
+		AvatarColor string  `json:"avatarColor"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	if body.Password != nil && *body.Password == "" {
+		writeError(w, http.StatusBadRequest, "Password must not be empty")
 		return
 	}
 	user, err := h.st.UpdateUserProfile(auth.User.ID, strings.TrimSpace(body.Name), body.AvatarColor, nil, nil)
@@ -43,8 +47,8 @@ func (h *Handler) handleUpdateMyUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "Could not update profile")
 		return
 	}
-	if body.Password != "" {
-		if err := h.st.UpdateUserPassword(auth.User.ID, body.Password); err != nil {
+	if body.Password != nil {
+		if err := h.st.UpdateUserPassword(auth.User.ID, *body.Password); err != nil {
 			writeError(w, http.StatusInternalServerError, "Could not update password")
 			return
 		}
@@ -528,14 +532,18 @@ func (h *Handler) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) 
 	}
 	id := r.PathValue("id")
 	var body struct {
-		Email        string `json:"email"`
-		Password     string `json:"password"`
-		Name         string `json:"name"`
-		AvatarColor  string `json:"avatarColor"`
-		StorageLabel string `json:"storageLabel"`
+		Email        string  `json:"email"`
+		Password     *string `json:"password"`
+		Name         string  `json:"name"`
+		AvatarColor  string  `json:"avatarColor"`
+		StorageLabel string  `json:"storageLabel"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	if body.Password != nil && *body.Password == "" {
+		writeError(w, http.StatusBadRequest, "Password must not be empty")
 		return
 	}
 	user, err := h.st.UpdateUserProfile(id, strings.TrimSpace(body.Name), body.AvatarColor, nil, nil)
@@ -543,8 +551,8 @@ func (h *Handler) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusNotFound, "User not found")
 		return
 	}
-	if body.Password != "" {
-		if err := h.st.UpdateUserPassword(id, body.Password); err != nil {
+	if body.Password != nil {
+		if err := h.st.UpdateUserPassword(id, *body.Password); err != nil {
 			writeError(w, http.StatusInternalServerError, "Could not update password")
 			return
 		}
@@ -585,14 +593,18 @@ func (h *Handler) userUsageBytes(userID string) int64 {
 func prefsMetaKey(userID string) string      { return "prefs:" + userID }
 func onboardingMetaKey(userID string) string { return "onboarding:" + userID }
 
-// defaultPreferences mirrors the Immich v3.4.2 user preference defaults
-// (server/src/utils/preferences.ts getDefaultPreferences) exactly, including
-// every section required by UserPreferencesResponseDto. The mobile app's
-// generated Dart model does not tolerate missing required sections.
+// defaultPreferences mirrors the Immich v4.0.0 user preference defaults,
+// including every section required by UserPreferencesResponseDto. The mobile
+// app's generated Dart model does not tolerate missing required sections.
 func defaultPreferences() map[string]any {
 	return map[string]any{
 		"albums": map[string]any{"defaultAssetOrder": "desc"},
-		"cast":   map[string]any{"gCastEnabled": false},
+		"appriseNotifications": map[string]any{
+			"enabled": false, "tags": []any{},
+			"albumInvite": false, "albumUpdate": false, "tag": "",
+			"urls": []any{}, "useServerConfig": false,
+		},
+		"cast": map[string]any{"gCastEnabled": false},
 		"download": map[string]any{
 			"archiveSize": int64(4 * 1024 * 1024 * 1024), "includeEmbeddedVideos": false,
 		},

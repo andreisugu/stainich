@@ -3,7 +3,7 @@
 Stainich is a self-hosted photo and video library in a single static Go binary.
 The name is Old High German *stain*, "stone", with the *-ich* suffix: "strong as
 stone", following the same naming shape as Immich. It implements the Immich
-v3.4.2 HTTP API, so the official Immich mobile app can use it as its server,
+v4.0.0 HTTP API, so the official Immich mobile app can use it as its server,
 while originals stay on a WebDAV host and metadata stays in a local SQLite
 database. No Postgres, no Redis, no ML container, no ffmpeg.
 
@@ -27,9 +27,10 @@ database. No Postgres, no Redis, no ML container, no ffmpeg.
 
 ## Features
 
-**API surface.** 280 `/api` routes covering the Immich v3.4.2 mobile contract —
-262 of the 287 operations in the v3.4.2 OpenAPI document, as measured in
-`docs/api-parity.md`:
+**API surface.** 298 `/api` route patterns (299 non-root patterns including
+discovery), targeting the Immich v4.0.0 mobile contract with `featureLevel: 4`.
+The historical v3.4.2 ledger in `docs/api-parity.md` records 262 of 287 operations;
+the v4 additions are listed there:
 server info and version endpoints, password login, bearer/API-key/cookie auth,
 sessions, API keys, users and admin user management, asset upload with SHA-1
 deduplication, bulk-upload check, asset get/update/delete, trash and restore,
@@ -167,9 +168,9 @@ list, the stored JSON and per-type CSV exports read what that walk wrote.
   of the two keys; both or neither fails startup with a message naming them. A
   local deployment needs no `secrets_file`, and every route, scan and stream is
   the same code path on either backend.
-- **Version pinning.** The server reports Immich 3.4.2. An app that targets a
-  different API generation may call routes that do not exist here and get a
-  `404`, or expect fields this server does not send.
+- **Version pinning.** The server reports Immich 4.0.0 with `featureLevel: 4`.
+  An app that targets a different API generation may call routes that do not
+  exist here and get a `404`, or expect fields this server does not send.
 - **No email, OAuth or config editing** through the API. Settings live in
   `config.yml` and the server must be restarted. XMP sidecars are read on upload
   and optionally written back when `sidecar_write_back: true`.
@@ -312,7 +313,8 @@ stainich version
 
 ## Pointing the official Immich app at it
 
-1. Install the official Immich mobile app at a version that targets API 3.4.2.
+1. Install the official Immich mobile app at a version that targets API 4.0.0
+   (or a later compatible app).
 2. Enter your `public_url` (for example `https://photos.example.com`) as the
    server address. Do not append `/api`.
 3. Log in with the email and password created by `stainich user add`.
@@ -325,10 +327,11 @@ stainich version
    flow - timeline, albums, upload and backup, trash, shared links - is served
    by the routes listed above.
 
-The contract is pinned by `TestImmichV342MobileConformance`, which drives a real
-HTTP server, a real SQLite file and an in-memory WebDAV server rather than
-calling handlers directly. That test is the compatibility claim; it is not a
-substitute for trying your app version against your deployment.
+The legacy wire contract is pinned by `TestImmichV342MobileConformance`, and the
+v4.0.0 additions are pinned by the `TestV4*` tests. They drive a real HTTP
+server, a real SQLite file and an in-memory WebDAV server rather than calling
+handlers directly. Those tests are not a substitute for trying your app version
+against your deployment.
 
 ## Deployment notes
 

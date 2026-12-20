@@ -1,9 +1,12 @@
 package api
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
-// TestDefaultPreferencesMatchImmichV342 pins the response shape of
-// GET /api/users/me/preferences to the Immich v3.4.2 defaults
+// TestDefaultPreferencesMatchImmichV400 pins the response shape of
+// GET /api/users/me/preferences to the Immich v4.0.0 defaults
 // (server/src/utils/preferences.ts getDefaultPreferences).
 //
 // The generated Dart UserPreferencesResponseDto marks every top-level section
@@ -13,7 +16,7 @@ func TestDefaultPreferencesMatchImmichV342(t *testing.T) {
 	prefs := defaultPreferences()
 
 	wantTop := []string{
-		"albums", "cast", "download", "emailNotifications", "folders", "memories",
+		"albums", "appriseNotifications", "cast", "download", "emailNotifications", "folders", "memories",
 		"people", "purchase", "ratings", "recentlyAdded", "sharedLinks", "tags",
 	}
 	if len(prefs) != len(wantTop) {
@@ -26,7 +29,11 @@ func TestDefaultPreferencesMatchImmichV342(t *testing.T) {
 	}
 
 	want := map[string]map[string]any{
-		"albums":             {"defaultAssetOrder": "desc"},
+		"albums": {"defaultAssetOrder": "desc"},
+		"appriseNotifications": {
+			"enabled": false, "tags": []any{}, "albumInvite": false, "albumUpdate": false,
+			"tag": "", "urls": []any{}, "useServerConfig": false,
+		},
 		"cast":               {"gCastEnabled": false},
 		"download":           {"archiveSize": int64(4 * 1024 * 1024 * 1024), "includeEmbeddedVideos": false},
 		"emailNotifications": {"enabled": true, "albumInvite": true, "albumUpdate": true},
@@ -48,7 +55,7 @@ func TestDefaultPreferencesMatchImmichV342(t *testing.T) {
 				t.Errorf("%s.%s is missing", section, key)
 				continue
 			}
-			if gotValue != value {
+			if !reflect.DeepEqual(gotValue, value) {
 				t.Errorf("%s.%s = %#v, want %#v", section, key, gotValue, value)
 			}
 		}

@@ -320,6 +320,7 @@ type w5UpdateAlbumRequest struct {
 	Description           *string `json:"description"`
 	AlbumThumbnailAssetID *string `json:"albumThumbnailAssetId"`
 	IsActivityEnabled     *bool   `json:"isActivityEnabled"`
+	IsPinned              *bool   `json:"isPinned"`
 	Order                 *string `json:"order"`
 }
 
@@ -346,6 +347,17 @@ func (h *Handler) handleUpdateAlbum(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "could not update album")
 		}
 		return
+	}
+	if req.IsPinned != nil {
+		album, err = h.st.SetAlbumPinned(auth.User.ID, album.ID, *req.IsPinned)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "album not found")
+			} else {
+				writeError(w, http.StatusBadRequest, "could not update album pinning")
+			}
+			return
+		}
 	}
 	dto, _, _, err := h.w5AlbumByID(album.ID, true, auth)
 	if err != nil {

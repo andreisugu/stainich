@@ -6,9 +6,9 @@ import (
 	"testing"
 )
 
-// serverFeatureFlags is ServerFeaturesDto from
-// docs/immich-v3.4.2-ref/server.dto.ts, in schema order. The client decodes the
-// object as a whole, so every key must be present and boolean.
+// serverFeatureFlags is ServerFeaturesDto from the legacy reference, in schema
+// order. The client decodes the object as a whole, so every key must be present
+// and boolean; v4's feature-level additions are checked separately below.
 var serverFeatureFlags = []string{
 	"smartSearch", "duplicateDetection", "configFile", "facialRecognition",
 	"map", "backups", "trash", "reverseGeocoding", "importFaces", "oauth",
@@ -95,8 +95,13 @@ func TestAdvertisedCapabilitiesHaveRoutes(t *testing.T) {
 		t.Fatalf("featureLevel = %d (claims passkeys = %t) but passkey routes = %v",
 			ImmichFeatureLevel, claimsPasskeys, passkeyRoutes)
 	}
-	if ImmichFeatureLevel > ServerFeatureLevelPasskeys {
+	claimsAlbumPinning := ImmichFeatureLevel >= ServerFeatureLevelAlbumPinning
+	hasAlbumPatch := h.mux.hasPattern("PATCH /api/albums/{id}")
+	if claimsAlbumPinning && !hasAlbumPatch {
+		t.Fatalf("featureLevel = %d advertises album pinning without PATCH /api/albums/{id}", ImmichFeatureLevel)
+	}
+	if ImmichFeatureLevel > ServerFeatureLevelResumableUploads {
 		t.Fatalf("featureLevel = %d is above the highest defined level %d",
-			ImmichFeatureLevel, ServerFeatureLevelPasskeys)
+			ImmichFeatureLevel, ServerFeatureLevelResumableUploads)
 	}
 }

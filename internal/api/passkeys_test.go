@@ -605,7 +605,7 @@ func TestAdvertisedPasskeysNeedEveryRoute(t *testing.T) {
 			t.Errorf("%s is not registered", pattern)
 		}
 	}
-	if ImmichFeatureLevel != ServerFeatureLevelPasskeys {
-		t.Fatalf("featureLevel = %d, want %d", ImmichFeatureLevel, ServerFeatureLevelPasskeys)
+	if ImmichFeatureLevel < ServerFeatureLevelPasskeys {
+		t.Fatalf("featureLevel = %d, want at least %d for passkey routes", ImmichFeatureLevel, ServerFeatureLevelPasskeys)
 	}
 }

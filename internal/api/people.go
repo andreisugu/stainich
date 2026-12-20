@@ -87,6 +87,20 @@ type w5PersonUpdateRequest struct {
 	FeatureFace *string `json:"featureFaceAssetId"`
 }
 
+var errInvalidPersonBirthDate = errors.New("invalid birth date")
+
+// w5ParseBirthDate accepts only the ISO calendar date used by the v4 DTO. The
+// general timestamp parser is intentionally not used here: it also accepts
+// RFC3339 and several legacy date formats that the API schema rejects.
+func w5ParseBirthDate(value string) (time.Time, bool) {
+	value = strings.TrimSpace(value)
+	parsed, err := time.Parse("2006-01-02", value)
+	if err != nil || parsed.Format("2006-01-02") != value {
+		return time.Time{}, false
+	}
+	return parsed, true
+}
+
 // handleCreatePerson answers POST /api/people. Every field of the create schema
 // is optional, so an empty body is a valid nameless person: the app makes one
 // and renames it later, exactly as it would with a scanned person.
@@ -115,8 +129,8 @@ func (h *Handler) handleCreatePerson(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.BirthDate != nil {
 		if value := strings.TrimSpace(*req.BirthDate); value != "" {
-			birth := w5ParseTime(value)
-			if birth.IsZero() {
+			birth, ok := w5ParseBirthDate(value)
+			if !ok {
 				writeError(w, http.StatusBadRequest, "invalid birth date")
 				return
 			}
@@ -148,7 +162,17 @@ func (h *Handler) handleUpdatePerson(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	if req.BirthDate != nil && strings.TrimSpace(*req.BirthDate) != "" {
+		if _, ok := w5ParseBirthDate(*req.BirthDate); !ok {
+			writeError(w, http.StatusBadRequest, "invalid birth date")
+			return
+		}
+	}
 	person, err := h.w5ApplyPersonUpdate(auth.User.ID, id, &req)
+	if errors.Is(err, errInvalidPersonBirthDate) {
+		writeError(w, http.StatusBadRequest, "invalid birth date")
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusNotFound, "person not found")
 		return
@@ -176,7 +200,11 @@ func (h *Handler) w5ApplyPersonUpdate(ownerID, id string, req *w5PersonUpdateReq
 	if req.BirthDate != nil {
 		if strings.TrimSpace(*req.BirthDate) == "" {
 			person.BirthDate = nil
-		} else if parsed := w5ParseTime(*req.BirthDate); !parsed.IsZero() {
+		} else {
+			parsed, ok := w5ParseBirthDate(*req.BirthDate)
+			if !ok {
+				return nil, errInvalidPersonBirthDate
+			}
 			person.BirthDate = &parsed
 		}
 	}
@@ -227,6 +255,10 @@ func (h *Handler) handleUpdatePeople(w http.ResponseWriter, r *http.Request) {
 			Color:      item.Color,
 		}
 		person, err := h.w5ApplyPersonUpdate(auth.User.ID, item.ID, &update)
+		if errors.Is(err, errInvalidPersonBirthDate) {
+			writeError(w, http.StatusBadRequest, "invalid birth date")
+			return
+		}
 		if err != nil {
 			continue
 		}

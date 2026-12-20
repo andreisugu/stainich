@@ -1,6 +1,6 @@
 package api
 
-// Immich v3.4.2 mobile-app conformance test. It exercises the real HTTP stack
+// Immich mobile-app conformance test (legacy wire shapes plus the v4 layer). It exercises the real HTTP stack
 // (httptest server + SQLite on disk + an in-memory WebDAV server) rather than
 // calling handlers directly, so routing, auth and JSON shapes are covered.
 //
@@ -556,11 +556,11 @@ func TestImmichV342MobileConformance(t *testing.T) {
 		resp, body = w5Do(t, http.MethodGet, server.URL+"/api/server/version", "", nil, nil)
 		w5RequireStatus(t, "version", resp, http.StatusOK)
 		version := w5DecodeMap(t, body)
-		if version["major"] != float64(3) || version["minor"] != float64(4) || version["patch"] != float64(2) {
+		if version["major"] != float64(4) || version["minor"] != float64(0) || version["patch"] != float64(0) {
 			t.Fatalf("version = %#v", version)
 		}
-		if version["featureLevel"] != float64(ServerFeatureLevelPasskeys) {
-			t.Fatalf("featureLevel = %#v, want %d (passkey routes are registered)", version["featureLevel"], ServerFeatureLevelPasskeys)
+		if version["featureLevel"] != float64(ServerFeatureLevelAlbumPinning) {
+			t.Fatalf("featureLevel = %#v, want %d (album pinning routes are registered)", version["featureLevel"], ServerFeatureLevelAlbumPinning)
 		}
 		resp, _ = w5Do(t, http.MethodGet, server.URL+"/api/server/features", "", nil, nil)
 		w5RequireStatus(t, "features", resp, http.StatusOK)

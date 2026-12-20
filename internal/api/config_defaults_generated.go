@@ -1,8 +1,8 @@
 package api
 
-// Generated from the Immich v3.4.2 OpenAPI document: every section the app's
-// generated models require, with type-correct zero values. Handlers overlay the
-// values this server actually runs with.
+// Generated from the Immich v3.4.2 OpenAPI document and extended for the v4.0.0
+// DTO surface: every section the app's generated models require, with
+// type-correct zero values. Handlers overlay the values this server runs with.
 
 func w5AdminConfigDefaults() map[string]any {
 	return map[string]any{
@@ -47,17 +47,20 @@ func w5AdminConfigDefaults() map[string]any {
 			"extractEmbedded": false,
 			"fullsize": map[string]any{
 				"enabled":     false,
+				"effort":      0,
 				"format":      "jpeg",
 				"progressive": false,
 				"quality":     0,
 			},
 			"preview": map[string]any{
+				"effort":      0,
 				"format":      "jpeg",
 				"progressive": false,
 				"quality":     0,
 				"size":        0,
 			},
 			"thumbnail": map[string]any{
+				"effort":      0,
 				"format":      "jpeg",
 				"progressive": false,
 				"quality":     0,
@@ -186,14 +189,19 @@ func w5AdminConfigDefaults() map[string]any {
 			"enabled": false,
 		},
 		"nightlyTasks": map[string]any{
-			"clusterNewFaces":   false,
-			"databaseCleanup":   false,
-			"generateMemories":  false,
-			"missingThumbnails": false,
-			"startTime":         "",
-			"syncQuotaUsage":    false,
+			"clusterNewFaces":    false,
+			"databaseCleanup":    false,
+			"generateMemories":   false,
+			"missingThumbnails":  false,
+			"removeStaleUploads": false,
+			"startTime":          "",
+			"syncQuotaUsage":     false,
 		},
 		"notifications": map[string]any{
+			"apprise": map[string]any{
+				"configId": "", "enabled": false, "password": "", "timeout": 0,
+				"url": "", "username": "",
+			},
 			"smtp": map[string]any{
 				"enabled": false,
 				"from":    "",
@@ -267,6 +275,10 @@ func w5AdminConfigDefaults() map[string]any {
 			"days":    0,
 			"enabled": false,
 		},
+		"upload": map[string]any{
+			"enabled": false, "maxSize": 0,
+			"maxAge": 0, "maxAppendSize": nil, "minAppendSize": nil, "minSize": 0,
+		},
 		"user": map[string]any{
 			"deleteDelay": 0,
 		},
@@ -315,6 +327,7 @@ func w5UserConfigDefaults() map[string]any {
 			"lightStyle": "",
 		},
 		"notifications": map[string]any{
+			"apprise": map[string]any{"enabled": false},
 			"smtp": map[string]any{
 				"enabled": false,
 			},

@@ -4,10 +4,10 @@ import (
 	"net/http"
 )
 
-// The config surface. The shapes are generated from the v3.4.2 spec so every
-// section the app's models require is present; only the values this server
-// actually runs with are overlaid on top, and writes are refused because the
-// configuration lives in a file on disk.
+// The config surface. The shapes combine the legacy generated sections with
+// the v4.0.0 additions so every section the app's models require is present;
+// only the values this server actually runs with are overlaid on top, and writes
+// are refused because the configuration lives in a file on disk.
 
 func (h *Handler) w5AdminConfig() map[string]any {
 	cfg := w5AdminConfigDefaults()

@@ -30,7 +30,7 @@ func TestConfigSurface(t *testing.T) {
 		"backup", "ffmpeg", "image", "integrityChecks", "job", "library", "logging",
 		"machineLearning", "map", "metadata", "newVersionCheck", "nightlyTasks",
 		"notifications", "oauth", "passkey", "passwordLogin", "reverseGeocoding",
-		"server", "storageTemplate", "templates", "theme", "trash", "user",
+		"server", "storageTemplate", "templates", "theme", "trash", "upload", "user",
 	}
 	for _, section := range sections {
 		if _, ok := adminCfg[section]; !ok {

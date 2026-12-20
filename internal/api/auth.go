@@ -544,6 +544,10 @@ func (h *Handler) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Invalid request body")
 		return
 	}
+	if body.Password == "" || body.NewPassword == "" {
+		writeError(w, http.StatusBadRequest, "Password must not be empty")
+		return
+	}
 	if len(body.NewPassword) < 8 {
 		writeError(w, http.StatusBadRequest, "New password must be at least 8 characters")
 		return

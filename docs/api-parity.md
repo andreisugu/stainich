@@ -1,13 +1,30 @@
 # Immich API parity
 
+## Immich v4.0.0 (Waves 5.1 and 5.2B)
+
+The compatibility target is now Immich **v4.0.0**, with `/api/server/version`
+reporting `4.0.0` and `featureLevel: 4` (`ServerFeatureLevelAlbumPinning`).
+The mux registers **299 non-root route patterns: 298 `/api` routes plus the
+`/.well-known/immich` discovery route**. This is 14 patterns more than the
+historical 285-pattern measurement below.
+
+The v4 layer adds the eight PATCH twins beside their existing PUT routes,
+album pinning and `AlbumV3`/`PendingResetV1` sync events, bulk tag untag and
+tag-search operations, timeline `hasCoordinates`, the phone-browser PKCE code
+exchange, and the required v4 preference/config fields. These are covered by
+`TestV4*` tests; the older operation ledger has not been presented as a fresh
+v4 OpenAPI diff, so it does not claim that every v4 operation is implemented.
+
+## Historical v3.4.2 measurement
+
 What the Immich mobile app can and cannot do against Stainich, measured against
 the API surface Stainich claims to implement. Every statement here comes from a
 diff or a live request, not from reading feature lists.
 
-Measured on 2026-12-10 against the v3.4.2 OpenAPI document (the same version
-`/api/server/version` reports).
+Measured on 2026-12-10 against the v3.4.2 OpenAPI document. The version reported
+by `/api/server/version` has since moved to v4.0.0 as described above.
 
-**Current state: 285 routes registered, covering 262 of the 287 operations in
+**Historical state: 285 routes registered, covering 262 of the 287 operations in
 the spec; 25 are missing.** The 42 this line used to report was wrong: three
 operations in the appendix are served by one route with a suffix switch
 (`GET /assets/{id}/original`, `/thumbnail` and `/video/playback`), and a

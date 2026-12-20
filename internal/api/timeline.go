@@ -40,7 +40,10 @@ func (h *Handler) handleTimelineBuckets(w http.ResponseWriter, r *http.Request) 
 		isTrashed = &notTrashed
 	}
 
-	buckets, err := h.st.GetTimeBuckets(auth.User.ID, albumID, isFav, isTrashed, visibility, q.Get("order"))
+	buckets, err := h.st.GetTimeBucketsWithFilter(store.TimeBucketFilter{
+		OwnerID: auth.User.ID, AlbumID: albumID, IsFavorite: isFav, IsTrashed: isTrashed,
+		Visibility: visibility, Order: q.Get("order"), HasCoordinates: boolQueryParam(r, "hasCoordinates"),
+	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "Could not load time buckets")
 		return
@@ -82,7 +85,10 @@ func (h *Handler) handleTimelineBucket(w http.ResponseWriter, r *http.Request) {
 		isTrashed = &notTrashed
 	}
 
-	rows, err := h.st.GetTimeBucketRows(auth.User.ID, timeBucket, albumID, isFav, isTrashed, visibility, q.Get("order"))
+	rows, err := h.st.GetTimeBucketRowsWithFilter(store.TimeBucketFilter{
+		OwnerID: auth.User.ID, TimeBucket: timeBucket, AlbumID: albumID, IsFavorite: isFav, IsTrashed: isTrashed,
+		Visibility: visibility, Order: q.Get("order"), HasCoordinates: boolQueryParam(r, "hasCoordinates"),
+	})
 	if err != nil {
 		writeJSON(w, http.StatusOK, emptyBucketDTO())
 		return
