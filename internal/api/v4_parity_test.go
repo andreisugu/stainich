@@ -361,41 +361,78 @@ func TestV4PatchTwins(t *testing.T) {
 	}
 }
 
-// TestV4PendingResetSync covers the v4 event and preserves the legacy reset
-// handshake for clients that did not request PendingResetV1.
+// TestV4PendingResetSync covers full session resets, the no-op partial-reset
+// request type, and the ack form emitted by Immich v4 clients.
 func TestV4PendingResetSync(t *testing.T) {
-	srv, st := newSearchTestServer(t)
-	token, userID := signUpAdmin(t, srv.URL)
-	sessions, err := st.ListSessions(userID)
-	if err != nil || len(sessions) == 0 {
-		t.Fatalf("list sessions: %v (%d)", err, len(sessions))
-	}
-	if err := st.SetSessionPendingSyncReset(sessions[0].ID, true); err != nil {
-		t.Fatalf("mark pending reset: %v", err)
-	}
+	t.Run("without pending session", func(t *testing.T) {
+		srv, _ := newSearchTestServer(t)
+		token, _ := signUpAdmin(t, srv.URL)
 
-	resp, body := w5DoJSON(t, http.MethodPost, srv.URL+"/api/sync/stream", token,
-		map[string]any{"types": []string{"PendingResetV1"}}, nil)
-	w5RequireStatus(t, "v4 pending reset", resp, http.StatusOK)
-	lines := w5ParseSync(t, body)
-	pending := w5FindSync(lines, "SyncPendingResetV1", "")
-	if pending == nil || pending.Ack == "" || len(pending.Data) != 0 {
-		t.Fatalf("pending reset line = %#v, want empty data and an ack: %s", pending, body)
-	}
-	if w5FindSync(lines, "SyncResetV1", "") != nil {
-		t.Fatalf("v4 request unexpectedly emitted legacy reset: %s", body)
-	}
+		// PendingResetV1 is a clean no-op without a pending session reset and
+		// the stream still reaches its normal completion line.
+		resp, body := w5DoJSON(t, http.MethodPost, srv.URL+"/api/sync/stream", token,
+			map[string]any{"types": []string{"PendingResetV1"}}, nil)
+		w5RequireStatus(t, "v4 pending reset without pending session", resp, http.StatusOK)
+		lines := w5ParseSync(t, body)
+		if w5FindSync(lines, "SyncCompleteV1", "") == nil {
+			t.Fatalf("PendingResetV1 without a reset did not complete: %s", body)
+		}
+		if w5FindSync(lines, "SyncPendingResetV1", "") != nil {
+			t.Fatalf("PendingResetV1 without a reset emitted a partial reset: %s", body)
+		}
+	})
 
-	resp, body = w5DoJSON(t, http.MethodPost, srv.URL+"/api/sync/stream", token,
-		map[string]any{"types": []string{"UsersV1"}}, nil)
-	w5RequireStatus(t, "legacy pending reset", resp, http.StatusOK)
-	lines = w5ParseSync(t, body)
-	if w5FindSync(lines, "SyncResetV1", "") == nil {
-		t.Fatalf("legacy request did not emit SyncResetV1: %s", body)
-	}
-	if w5FindSync(lines, "SyncPendingResetV1", "") != nil {
-		t.Fatalf("legacy request unexpectedly emitted v4 reset: %s", body)
-	}
+	t.Run("pending session and ack", func(t *testing.T) {
+		srv, st := newSearchTestServer(t)
+		token, userID := signUpAdmin(t, srv.URL)
+		sessions, err := st.ListSessions(userID)
+		if err != nil || len(sessions) == 0 {
+			t.Fatalf("list sessions: %v (%d)", err, len(sessions))
+		}
+		if err := st.SetSessionPendingSyncReset(sessions[0].ID, true); err != nil {
+			t.Fatalf("mark pending reset: %v", err)
+		}
+
+		// A pending session always takes the full-reset path, even when the v4
+		// request type is present. It must never emit an empty partial-reset event.
+		resp, body := w5DoJSON(t, http.MethodPost, srv.URL+"/api/sync/stream", token,
+			map[string]any{"types": []string{"PendingResetV1", "AlbumsV3"}}, nil)
+		w5RequireStatus(t, "v4 pending session reset", resp, http.StatusOK)
+		lines := w5ParseSync(t, body)
+		reset := w5FindSync(lines, "SyncResetV1", "")
+		if reset == nil || reset.Ack != "SyncResetV1|reset" || len(reset.Data) != 0 {
+			t.Fatalf("full reset line = %#v, want SyncResetV1|reset with empty data: %s", reset, body)
+		}
+		if w5FindSync(lines, "SyncPendingResetV1", "") != nil {
+			t.Fatalf("full session reset emitted SyncPendingResetV1: %s", body)
+		}
+
+		// Immich v4 clients can echo this ack. It is accepted without creating a
+		// checkpoint for a type Stainich does not stream.
+		resp, _ = w5DoJSON(t, http.MethodPost, srv.URL+"/api/sync/ack", token,
+			map[string]any{"acks": []string{"SyncPendingResetV1|AlbumsV3"}}, nil)
+		w5RequireStatus(t, "v4 pending reset ack", resp, http.StatusNoContent)
+		resp, body = w5Do(t, http.MethodGet, srv.URL+"/api/sync/ack", token, nil, nil)
+		w5RequireStatus(t, "checkpoints after v4 pending reset ack", resp, http.StatusOK)
+		for _, row := range w5DecodeArray(t, body) {
+			checkpoint, _ := row.(map[string]any)
+			if checkpoint["type"] == "SyncPendingResetV1" {
+				t.Fatalf("SyncPendingResetV1 was stored as a checkpoint: %s", body)
+			}
+		}
+
+		// The legacy request shape retains the same full-reset handshake.
+		resp, body = w5DoJSON(t, http.MethodPost, srv.URL+"/api/sync/stream", token,
+			map[string]any{"types": []string{"UsersV1"}}, nil)
+		w5RequireStatus(t, "legacy pending reset", resp, http.StatusOK)
+		lines = w5ParseSync(t, body)
+		if w5FindSync(lines, "SyncResetV1", "") == nil {
+			t.Fatalf("legacy request did not emit SyncResetV1: %s", body)
+		}
+		if w5FindSync(lines, "SyncPendingResetV1", "") != nil {
+			t.Fatalf("legacy request unexpectedly emitted v4 reset: %s", body)
+		}
+	})
 }
 
 // TestV4AuthCodeStoreBounds pins the lazy cache's size and expiry limits.

@@ -176,6 +176,14 @@ func (h *Handler) handleSyncAckSet(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Invalid request body")
 		return
 	}
+	// PendingResetV1 is a request-type marker, not a checkpointable entity.
+	// Immich accepts its ack, but Stainich has no per-entity partial resets to
+	// resume from, so discard it rather than storing a broken cursor.
+	for typ := range acks {
+		if typ == "SyncPendingResetV1" {
+			delete(acks, typ)
+		}
+	}
 	for _, ack := range acks {
 		if strings.HasPrefix(ack, "SyncResetV1|") {
 			if err := h.st.DeleteSyncAcks(auth.Session.ID, nil); err != nil {
@@ -357,15 +365,13 @@ func (h *Handler) handleSyncStream(w http.ResponseWriter, r *http.Request) {
 	for _, t := range body.Types {
 		wanted[t] = true
 	}
-	pendingReset := sess.IsPendingSync && !body.Reset
-	if pendingReset && !wanted["PendingResetV1"] {
-		// Legacy clients do not know PendingResetV1. Preserve their original
-		// full-reset handshake unless they explicitly requested the v4 event.
+	if sess.IsPendingSync && !body.Reset {
+		// A pending session reset is always a full reset, including when the
+		// client also requested PendingResetV1. There are no per-entity partial
+		// resets to stream in this case.
 		if out.emit("SyncResetV1", "reset", struct{}{}) != nil {
 			return
 		}
-		_ = out.emit("SyncCompleteV1", store.NewUpdateID(), struct{}{})
-		out.flush()
 		return
 	}
 
@@ -378,7 +384,7 @@ func (h *Handler) handleSyncStream(w http.ResponseWriter, r *http.Request) {
 		if err := ctx.Err(); err != nil {
 			return
 		}
-		if err := h.streamSyncTypePending(ctx, out, auth.User.ID, reqType, ackByType, pendingReset); err != nil {
+		if err := h.streamSyncType(ctx, out, auth.User.ID, reqType, ackByType); err != nil {
 			// Client disconnected, shutdown, or the store failed; stop quietly.
 			return
 		}
@@ -397,16 +403,11 @@ func (h *Handler) handleSyncStream(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) streamSyncType(ctx context.Context, out *syncStream, ownerID, reqType string, acks map[string]string) error {
-	return h.streamSyncTypePending(ctx, out, ownerID, reqType, acks, false)
-}
-
-func (h *Handler) streamSyncTypePending(ctx context.Context, out *syncStream, ownerID, reqType string, acks map[string]string, pendingReset bool) error {
 	switch reqType {
 	case "PendingResetV1":
-		if !pendingReset {
-			return nil
-		}
-		return out.emit("SyncPendingResetV1", store.NewUpdateID(), struct{}{})
+		// Stainich does not queue per-entity partial resets. Full session
+		// resets are handled before the type walk and emit SyncResetV1.
+		return nil
 	case "AuthUsersV1":
 		return h.streamAuthUsers(ctx, out, ownerID, false, acks)
 	case "AuthUsersV2":

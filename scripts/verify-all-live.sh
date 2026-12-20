@@ -105,13 +105,14 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 )
 
-# Immich v3.4.2 sync entity types: the whole set a client asks for after an
+# Immich v4.0.0 sync entity types: the whole set a client asks for after an
 # install. The stream is expected to answer every one of them.
 SYNC_TYPES = [
+    "PendingResetV1",
     "AuthUsersV1", "AuthUsersV2", "UsersV1", "PartnersV1",
     "AssetsV1", "AssetsV2", "StacksV1",
     "PartnerAssetsV1", "PartnerAssetsV2", "PartnerStacksV1",
-    "AlbumAssetsV1", "AlbumAssetsV2", "AlbumsV1", "AlbumsV2",
+    "AlbumAssetsV1", "AlbumAssetsV2", "AlbumsV1", "AlbumsV2", "AlbumsV3",
     "AlbumUsersV1", "AlbumToAssetsV1", "AssetExifsV1", "AlbumAssetExifsV1",
     "AssetOcrV1", "PartnerAssetExifsV1",
     "MemoriesV1", "MemoriesV2", "MemoryToAssetsV1", "MemoryToAssetsV2",
@@ -305,6 +306,7 @@ CREATED = {
     "people": [],
     "activities": [],
     "api_keys": [],
+    "sessions": [],
     "profile_image": False,  # a scratch avatar is set, so cleanup must remove it
 }
 
@@ -326,7 +328,9 @@ def expect_status(name, reply, wanted, detail=""):
         ok = reply.status == wanted
     note = detail
     if not ok:
-        note = (reply.error or reply.text(80) or note or "unexpected status")
+        # Authentication, API-key and auth-code responses can contain credentials.
+        # Never include a response body in failure output, even for other checks.
+        note = reply.error or note or "unexpected status"
     return check(name, ok, reply.status, reply.seconds, note)
 
 
@@ -361,8 +365,12 @@ def family_discovery():
     payload = reply.json() if isinstance(reply.json(), dict) else {}
     level = payload.get("featureLevel")
     expect_status("GET /api/server/version", reply, 200, "featureLevel=%s" % level)
-    check("GET /api/server/version featureLevel == 2", level == 2, reply.status,
-          reply.seconds, "featureLevel=%s" % level)
+    version_ok = (payload.get("major") == 4 and payload.get("minor") == 0
+                  and payload.get("patch") == 0 and level == 4)
+    check("GET /api/server/version is 4.0.0 with featureLevel 4", version_ok,
+          reply.status, reply.seconds,
+          "major=%s minor=%s patch=%s featureLevel=%s" % (
+              payload.get("major"), payload.get("minor"), payload.get("patch"), level))
 
     reply = call("GET", "/api/server/about", timeout=15)
     about = reply.json() if isinstance(reply.json(), dict) else {}
@@ -1302,18 +1310,432 @@ def family_collections(token, primary_asset):
 
 
 # ---------------------------------------------------------------------------
+# Family 4b: Immich v4.0.0 parity contracts
+# ---------------------------------------------------------------------------
+
+def family_v4_parity(token, primary):
+    section("4b. Immich v4.0.0 parity contracts")
+    if not primary:
+        check("v4 parity fixture requires a primary asset", False, 0, 0.0,
+              "family upload did not return an asset")
+        return
+
+    # Two albums make the pin ordering observable without depending on any
+    # pre-existing scratch-account data. Both ids stay in CREATED for finally.
+    album_ids = []
+    for label in ("pinned", "unpinned"):
+        reply = json_call("POST", "/api/albums",
+                          {"albumName": "verify-all-live v4 " + label},
+                          token=token, timeout=25)
+        payload = reply.json()
+        if not isinstance(payload, dict):
+            payload = {}
+        album_id = payload.get("id") or ""
+        if album_id:
+            CREATED["albums"].append(album_id)
+            album_ids.append(album_id)
+        check("POST /api/albums (v4 %s fixture)" % label,
+              reply.status == 201 and bool(album_id), reply.status, reply.seconds,
+              "id=%s" % album_id[:8] if album_id else "no album id")
+
+    if len(album_ids) != 2:
+        check("v4 album pinning fixtures", False, 0, 0.0,
+              "two albums are required")
+    else:
+        pinned_id, unpinned_id = album_ids
+        reply = json_call("PATCH", "/api/albums/%s" % pinned_id,
+                          {"isPinned": True}, token=token, timeout=25)
+        pinned = reply.json()
+        if not isinstance(pinned, dict):
+            pinned = {}
+        check("PATCH /api/albums/{id} pins an album",
+              reply.status == 200 and pinned.get("isPinned") is True,
+              reply.status, reply.seconds, "isPinned=%s" % pinned.get("isPinned"))
+
+        reply = call("GET", "/api/albums", token=token, timeout=30)
+        albums = reply.json()
+        if not isinstance(albums, list):
+            albums = []
+        by_id = {row.get("id"): row for row in albums if isinstance(row, dict)}
+        pinned_row = by_id.get(pinned_id, {})
+        unpinned_row = by_id.get(unpinned_id, {})
+        pinned_index = next((index for index, row in enumerate(albums)
+                             if isinstance(row, dict) and row.get("id") == pinned_id), -1)
+        unpinned_index = next((index for index, row in enumerate(albums)
+                               if isinstance(row, dict) and row.get("id") == unpinned_id), -1)
+        check("GET /api/albums v4 DTO has boolean isPinned",
+              reply.status == 200
+              and pinned_row.get("isPinned") is True
+              and unpinned_row.get("isPinned") is False
+              and isinstance(pinned_row.get("isPinned"), bool)
+              and isinstance(unpinned_row.get("isPinned"), bool),
+              reply.status, reply.seconds,
+              "pinned=%s unpinned=%s" % (pinned_row.get("isPinned"),
+                                          unpinned_row.get("isPinned")))
+        check("GET /api/albums orders pinned album before unpinned",
+              0 <= pinned_index < unpinned_index, reply.status, reply.seconds,
+              "pinned index=%d unpinned index=%d" % (pinned_index, unpinned_index))
+
+        reply = sync_stream(token, types=["PendingResetV1", "AlbumsV3"])
+        pinned_line = None
+        for record in getattr(reply, "records", []):
+            data = record.get("data")
+            if (record.get("type") == "AlbumV3" and isinstance(data, dict)
+                    and data.get("id") == pinned_id):
+                pinned_line = record
+                break
+        pinned_data = pinned_line.get("data") if pinned_line else {}
+        check("POST /api/sync/stream v4 emits pinned AlbumV3",
+              reply.status == 200 and getattr(reply, "complete", False)
+              and isinstance(pinned_data, dict)
+              and pinned_data.get("isPinned") is True,
+              reply.status, reply.seconds,
+              "lines=%d, complete=%s" % (getattr(reply, "lines", 0),
+                                          getattr(reply, "complete", False)))
+
+        reply = json_call("PATCH", "/api/albums/%s" % pinned_id,
+                          {"isPinned": False}, token=token, timeout=25)
+        unpinned = reply.json()
+        if not isinstance(unpinned, dict):
+            unpinned = {}
+        check("PATCH /api/albums/{id} unpins an album",
+              reply.status == 200 and unpinned.get("isPinned") is False,
+              reply.status, reply.seconds, "isPinned=%s" % unpinned.get("isPinned"))
+
+    # Bulk tag search and bulk untag use the v4 request and response shapes.
+    reply = json_call("POST", "/api/tags",
+                      {"name": "verify-all-live-v4", "color": "#112233"},
+                      token=token, timeout=25)
+    tag = reply.json()
+    if not isinstance(tag, dict):
+        tag = {}
+    tag_id = tag.get("id") or ""
+    if tag_id:
+        CREATED["tags"].append(tag_id)
+    check("POST /api/tags (v4 bulk fixture)",
+          reply.status in (200, 201) and bool(tag_id), reply.status, reply.seconds,
+          "id=%s" % tag_id[:8] if tag_id else "no tag id")
+
+    if tag_id:
+        reply = json_call("PUT", "/api/tags/assets",
+                          {"tagIds": [tag_id], "assetIds": [primary]},
+                          token=token, timeout=25)
+        expect_status("PUT /api/tags/assets (v4 tag fixture)", reply, 200,
+                      "asset tagged")
+        reply = json_call("POST", "/api/tags/assets/search",
+                          {"assetIds": [primary]}, token=token, timeout=25)
+        rows = reply.json()
+        if not isinstance(rows, list):
+            rows = []
+        tagged = any(isinstance(row, dict) and row.get("tagId") == tag_id
+                     and primary in (row.get("assetIds") or []) for row in rows)
+        check("POST /api/tags/assets/search returns the tagged asset",
+              reply.status == 200 and tagged, reply.status, reply.seconds,
+              "%d tag rows" % len(rows))
+
+        reply = json_call("DELETE", "/api/tags/assets",
+                          {"tagIds": [tag_id], "assetIds": [primary]},
+                          token=token, timeout=25)
+        expect_status("DELETE /api/tags/assets (v4 bulk untag)", reply, 200,
+                      "bulk untag accepted")
+        reply = json_call("POST", "/api/tags/assets/search",
+                          {"assetIds": [primary]}, token=token, timeout=25)
+        rows = reply.json()
+        if not isinstance(rows, list):
+            rows = []
+        check("POST /api/tags/assets/search is empty after bulk untag",
+              reply.status == 200 and not rows, reply.status, reply.seconds,
+              "%d tag rows" % len(rows))
+
+        # PATCH twin for tags, followed by a read-back of the persisted fields.
+        patched_name = "verify-all-live-v4-renamed"
+        reply = json_call("PATCH", "/api/tags/%s" % tag_id,
+                          {"name": patched_name, "color": "#445566"},
+                          token=token, timeout=25)
+        updated = reply.json()
+        if not isinstance(updated, dict):
+            updated = {}
+        check("PATCH /api/tags/{id} updates persisted fields",
+              reply.status == 200 and updated.get("name") == patched_name
+              and updated.get("color") == "#445566",
+              reply.status, reply.seconds, "name=%s color=%s" % (
+                  updated.get("name"), updated.get("color")))
+        reply = call("GET", "/api/tags/%s" % tag_id, token=token, timeout=25)
+        persisted = reply.json()
+        if not isinstance(persisted, dict):
+            persisted = {}
+        check("GET /api/tags/{id} confirms the PATCH",
+              reply.status == 200 and persisted.get("name") == patched_name
+              and persisted.get("color") == "#445566",
+              reply.status, reply.seconds, "name=%s color=%s" % (
+                  persisted.get("name"), persisted.get("color")))
+
+    # Both coordinate filter values are valid and must return JSON lists.
+    for value in ("true", "false"):
+        reply = call("GET", "/api/timeline/buckets?hasCoordinates=%s" % value,
+                     token=token, timeout=30)
+        payload = reply.json()
+        check("GET /api/timeline/buckets?hasCoordinates=%s is a JSON list" % value,
+              reply.status == 200 and isinstance(payload, list),
+              reply.status, reply.seconds, "%d buckets" % len(payload)
+              if isinstance(payload, list) else "not a list")
+
+    reply = call("GET", "/api/notifications/apprise/tags", token=token, timeout=25)
+    apprise = reply.json()
+    if not isinstance(apprise, dict):
+        apprise = {}
+    check("GET /api/notifications/apprise/tags is disabled with no tags",
+          reply.status == 200 and apprise.get("enabled") is False
+          and apprise.get("tags") == [], reply.status, reply.seconds,
+          "enabled=%s tags=%s" % (apprise.get("enabled"), apprise.get("tags")))
+
+    reply = call("GET", "/api/users/me/preferences", token=token, timeout=25)
+    preferences = reply.json()
+    if not isinstance(preferences, dict):
+        preferences = {}
+    apprise_preferences = preferences.get("appriseNotifications")
+    check("UserPreferencesResponseDto has appriseNotifications object",
+          reply.status == 200 and isinstance(apprise_preferences, dict),
+          reply.status, reply.seconds, "appriseNotifications present=%s"
+          % isinstance(apprise_preferences, dict))
+
+    # Memory PATCH twin and its read-back.
+    reply = json_call("POST", "/api/memories", {
+        "type": "ON_THIS_DAY", "data": {"year": 2024}, "assetIds": [primary],
+        "memoryAt": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
+    }, token=token, timeout=25)
+    memory = reply.json()
+    if not isinstance(memory, dict):
+        memory = {}
+    memory_id = memory.get("id") or ""
+    if memory_id:
+        CREATED["memories"].append(memory_id)
+    check("POST /api/memories (v4 PATCH fixture)",
+          reply.status in (200, 201) and bool(memory_id), reply.status, reply.seconds,
+          "id=%s" % memory_id[:8] if memory_id else "no memory id")
+    if memory_id:
+        reply = json_call("PATCH", "/api/memories/%s" % memory_id,
+                          {"isSaved": True}, token=token, timeout=25)
+        updated = reply.json()
+        if not isinstance(updated, dict):
+            updated = {}
+        check("PATCH /api/memories/{id} saves the memory",
+              reply.status == 200 and updated.get("isSaved") is True,
+              reply.status, reply.seconds, "isSaved=%s" % updated.get("isSaved"))
+        reply = call("GET", "/api/memories/%s" % memory_id, token=token, timeout=25)
+        persisted = reply.json()
+        if not isinstance(persisted, dict):
+            persisted = {}
+        check("GET /api/memories/{id} confirms isSaved",
+              reply.status == 200 and persisted.get("isSaved") is True,
+              reply.status, reply.seconds, "isSaved=%s" % persisted.get("isSaved"))
+
+    # Use two existing scratch assets for a stack; create one only if an earlier
+    # family could not provide a second asset.
+    secondary = next((asset_id for asset_id in CREATED["assets"]
+                      if asset_id and asset_id != primary), "")
+    if not secondary:
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+        device = "verify-all-live-v4-" + secrets.token_hex(4)
+        reply = post_asset(token, "verify-v4-stack.jpg", {
+            "deviceAssetId": device + "-stack",
+            "deviceId": device,
+            "fileCreatedAt": stamp,
+            "fileModifiedAt": stamp,
+        }, unique_jpeg("v4-stack"))
+        payload = reply.json()
+        if not isinstance(payload, dict):
+            payload = {}
+        secondary = payload.get("id") or ""
+        if secondary:
+            CREATED["assets"].append(secondary)
+        check("POST /api/assets (v4 stack fixture)",
+              reply.status == 201 and bool(secondary), reply.status, reply.seconds,
+              "id=%s" % secondary[:8] if secondary else "no asset id")
+
+    if secondary:
+        reply = json_call("POST", "/api/stacks", {"assetIds": [primary, secondary]},
+                          token=token, timeout=25)
+        stack = reply.json()
+        if not isinstance(stack, dict):
+            stack = {}
+        stack_id = stack.get("id") or ""
+        if stack_id:
+            CREATED["stacks"].append(stack_id)
+        check("POST /api/stacks (v4 PATCH fixture)",
+              reply.status in (200, 201) and bool(stack_id), reply.status, reply.seconds,
+              "id=%s" % stack_id[:8] if stack_id else "no stack id")
+        if stack_id:
+            reply = json_call("PATCH", "/api/stacks/%s" % stack_id,
+                              {"primaryAssetId": secondary}, token=token, timeout=25)
+            updated = reply.json()
+            if not isinstance(updated, dict):
+                updated = {}
+            check("PATCH /api/stacks/{id} changes the primary asset",
+                  reply.status == 200 and updated.get("primaryAssetId") == secondary,
+                  reply.status, reply.seconds, "primaryAssetId=%s" % updated.get("primaryAssetId"))
+            reply = call("GET", "/api/stacks/%s" % stack_id, token=token, timeout=25)
+            persisted = reply.json()
+            if not isinstance(persisted, dict):
+                persisted = {}
+            check("GET /api/stacks/{id} confirms the primary asset",
+                  reply.status == 200 and persisted.get("primaryAssetId") == secondary,
+                  reply.status, reply.seconds,
+                  "primaryAssetId=%s" % persisted.get("primaryAssetId"))
+    else:
+        check("POST /api/stacks (v4 PATCH fixture)", False, 0, 0.0,
+              "two assets are required")
+
+    # A child session lets the PATCH test avoid changing the caller's own sync
+    # state. Its response can contain a token; only the non-secret id is used.
+    reply = json_call("POST", "/api/sessions", {
+        "deviceType": "verify-all-live-v4", "deviceOS": "linux",
+    }, token=token, timeout=25)
+    session = reply.json()
+    if not isinstance(session, dict):
+        session = {}
+    session_id = session.get("id") or ""
+    if session_id:
+        CREATED["sessions"].append(session_id)
+    check("POST /api/sessions (v4 PATCH fixture)",
+          reply.status == 201 and bool(session_id), reply.status, reply.seconds,
+          "id=%s" % session_id[:8] if session_id else "no session id")
+    if session_id:
+        reply = json_call("PATCH", "/api/sessions/%s" % session_id,
+                          {"isPendingSyncReset": True}, token=token, timeout=25)
+        updated = reply.json()
+        if not isinstance(updated, dict):
+            updated = {}
+        check("PATCH /api/sessions/{id} sets pending reset",
+              reply.status == 200 and updated.get("isPendingSyncReset") is True,
+              reply.status, reply.seconds,
+              "isPendingSyncReset=%s" % updated.get("isPendingSyncReset"))
+        reply = call("GET", "/api/sessions", token=token, timeout=25)
+        sessions = reply.json()
+        if not isinstance(sessions, list):
+            sessions = []
+        persisted = next((row for row in sessions if isinstance(row, dict)
+                          and row.get("id") == session_id), {})
+        check("GET /api/sessions confirms pending reset",
+              reply.status == 200 and persisted.get("isPendingSyncReset") is True,
+              reply.status, reply.seconds,
+              "isPendingSyncReset=%s" % persisted.get("isPendingSyncReset"))
+
+    # API-key creation can return a secret. It is never included in a detail;
+    # only the id is retained for the PATCH and cleanup checks.
+    reply = json_call("POST", "/api/api-keys", {
+        "name": "verify-all-live-v4", "permissions": ["all"],
+    }, token=token, timeout=25)
+    key = reply.json()
+    if not isinstance(key, dict):
+        key = {}
+    key_id = key.get("id") or ""
+    if key_id:
+        CREATED["api_keys"].append(key_id)
+    check("POST /api/api-keys (v4 PATCH fixture)",
+          reply.status == 201 and bool(key_id), reply.status, reply.seconds,
+          "id=%s" % key_id[:8] if key_id else "no API key id")
+    if key_id:
+        patched_name = "verify-all-live-v4-key-renamed"
+        reply = json_call("PATCH", "/api/api-keys/%s" % key_id,
+                          {"name": patched_name}, token=token, timeout=25)
+        updated = reply.json()
+        if not isinstance(updated, dict):
+            updated = {}
+        check("PATCH /api/api-keys/{id} renames the key",
+              reply.status == 200 and updated.get("name") == patched_name,
+              reply.status, reply.seconds, "name=%s" % updated.get("name"))
+        reply = call("GET", "/api/api-keys/%s" % key_id, token=token, timeout=25)
+        persisted = reply.json()
+        if not isinstance(persisted, dict):
+            persisted = {}
+        check("GET /api/api-keys/{id} confirms the rename",
+              reply.status == 200 and persisted.get("name") == patched_name,
+              reply.status, reply.seconds, "name=%s" % persisted.get("name"))
+
+    # Every fixture above remains in CREATED; the outer finally block removes it.
+
+
+def family_v4_auth_code(token):
+    section("4c. Immich v4.0.0 PKCE auth code exchange")
+    verifier = secrets.token_urlsafe(48)
+    challenge = base64.urlsafe_b64encode(
+        hashlib.sha256(verifier.encode("utf-8")).digest()).rstrip(b"=").decode("ascii")
+    reply = json_call("POST", "/api/auth/code", {"codeChallenge": challenge},
+                      token=token, timeout=25)
+    payload = reply.json()
+    if not isinstance(payload, dict):
+        payload = {}
+    code = payload.get("code") or ""
+    check("POST /api/auth/code issues a PKCE code",
+          reply.status == 201 and bool(code), reply.status, reply.seconds,
+          "code issued" if reply.status == 201 and code else "code missing")
+    if not code:
+        return
+
+    # Keep every credential in memory only. The finally block closes any session
+    # left by a failed exchange or an unexpected replay response.
+    tokens_to_close = []
+    try:
+        reply = json_call("POST", "/api/auth/exchange", {
+            "code": code, "codeVerifier": verifier,
+            "deviceType": "verify-all-live-v4", "deviceOS": "linux",
+        }, timeout=25)
+        payload = reply.json()
+        if not isinstance(payload, dict):
+            payload = {}
+        new_token = payload.get("accessToken") or ""
+        if new_token:
+            tokens_to_close.append(new_token)
+        check("POST /api/auth/exchange issues an access token",
+              reply.status == 201 and bool(new_token), reply.status, reply.seconds,
+              "access token issued" if reply.status == 201 and new_token
+              else "access token missing")
+        if not new_token:
+            return
+
+        reply = call("GET", "/api/users/me", token=new_token, timeout=20)
+        check("GET /api/users/me with the exchanged token",
+              reply.status == 200, reply.status, reply.seconds,
+              "session accepted" if reply.status == 200 else "session refused")
+
+        reply = json_call("POST", "/api/auth/exchange", {
+            "code": code, "codeVerifier": verifier,
+        }, timeout=25)
+        replay = reply.json()
+        if not isinstance(replay, dict):
+            replay = {}
+        replay_token = replay.get("accessToken") or ""
+        if replay_token:
+            tokens_to_close.append(replay_token)
+        check("POST /api/auth/exchange rejects a replay",
+              reply.status == 401, reply.status, reply.seconds,
+              "replay refused" if reply.status == 401 else "replay accepted")
+
+        reply = json_call("POST", "/api/auth/logout", {}, token=new_token, timeout=25)
+        check("POST /api/auth/logout with the exchanged token",
+              reply.status == 200, reply.status, reply.seconds,
+              "session closed" if reply.status == 200 else "logout failed")
+        if reply.status == 200 and new_token in tokens_to_close:
+            tokens_to_close.remove(new_token)
+    finally:
+        for credential in tokens_to_close:
+            json_call("POST", "/api/auth/logout", {}, token=credential, timeout=25)
+
+
+# ---------------------------------------------------------------------------
 # Family 5: sync v2, search v3.2, live socket events
 # ---------------------------------------------------------------------------
 
-def sync_stream(token, deadline_seconds=20.0):
-    """POST the sync request and read until SyncCompleteV1, the deadline or a cap."""
+def sync_stream(token, deadline_seconds=20.0, types=None):
+    """POST a sync request and read until SyncCompleteV1, the deadline or a cap."""
     started = time.monotonic()
     connection = None
     try:
         connection = connect(deadline_seconds)
         connection.request("POST", "/api/sync/stream",
                            body=json.dumps({"reset": False,
-                                            "types": SYNC_TYPES}).encode(),
+                                            "types": SYNC_TYPES if types is None else types}).encode(),
                            headers={
                                "User-Agent": USER_AGENT,
                                "Accept": "application/json",
@@ -1327,6 +1749,7 @@ def sync_stream(token, deadline_seconds=20.0):
         reply.complete = False
         reply.lines = 0
         reply.types = set()
+        reply.records = []
         if response.status != 200:
             reply.body = response.read()
             return reply
@@ -1344,6 +1767,7 @@ def sync_stream(token, deadline_seconds=20.0):
             except Exception:
                 record = None
             if isinstance(record, dict):
+                reply.records.append(record)
                 kind = record.get("type") or ""
                 if kind:
                     reply.types.add(kind)
@@ -1674,6 +2098,13 @@ def cleanup():
           reply.status in (200, 204), reply.status, reply.seconds,
           "no PIN left behind")
 
+    for session_id in list(CREATED["sessions"]):
+        reply = call("DELETE", "/api/sessions/%s" % session_id, token=token, timeout=25)
+        if reply.status in (200, 204):
+            CREATED["sessions"].remove(session_id)
+    check("DELETE /api/sessions/{id}", not CREATED["sessions"], 204, 0.0,
+          "sessions removed")
+
     for key_id in list(CREATED["api_keys"]):
         reply = call("DELETE", "/api/api-keys/%s" % key_id, token=token, timeout=25)
         if reply.status in (200, 204):
@@ -1730,6 +2161,8 @@ def main():
     primary = family_upload(token)
     family_avatars(token)
     family_collections(token, primary)
+    family_v4_parity(token, primary)
+    family_v4_auth_code(token)
     family_sync_search_live(token, primary)
     family_primary()
 
