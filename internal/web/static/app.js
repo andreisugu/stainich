@@ -27,6 +27,7 @@
     feedObserver: null,
     feedMode: '',
     albumContext: null,
+    albumPins: {},
     people: [],
     peopleCache: {},
     showUnnamed: false,
@@ -178,6 +179,7 @@
   function clearSession() {
     state.token = '';
     state.user = null;
+    state.albumPins = {};
     try { localStorage.removeItem(TOKEN_KEY); } catch (e) { /* ignore */ }
     try { localStorage.removeItem(ADMIN_KEY); } catch (e) { /* ignore */ }
     var cookie = 'immich_access_token=; Path=/; Max-Age=0; SameSite=Lax';
@@ -622,22 +624,27 @@
     try {
       var res = await api(state.feedPath, { method: 'POST', json: body });
       if (seq !== state.feedSeq) return;
+      /* Immich v4 answers both search endpoints with assets alone: no albums, no
+         facets, and no total. Every field below is optional, and the cursor is
+         nextCursor before nextPage. */
       var items = [];
       var meta = res;
       if (Array.isArray(res)) {
         items = res;
       } else if (res && res.assets) {
         meta = res.assets;
-        items = res.assets.items || [];
+        items = (res.assets && res.assets.items) || [];
       } else if (res) {
         items = res.items || [];
       }
+      if (!Array.isArray(items)) items = [];
       state.feedPage = page;
       state.feed = state.feed.concat(items);
       state.feedTotal = Number(meta && meta.total) || state.feed.length;
-      var next = meta && meta.nextPage;
-      if (next !== undefined && next !== null && next !== '') {
-        state.feedNextPage = Number(next);
+      var next = meta && (meta.nextCursor || meta.nextPage);
+      var nextPage = Number(next);
+      if (isFinite(nextPage) && nextPage > page) {
+        state.feedNextPage = nextPage;
       } else if (items.length >= PAGE_SIZE) {
         state.feedNextPage = page + 1;
       } else {
@@ -1710,6 +1717,58 @@
     return res.albums || res.items || [];
   }
 
+  /* Pins are optimistic: the toggle paints before the PATCH answers, so the
+     grid re-sorts under the pointer. The map holds only ids the client changed
+     and is cleared for an id when the host rejects the write. */
+  function albumPinned(album) {
+    if (!album) return false;
+    if (Object.prototype.hasOwnProperty.call(state.albumPins, album.id)) {
+      return state.albumPins[album.id];
+    }
+    return album.isPinned === true;
+  }
+
+  function sortAlbums(albums) {
+    return albums.slice().sort(function (a, b) {
+      return (albumPinned(b) ? 1 : 0) - (albumPinned(a) ? 1 : 0);
+    });
+  }
+
+  function pinBadge() {
+    var badge = el('span', 'album-pin');
+    badge.title = 'Pinned';
+    badge.setAttribute('role', 'img');
+    badge.setAttribute('aria-label', 'Pinned album');
+    badge.appendChild(icon('pin'));
+    return badge;
+  }
+
+  function setPinButton(btn, pinned, noun) {
+    if (!btn) return;
+    var label = (pinned ? 'Unpin' : 'Pin') + (noun ? ' ' + noun : '');
+    btn.classList.toggle('active', pinned);
+    btn.setAttribute('aria-pressed', pinned ? 'true' : 'false');
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+    var span = btn.querySelector('.btn-label');
+    if (span) span.textContent = label;
+  }
+
+  async function toggleAlbumPin(album, btn, noun, rerender) {
+    var next = !albumPinned(album);
+    state.albumPins[album.id] = next;
+    setPinButton(btn, next, noun);
+    if (rerender) rerender();
+    try {
+      await api('/albums/' + encodeURIComponent(album.id), { method: 'PATCH', json: { isPinned: next } });
+    } catch (err) {
+      delete state.albumPins[album.id];
+      setPinButton(btn, !next, noun);
+      if (rerender) rerender();
+      toast(err.message || 'Could not update the album pin', 'error');
+    }
+  }
+
   async function viewAlbums() {
     setActiveNav('albums');
     setHeader('Albums', 'Collections of photos and videos', [
@@ -1737,36 +1796,52 @@
       return;
     }
     var grid = el('div', 'album-grid');
-    albums.forEach(function (album) {
-      var card = el('a', 'album-card');
-      card.href = '/albums/' + encodeURIComponent(album.id);
-      card.addEventListener('click', function (e) {
-        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-        e.preventDefault();
-        navigate('/albums/' + encodeURIComponent(album.id));
-      });
-      var cover = el('div', 'album-cover');
-      if (album.albumThumbnailAssetId) {
-        var img = el('img', '');
-        img.alt = '';
-        img.loading = 'lazy';
-        img.src = assetURL(album.albumThumbnailAssetId, 'thumbnail', 'thumbnail');
-        img.addEventListener('error', function () {
-          img.remove();
-          cover.appendChild(icon('albums'));
-        });
-        cover.appendChild(img);
-      } else {
-        cover.appendChild(icon('albums'));
-      }
-      var info = el('div', 'album-info');
-      info.appendChild(el('div', 'album-name', album.albumName || album.name || 'Untitled album'));
-      info.appendChild(el('div', 'album-count', (album.assetCount || 0) + ' items'));
-      card.appendChild(cover);
-      card.appendChild(info);
-      grid.appendChild(card);
+    sortAlbums(albums).forEach(function (album) {
+      grid.appendChild(albumCell(album, function () { renderAlbumGrid(view, albums); }));
     });
     view.appendChild(grid);
+  }
+
+  /* The card has to stay a plain link, so the pin toggle is a sibling inside the
+     cell instead of a button nested in the anchor. */
+  function albumCell(album, rerender) {
+    var pinned = albumPinned(album);
+    var cell = el('div', 'album-cell' + (pinned ? ' is-pinned' : ''));
+    var card = el('a', 'album-card');
+    card.href = '/albums/' + encodeURIComponent(album.id);
+    card.addEventListener('click', function (e) {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      e.preventDefault();
+      navigate('/albums/' + encodeURIComponent(album.id));
+    });
+    var cover = el('div', 'album-cover');
+    if (album.albumThumbnailAssetId) {
+      var img = el('img', '');
+      img.alt = '';
+      img.loading = 'lazy';
+      img.src = assetURL(album.albumThumbnailAssetId, 'thumbnail', 'thumbnail');
+      img.addEventListener('error', function () {
+        img.remove();
+        cover.appendChild(icon('albums'));
+      });
+      cover.appendChild(img);
+    } else {
+      cover.appendChild(icon('albums'));
+    }
+    if (pinned) cover.appendChild(pinBadge());
+    var info = el('div', 'album-info');
+    info.appendChild(el('div', 'album-name', album.albumName || album.name || 'Untitled album'));
+    info.appendChild(el('div', 'album-count', (album.assetCount || 0) + ' items'));
+    card.appendChild(cover);
+    card.appendChild(info);
+    cell.appendChild(card);
+
+    var pin = iconButton('pin', pinned ? 'Unpin album' : 'Pin album', function () {
+      toggleAlbumPin(album, pin, 'album', rerender);
+    }, 'pin-toggle' + (pinned ? ' active' : ''));
+    pin.setAttribute('aria-pressed', pinned ? 'true' : 'false');
+    cell.appendChild(pin);
+    return cell;
   }
 
   async function createAlbum() {
@@ -1787,10 +1862,17 @@
     view.replaceChildren(loadingBlock());
     try {
       var album = await api('/albums/' + encodeURIComponent(id));
-      var assets = album.assets || [];
-      state.albumContext = { id: album.id || id, name: album.albumName || 'Album' };
+      album = album && typeof album === 'object' ? album : {};
+      if (!album.id) album.id = id;
+      var assets = Array.isArray(album.assets) ? album.assets : [];
+      state.albumContext = { id: album.id, name: album.albumName || 'Album' };
+      var pinBtn = actionButton(albumPinned(album) ? 'Unpin' : 'Pin', 'pin', function () {
+        toggleAlbumPin(album, pinBtn, '', null);
+      }, 'ghost');
+      setPinButton(pinBtn, albumPinned(album), '');
       setHeader(album.albumName || 'Album', assets.length + ' item' + (assets.length === 1 ? '' : 's'), [
         actionButton('All albums', 'arrow-left', function () { navigate('/albums'); }, 'ghost'),
+        pinBtn,
         selectToggleButton()
       ]);
       renderAssetCollection(view, assets, {

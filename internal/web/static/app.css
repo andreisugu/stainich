@@ -661,6 +661,45 @@ textarea.input { height: auto; min-height: 86px; padding: 11px 13px; resize: ver
 .album-name { font-size: 13px; font-weight: 600; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .album-count { font-size: 11px; color: var(--faint); flex: none; }
 
+/* Pinned albums come first. The toggle sits beside the link rather than inside
+   it, so the card stays a single anchor with no nested interactive content. */
+.album-cell { position: relative; display: flex; }
+.album-cell > .album-card { flex: 1; min-width: 0; }
+.album-cell.is-pinned > .album-card { border-color: rgba(99, 102, 241, .48); }
+
+.album-pin {
+  position: absolute;
+  top: 9px;
+  left: 9px;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: rgba(6, 8, 12, .62);
+  border: 1px solid rgba(255, 255, 255, .14);
+  color: var(--accent-2);
+}
+.album-pin .icon { position: static; inset: auto; margin: 0; width: 12px; height: 12px; color: inherit; stroke-width: 2; }
+
+.pin-toggle {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  z-index: 2;
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, .12);
+  background: rgba(6, 8, 12, .62);
+  color: #c6cddb;
+}
+.pin-toggle:hover { background: rgba(6, 8, 12, .82); color: var(--text); }
+.pin-toggle.active { color: var(--accent-2); background: rgba(99, 102, 241, .24); border-color: rgba(99, 102, 241, .5); }
+.pin-toggle.active .icon { fill: currentColor; }
+
 /* ---------------- Memories ---------------- */
 
 .memories-page { display: flex; flex-direction: column; gap: 26px; }

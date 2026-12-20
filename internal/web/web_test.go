@@ -175,6 +175,24 @@ func TestAppJSHasNoHTMLSinksOrEval(t *testing.T) {
 	}
 }
 
+// TestAppJSHandlesPinnedAlbumsAndSparseSearch pins the client half of the v4
+// contract: album pinning is read from isPinned, the toggle is a PATCH on the
+// album, and the search feed follows nextCursor because v4 stopped sending
+// nextPage, total, albums and facets.
+func TestAppJSHandlesPinnedAlbumsAndSparseSearch(t *testing.T) {
+	body := request(t, Handler(), http.MethodGet, "/app.js").Body.String()
+	for _, want := range []string{
+		"isPinned",
+		"album-pin",
+		"pin-toggle",
+		"nextCursor",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET /app.js: missing %q", want)
+		}
+	}
+}
+
 func TestUnknownAssetIsNotFound(t *testing.T) {
 	rec := request(t, Handler(), http.MethodGet, "/nope.png")
 	if rec.Code != http.StatusNotFound {
