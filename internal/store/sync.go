@@ -173,6 +173,37 @@ func (s *Store) ListUserAfter(userID, afterUpdateID string) ([]User, error) {
 	return users, nil
 }
 
+const smallOwnerAssetLimit = 2000
+
+// ownerHasFewAssetsSQL stops at smallOwnerAssetLimit+1 rows. The owner and
+// update_id columns are both in idx_assets_owner_update, so this is a bounded
+// covering-index probe rather than a count of the owner's whole library.
+var ownerHasFewAssetsSQL = `SELECT COUNT(*) FROM (SELECT 1 FROM assets INDEXED BY idx_assets_owner_update WHERE owner_id = ? LIMIT ?)`
+
+// ownerHasFewAssets reports whether driving a child-table join from the
+// owner's assets is bounded. Large owners keep the global update-id walk.
+func (s *Store) ownerHasFewAssets(ownerID string) (bool, error) {
+	var n int
+	err := s.reader().QueryRow(ownerHasFewAssetsSQL, ownerID, smallOwnerAssetLimit+1).Scan(&n)
+	if err != nil {
+		return false, err
+	}
+	return n <= smallOwnerAssetLimit, nil
+}
+
+// syncQueryForOwner selects the bounded owner-driven query only for small
+// owners. The large-owner SQL remains the original global cursor walk.
+func (s *Store) syncQueryForOwner(ownerID, largeOwnerQuery, smallOwnerQuery string) (string, error) {
+	few, err := s.ownerHasFewAssets(ownerID)
+	if err != nil {
+		return "", err
+	}
+	if few {
+		return smallOwnerQuery, nil
+	}
+	return largeOwnerQuery, nil
+}
+
 // listAssetsAfterSQL pages an owner's changed assets. idx_assets_owner_update
 // serves both the owner and the cursor, so a page is one range walk.
 var listAssetsAfterSQL = `SELECT ` + assetSelectColumns + ` FROM assets a
@@ -217,9 +248,22 @@ var listAssetExifsAfterSQL = `SELECT ` + exifSelectColumns + `
 	WHERE a.owner_id = ? AND e.update_id > ?
 	ORDER BY e.update_id ASC LIMIT ?`
 
+// listAssetExifsAfterSmallOwnerSQL drives from the bounded owner index and
+// looks each EXIF row up by its asset primary key. The child update-id sort is
+// bounded by smallOwnerAssetLimit assets instead of the global EXIF table.
+var listAssetExifsAfterSmallOwnerSQL = `SELECT ` + exifSelectColumns + `
+	FROM assets a INDEXED BY idx_assets_owner_update
+	CROSS JOIN asset_exif e ON e.asset_id = a.id
+	WHERE a.owner_id = ? AND e.update_id > ?
+	ORDER BY e.update_id ASC LIMIT ?`
+
 // ListAssetExifsAfter streams an owner's changed EXIF rows.
 func (s *Store) ListAssetExifsAfter(ownerID, afterUpdateID string, limit int) ([]AssetExif, error) {
-	rows, err := s.reader().Query(listAssetExifsAfterSQL, ownerID, afterUpdateID, limitOrAll(limit))
+	query, err := s.syncQueryForOwner(ownerID, listAssetExifsAfterSQL, listAssetExifsAfterSmallOwnerSQL)
+	if err != nil {
+		return nil, fmt.Errorf("store: list exifs after: %w", err)
+	}
+	rows, err := s.reader().Query(query, ownerID, afterUpdateID, limitOrAll(limit))
 	if err != nil {
 		return nil, fmt.Errorf("store: list exifs after: %w", err)
 	}
@@ -500,9 +544,22 @@ var listAssetFacesAfterSQL = `SELECT ` + faceSelectColumns + ` FROM asset_faces 
 	WHERE f.owner_id = ? AND f.update_id > ?
 	ORDER BY f.update_id ASC LIMIT ?`
 
+// listAssetFacesAfterSmallOwnerSQL is the bounded counterpart for owners with
+// few assets. Face ownership follows the asset owner; deleted_at is deliberately
+// not filtered because the large-owner sync stream includes soft-deleted faces.
+var listAssetFacesAfterSmallOwnerSQL = `SELECT ` + faceSelectColumns + ` FROM assets a
+	INDEXED BY idx_assets_owner_update
+	CROSS JOIN asset_faces f ON f.asset_id = a.id
+	WHERE a.owner_id = ? AND f.owner_id = a.owner_id AND f.update_id > ?
+	ORDER BY f.update_id ASC LIMIT ?`
+
 // ListAssetFacesAfter streams an owner's changed faces.
 func (s *Store) ListAssetFacesAfter(ownerID, afterUpdateID string, limit int) ([]AssetFace, error) {
-	rows, err := s.reader().Query(listAssetFacesAfterSQL, ownerID, afterUpdateID, limitOrAll(limit))
+	query, err := s.syncQueryForOwner(ownerID, listAssetFacesAfterSQL, listAssetFacesAfterSmallOwnerSQL)
+	if err != nil {
+		return nil, fmt.Errorf("store: list faces after: %w", err)
+	}
+	rows, err := s.reader().Query(query, ownerID, afterUpdateID, limitOrAll(limit))
 	if err != nil {
 		return nil, fmt.Errorf("store: list faces after: %w", err)
 	}

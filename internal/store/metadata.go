@@ -244,9 +244,21 @@ func listAssetMetadataAfterSQL() string {
 		ORDER BY m.update_id LIMIT ?`
 }
 
+// listAssetMetadataAfterSmallOwnerSQL preserves the metadata cursor order and
+// key column while driving from the bounded owner asset index.
+var listAssetMetadataAfterSmallOwnerSQL = `SELECT m.asset_id, m.key, m.value, m.updated_at, m.update_id
+	FROM assets a INDEXED BY idx_assets_owner_update
+	CROSS JOIN asset_metadata m ON m.asset_id = a.id
+	WHERE a.owner_id = ? AND m.update_id > ?
+	ORDER BY m.update_id LIMIT ?`
+
 // ListAssetMetadataAfter returns the pairs written after the checkpoint.
 func (s *Store) ListAssetMetadataAfter(ownerID, afterUpdateID string, limit int) ([]AssetMetadata, error) {
-	rows, err := s.reader().Query(listAssetMetadataAfterSQL(), ownerID, afterUpdateID, limit)
+	query, err := s.syncQueryForOwner(ownerID, listAssetMetadataAfterSQL(), listAssetMetadataAfterSmallOwnerSQL)
+	if err != nil {
+		return nil, fmt.Errorf("store: list asset metadata after: %w", err)
+	}
+	rows, err := s.reader().Query(query, ownerID, afterUpdateID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("store: list asset metadata after: %w", err)
 	}

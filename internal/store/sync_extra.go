@@ -497,10 +497,22 @@ func listAssetOcrAfterSQL() string {
 		ORDER BY oc.update_id ASC LIMIT ?`
 }
 
+// listAssetOcrAfterSmallOwnerSQL bounds the asset side by the owner index and
+// looks up each OCR row by asset_id. The sort is limited to that small owner set.
+var listAssetOcrAfterSmallOwnerSQL = `SELECT oc.asset_id, oc.lines, oc.update_id
+	FROM assets a INDEXED BY idx_assets_owner_update
+	CROSS JOIN asset_ocr oc ON oc.asset_id = a.id
+	WHERE a.owner_id = ? AND oc.update_id > ?
+	ORDER BY oc.update_id ASC LIMIT ?`
+
 // ListAssetOcrAfter pages an owner's OCR rows and expands each stored line list
 // into one AssetOcrV1 entity per line.
 func (s *Store) ListAssetOcrAfter(ownerID, afterUpdateID string, limit int) ([]AssetOcrEntry, error) {
-	rows, err := s.reader().Query(listAssetOcrAfterSQL(), ownerID, afterUpdateID, limitOrAll(limit))
+	query, err := s.syncQueryForOwner(ownerID, listAssetOcrAfterSQL(), listAssetOcrAfterSmallOwnerSQL)
+	if err != nil {
+		return nil, fmt.Errorf("store: list ocr after: %w", err)
+	}
+	rows, err := s.reader().Query(query, ownerID, afterUpdateID, limitOrAll(limit))
 	if err != nil {
 		return nil, fmt.Errorf("store: list ocr after: %w", err)
 	}
@@ -560,10 +572,22 @@ func listAssetEditsAfterSQL() string {
 		ORDER BY e.update_id ASC LIMIT ?`
 }
 
+// listAssetEditsAfterSmallOwnerSQL keeps the edit JSON and cursor columns
+// unchanged while bounding the asset driver to one small owner's index range.
+var listAssetEditsAfterSmallOwnerSQL = `SELECT e.asset_id, e.edits, e.update_id
+	FROM assets a INDEXED BY idx_assets_owner_update
+	CROSS JOIN asset_edits e ON e.asset_id = a.id
+	WHERE a.owner_id = ? AND e.update_id > ?
+	ORDER BY e.update_id ASC LIMIT ?`
+
 // ListAssetEditsAfter pages an owner's edit lists and expands each list into one
 // AssetEditV1 entity per action, in the order the app sent them.
 func (s *Store) ListAssetEditsAfter(ownerID, afterUpdateID string, limit int) ([]AssetEdit, error) {
-	rows, err := s.reader().Query(listAssetEditsAfterSQL(), ownerID, afterUpdateID, limitOrAll(limit))
+	query, err := s.syncQueryForOwner(ownerID, listAssetEditsAfterSQL(), listAssetEditsAfterSmallOwnerSQL)
+	if err != nil {
+		return nil, fmt.Errorf("store: list edits after: %w", err)
+	}
+	rows, err := s.reader().Query(query, ownerID, afterUpdateID, limitOrAll(limit))
 	if err != nil {
 		return nil, fmt.Errorf("store: list edits after: %w", err)
 	}
