@@ -7,7 +7,7 @@ v4.0.0 HTTP API, so the official Immich mobile app can use it as its server,
 while originals stay on a WebDAV host and metadata stays in a local SQLite
 database. No Postgres, no Redis, no ML container, no ffmpeg.
 
-> **Status: early release.** `v0.1.0` is tagged and published with multi-arch
+> **Status: early release.** `v0.3.0` is tagged and published with multi-arch
 > binaries: `linux`, `darwin`, `freebsd` and `windows`, including Raspberry Pi
 > ARMv6, ARMv7 and ARM64, each target with `SHA256SUMS.txt`. The tree builds,
 > vets and tests clean and the API is pinned by a conformance test, but it has
@@ -21,9 +21,10 @@ database. No Postgres, no Redis, no ML container, no ffmpeg.
   scanner. The only runtime dependency is a WebDAV host you already run.
 - An Immich-compatible front door: login, API keys, timeline, albums, people,
   shared links, search, trash, upload and the v2 sync stream.
-- A frugal server: one binary of about 14.1 MiB stripped (14.8 MiB with the
-  opt-in video-thumbnail decoder), a self-imposed memory ceiling, and SQLite in
-  WAL mode as the only database.
+- A frugal server: one binary of 14.28 MiB stripped on `linux/amd64` (14.99 MiB
+  with the opt-in video-thumbnail decoder; 14.00 MiB on `linux/arm64` with
+  `vthumb`), a self-imposed memory ceiling, and SQLite in WAL mode as the only
+  database.
 
 ## Features
 
@@ -119,9 +120,11 @@ list, the stored JSON and per-type CSV exports read what that walk wrote.
   of the whole index. Groups are stored, so the list is a small table read rather
   than a library scan per request, and a group the user kept stays dismissed.
   `stainich find-duplicates` backfills the hashes from cached thumbnails.
-- **Password and passkey login.** The version endpoint advertises feature level 2
+- **Password and passkey login.** Passkeys arrived at feature level 2
   (`ServerFeatureLevel.Passkeys` in Immich's terms), and all eight `passkeys`
   operations answer: registration, authentication, list, read, rename and delete.
+  The server now advertises feature level 4 (`Passkeys`, `SyncPendingReset` and
+  `AlbumPinning`), matching the v4.0.0 API target.
   The verifier is stdlib only — a bomb-safe CBOR decoder, COSE key parsing and
   ES256/RS256/EdDSA signature checks — with the challenge kept in a bounded
   in-memory store (256 entries, two minutes) rather than a table. Registration
@@ -171,9 +174,11 @@ list, the stored JSON and per-type CSV exports read what that walk wrote.
 - **Version pinning.** The server reports Immich 4.0.0 with `featureLevel: 4`.
   An app that targets a different API generation may call routes that do not
   exist here and get a `404`, or expect fields this server does not send.
-- **No email, OAuth or config editing** through the API. Settings live in
-  `config.yml` and the server must be restarted. XMP sidecars are read on upload
-  and optionally written back when `sidecar_write_back: true`.
+- **Optional email, OAuth and runtime config.** SMTP (`smtp`) and OIDC (`oauth`)
+  are optional, and `PUT /system-config` supports the six-key runtime settings
+  allowlist described above. File-managed keys remain in `config.yml` and require
+  a restart. XMP sidecars are read on upload and optionally written back when
+  `sidecar_write_back: true`.
 - **Reverse geocoding is offline and optional.** `stainich geodata-update` builds
   a SQLite gazetteer of city coordinates; with that file present, uploads, scans
   and `stainich geodata-backfill` name a geotagged asset, and
@@ -337,19 +342,15 @@ against your deployment.
 
 **One binary, no sidecars.** `CGO_ENABLED=0 go build` produces a static binary.
 The optional video-thumbnail decoder is opt-in: `go build -tags vthumb` adds
-about 0.7 MiB (737,280 bytes measured) and the `gen2brain/h264` + `demux`
+about 0.71 MiB (741,376 bytes measured) and the `gen2brain/h264` + `demux`
 modules. It carries an H.264 patent caveat, which is why it is not in the
 default build; run `go mod tidy` with `GOFLAGS=-tags=vthumb` or the modules are
-pruned again. The Makefile adds `-trimpath -ldflags="-s -w"`. With those flags
-the build measures 14,819,512 bytes without the tag (`linux/amd64`, 14.13 MiB),
-and 15,556,792 bytes (14.84 MiB, `linux/amd64`) or 14,483,640 bytes (13.81 MiB,
-`linux/arm64`) with it, against the 16 MiB design budget in `ARCHITECTURE.md`.
-All three figures are `go build -trimpath -ldflags="-s -w"` on Go 1.25.5,
-re-measured after the full-parity phase. Against the tree `v0.1.0` was cut from
-they grew 851,968, 868,352 and 786,432 bytes — 5 to 6 percent each — which is
-the cost of WebAuthn, OIDC, perceptual dedup, reverse geocoding, SMTP, the live
-event hub, a second storage backend and RAW and Motion Photo decoding. None of
-those added a dependency: `go.mod` and `go.sum` are unchanged across the phase.
+pruned again. The Makefile adds `-trimpath -ldflags="-s -w"`. On Go 1.25.5,
+with those flags, the current tree measures 14,975,160 bytes untagged
+(`linux/amd64`, 14.28 MiB), 15,716,536 bytes with `-tags vthumb` (`linux/amd64`,
+14.99 MiB), and 14,680,248 bytes with `-tags vthumb` (`linux/arm64`, 14.00 MiB).
+All three are below the 16 MiB design budget in `ARCHITECTURE.md`; the
+measurement builds left `go.mod` and `go.sum` unchanged.
 
 **Multi-arch releases.** Pushing a `v*` tag runs
 `.github/workflows/release.yml`, which tests and then packages every target as

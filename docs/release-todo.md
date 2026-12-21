@@ -120,12 +120,15 @@ and the long tail is what is left.
   the decoded keyframe; anything tilted, scaled or mirrored stays as coded.
   Numbers in [`format-parity.md`](format-parity.md).
 - **MPO, JPEG 2000, PSD, `.raw`, `.rw2`** are accepted by Immich and not
-  advertised here. RAW needs libraw-class decoding, which a `CGO_ENABLED=0`
-  binary cannot carry.
+  advertised here. Pure-Go RAW embedded-JPEG preview extraction and Motion Photo
+  detection/slicing have landed; see [`docs/format-parity.md`](format-parity.md)
+  for the readers, bounds and end-to-end behavior. A motion photo stays one
+  asset, with its appended MP4 served as a byte range; full RAW sensor decoding
+  still needs libraw-class decoding, which a `CGO_ENABLED=0` binary cannot carry.
 
-Explicitly not planned: transcoding/HLS, motion-photo splitting, and
-browser-side HEIC conversion. Those are the three things that would otherwise
-justify an ffmpeg dependency, and each was declined on purpose.
+Explicitly not planned: transcoding/HLS and browser-side HEIC conversion. Those
+are the two things that would otherwise justify an ffmpeg dependency, and each
+was declined on purpose.
 
 ## 3. Before the first public tag
 
@@ -133,11 +136,9 @@ justify an ffmpeg dependency, and each was declined on purpose.
   repository is public at `https://github.com/andreisugu/stainich`, `origin`
   points at it and `main` is pushed.
 - [x] Tag the release and state the supported Immich app version in the notes. The
-  API target is 3.4.2; the conformance test is the evidence. **Tagged:** `v0.1.0`
-  on 2026-12-13. The published notes describe the artifacts and how to pick a
-  target but do not name 3.4.2, so that half of the item still has to be added to
-  the release copy when the notes are next touched; `README.md` is the record
-  until then.
+  release line is `v0.1.0` (Immich v3.4.2, tagged on 2026-12-13), `v0.2.0`
+  (Immich v3.4.2), and `v0.3.0` (Immich v4.0.0, `featureLevel: 4`). The
+  conformance tests are the evidence.
 - [x] Build and publish `linux/amd64` and `linux/arm64` binaries with checksums, or
   say explicitly that only source is published. **Done:** the `v0.1.0` release
   carries 18 archives plus `SHA256SUMS.txt` — `linux`
@@ -230,6 +231,3 @@ whenever `clip_index_state.built_at` moves. An owner that searched before the
 first index existed is enabled again by the rebuild instead of staying off for
 the life of the process. The layout, the lifecycle and the numbers are in
 [`performance-and-security-audit.md`](performance-and-security-audit.md).
-
-**Open: the worker's model** still writes new uploads into the wrong CLIP space
-(§5); the resident matrix fixes ranking, not what arrives after it.

@@ -173,6 +173,10 @@ jobs:
           holds the `stainich` binary (or `stainich.exe`), `README.md`, `LICENSE`
           and `config.example.yml`.
 
+          ## Immich compatibility
+
+          This release targets **Immich API `v4.0.0` (`featureLevel: 4`)**.
+
           ## Standard vs `-vthumb`
 
           * **standard** — the default build, no third-party video decoder.
