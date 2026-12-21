@@ -1779,8 +1779,9 @@ def sync_stream(token, deadline_seconds=20.0, types=None):
                 break
         return reply
     except Exception as err:
+        # Request URLs and response data can carry credentials; never log them.
         return Reply(0, b"", {}, time.monotonic() - started,
-                     "%s: %s" % (type(err).__name__, err))
+                     type(err).__name__)
     finally:
         if connection is not None:
             connection.close()
