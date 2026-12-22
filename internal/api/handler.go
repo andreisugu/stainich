@@ -24,9 +24,15 @@ const (
 // routeMux records every pattern registered on the API mux. The capability
 // tests use the inventory to prove that each advertised feature has a route
 // behind it, instead of trusting a constant that can drift.
+//
+// The mux also carries the handler's observability state — the /metrics gate
+// and the HTTP request counters. It hangs off the mux because Handler's struct
+// is declared in types.go; newRouteMux runs once per Handler in New, so the
+// state is per-handler either way.
 type routeMux struct {
 	*http.ServeMux
 	patterns []string
+	obs      observabilityState
 }
 
 func newRouteMux() *routeMux {
@@ -560,20 +566,29 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("PUT /api/shared-links/{id}/assets", h.handleAddSharedLinkAssets)
 	mux.HandleFunc("DELETE /api/shared-links/{id}/assets", h.handleRemoveSharedLinkAssets)
 
+	// ---- Observability ----
+	// The health probes are unauthenticated and stay up during maintenance mode
+	// (see maintenanceExempt); /metrics answers only to admins or, when the
+	// operator enabled it, a direct local scrape (see handleMetrics).
+	mux.HandleFunc("GET /health", h.handleHealth)
+	mux.HandleFunc("GET /healthz", h.handleHealth)
+	mux.HandleFunc("GET /metrics", h.handleMetrics)
+
 	// ---- Root: embedded Web UI, or 404 JSON for unknown API paths ----
 	mux.HandleFunc("/", h.handleRoot)
 }
 
 // ServeHTTP applies CORS, panic recovery, and dispatches to the mux.
 // maintenanceExempt reports the paths that must keep working while maintenance is
-// on: the health probe, the auth surface, and the admin routes that turn it off
+// on: the health probes, the auth surface, and the admin routes that turn it off
 // again. Everything else answers 503, which is the whole point of the mode.
 //
 // /api/server/ping and /api/server/version-check are on the list because they are
 // what a load balancer, a phone or the app's own watchdog asks: answering 503
 // there tells the upstream the server is down, so maintenance mode took the
 // health check down with it and a proxy would stop routing to a process that was
-// only meant to refuse requests.
+// only meant to refuse requests. /health and /healthz are on the list for the
+// same reason: they are the probe a tunnel or an uptime check asks directly.
 func maintenanceExempt(path string) bool {
 	return strings.HasPrefix(path, "/api/admin/") ||
 		strings.HasPrefix(path, "/api/auth/") ||
@@ -581,10 +596,26 @@ func maintenanceExempt(path string) bool {
 		path == "/api/server/version" ||
 		path == "/api/server/version-check" ||
 		path == "/api/server/features" ||
-		path == "/api/server/config"
+		path == "/api/server/config" ||
+		path == "/health" ||
+		path == "/healthz"
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Request accounting wraps every request, maintenance rejections included:
+	// an in-flight gauge and one counter per status class, all atomic, with the
+	// status recorder recycled through a pool so the hot path allocates nothing.
+	// Only the /metrics scrape reads these counters.
+	if obs := h.obsState(); obs != nil {
+		obs.inFlight.Add(1)
+		defer obs.inFlight.Add(-1)
+		rec := acquireStatusRecorder(w)
+		defer func() {
+			obs.recordStatus(rec.status)
+			releaseStatusRecorder(rec)
+		}()
+		w = rec
+	}
 	if r.Method != http.MethodOptions && h.maintenanceActive() && !maintenanceExempt(r.URL.Path) {
 		w.Header().Set("Retry-After", "60")
 		writeError(w, http.StatusServiceUnavailable, "Server is in maintenance mode")
