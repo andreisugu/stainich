@@ -16,8 +16,8 @@ import (
 func TestV4ServerVersionAndFeatureRoutes(t *testing.T) {
 	h := New(Deps{})
 	version := getServerJSON(t, h, "/api/server/version")
-	if version["major"] != float64(4) || version["minor"] != float64(0) || version["patch"] != float64(0) {
-		t.Fatalf("version = %#v, want 4.0.0", version)
+	if version["major"] != float64(4) || version["minor"] != float64(0) || version["patch"] != float64(1) {
+		t.Fatalf("version = %#v, want 4.0.1", version)
 	}
 	if version["featureLevel"] != float64(ServerFeatureLevelAlbumPinning) {
 		t.Fatalf("featureLevel = %#v, want %d", version["featureLevel"], ServerFeatureLevelAlbumPinning)
@@ -465,6 +465,119 @@ func TestV4AuthCodeStoreBounds(t *testing.T) {
 	now = now.Add(authCodeTTL)
 	if _, ok := codes.consume(issued[len(issued)-2], verifier); ok {
 		t.Fatal("expired code exchanged")
+	}
+}
+
+// TestV401AlbumContributions covers the Immich v4.0.1
+// GET /api/albums/{id}/contributions endpoint: per-owner asset counts with
+// locked and trashed assets excluded, member read access, and the 404/401
+// rejections for non-members and shared-link-only callers.
+func TestV401AlbumContributions(t *testing.T) {
+	srv, st := newSearchTestServer(t)
+	token, userID := signUpAdmin(t, srv.URL)
+
+	member, err := st.CreateUser("v401-member@example.com", "V401 Member", "pw-for-tests", false, "")
+	if err != nil {
+		t.Fatalf("create member: %v", err)
+	}
+	memberToken, _, err := st.CreateSession(member.ID, "web", "linux", "test")
+	if err != nil {
+		t.Fatalf("member session: %v", err)
+	}
+	stranger, err := st.CreateUser("v401-stranger@example.com", "V401 Stranger", "pw-for-tests", false, "")
+	if err != nil {
+		t.Fatalf("create stranger: %v", err)
+	}
+	strangerToken, _, err := st.CreateSession(stranger.ID, "web", "linux", "test")
+	if err != nil {
+		t.Fatalf("stranger session: %v", err)
+	}
+
+	// Empty album returns 200 with a bare [] array, never null.
+	emptyAlbum, err := st.CreateAlbum(userID, "v401-empty", "", nil)
+	if err != nil {
+		t.Fatalf("create empty album: %v", err)
+	}
+	resp, body := w5Do(t, http.MethodGet, srv.URL+"/api/albums/"+emptyAlbum.ID+"/contributions", token, nil, nil)
+	w5RequireStatus(t, "empty album contributions", resp, http.StatusOK)
+	if rows := w5DecodeArray(t, body); len(rows) != 0 {
+		t.Fatalf("empty album contributions = %s, want []", body)
+	}
+	if trimmed := strings.TrimSpace(string(body)); trimmed != "[]" {
+		t.Fatalf("empty album contributions body = %q, want []", trimmed)
+	}
+
+	// Multi-user shared album: admin owns 2 assets, member owns 3.
+	adminAsset1 := w5UploadAsset(t, srv.URL, token, "v401-admin-1.jpg", 41)
+	adminAsset2 := w5UploadAsset(t, srv.URL, token, "v401-admin-2.jpg", 42)
+	memberAsset1 := w5UploadAsset(t, srv.URL, memberToken, "v401-member-1.jpg", 43)
+	memberAsset2 := w5UploadAsset(t, srv.URL, memberToken, "v401-member-2.jpg", 44)
+	memberAsset3 := w5UploadAsset(t, srv.URL, memberToken, "v401-member-3.jpg", 45)
+
+	album, err := st.CreateAlbum(userID, "v401-shared", "", []string{adminAsset1, adminAsset2})
+	if err != nil {
+		t.Fatalf("create shared album: %v", err)
+	}
+	if err := st.AddAlbumUsers(album.ID, []store.AlbumUser{
+		{AlbumID: album.ID, UserID: member.ID, Role: "editor"},
+	}); err != nil {
+		t.Fatalf("add album member: %v", err)
+	}
+	if _, err := st.AddAssetsToAlbum(album.ID, []string{memberAsset1, memberAsset2, memberAsset3}); err != nil {
+		t.Fatalf("add member assets: %v", err)
+	}
+
+	// Lock one member asset and trash one admin asset; neither may count.
+	locked := "locked"
+	if _, err := st.UpdateAssetFields(member.ID, memberAsset3, nil, &locked, nil, nil, nil, nil, nil); err != nil {
+		t.Fatalf("lock member asset: %v", err)
+	}
+	if err := st.TrashAssets(userID, []string{adminAsset2}); err != nil {
+		t.Fatalf("trash admin asset: %v", err)
+	}
+
+	// Owner sees member=2 (3 minus 1 locked) first, then admin=1 (2 minus 1
+	// trashed), sorted by count descending.
+	resp, body = w5Do(t, http.MethodGet, srv.URL+"/api/albums/"+album.ID+"/contributions", token, nil, nil)
+	w5RequireStatus(t, "shared album contributions", resp, http.StatusOK)
+	rows := w5DecodeArray(t, body)
+	if len(rows) != 2 {
+		t.Fatalf("contributions = %s, want 2 rows", body)
+	}
+	first, _ := rows[0].(map[string]any)
+	second, _ := rows[1].(map[string]any)
+	if first["userId"] != member.ID || first["assetCount"] != float64(2) {
+		t.Fatalf("first contribution = %#v, want member %s with 2", first, member.ID)
+	}
+	if second["userId"] != userID || second["assetCount"] != float64(1) {
+		t.Fatalf("second contribution = %#v, want admin %s with 1", second, userID)
+	}
+
+	// A member has read access too.
+	resp, body = w5Do(t, http.MethodGet, srv.URL+"/api/albums/"+album.ID+"/contributions", memberToken, nil, nil)
+	w5RequireStatus(t, "member read contributions", resp, http.StatusOK)
+	if rows := w5DecodeArray(t, body); len(rows) != 2 {
+		t.Fatalf("member contributions = %s, want 2 rows", body)
+	}
+
+	// A non-member gets 404, same as handleGetAlbum.
+	resp, _ = w5Do(t, http.MethodGet, srv.URL+"/api/albums/"+album.ID+"/contributions", strangerToken, nil, nil)
+	w5RequireStatus(t, "non-member contributions", resp, http.StatusNotFound)
+
+	// A shared-link key is not a user session: requireUser rejects it with 401.
+	_, linkKey := w5CreateSharedLink(t, srv.URL, token, map[string]any{
+		"type": "ALBUM", "albumId": album.ID,
+	})
+	resp, _ = w5Do(t, http.MethodGet, srv.URL+"/api/albums/"+album.ID+"/contributions", linkKey, nil, nil)
+	w5RequireStatus(t, "shared-link contributions", resp, http.StatusUnauthorized)
+
+	// The version endpoint advertises 4.0.1 with featureLevel 4.
+	resp, body = w5Do(t, http.MethodGet, srv.URL+"/api/server/version", token, nil, nil)
+	w5RequireStatus(t, "server version", resp, http.StatusOK)
+	version := w5DecodeMap(t, body)
+	if version["major"] != float64(4) || version["minor"] != float64(0) ||
+		version["patch"] != float64(1) || version["featureLevel"] != float64(4) {
+		t.Fatalf("version = %#v, want 4.0.1 featureLevel 4", version)
 	}
 }
 

@@ -236,7 +236,7 @@ jobs:
 
           ## Immich compatibility
 
-          This release targets **Immich API `v4.0.0` (`featureLevel: 4`)**.
+          This release targets **Immich API `v4.0.1` (`featureLevel: 4`)**.
 
           ## Standard vs `-vthumb`
 

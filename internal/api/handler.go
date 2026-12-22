@@ -63,7 +63,7 @@ func (m *routeMux) patternContains(substr string) []string {
 	return out
 }
 
-// New constructs the Stainich HTTP handler and registers the Immich v4.0.0
+// New constructs the Stainich HTTP handler and registers the Immich v4.0.1
 // compatible routes plus the Stainich admin endpoints.
 // maintenanceActive reports the cached maintenance flag, loading it from meta on
 // first use. The flag lives in the database, but reading it per request would put
@@ -472,6 +472,7 @@ func (h *Handler) registerRoutes() {
 	mux.HandleFunc("GET /api/albums/statistics", h.handleAlbumStatistics)
 	mux.HandleFunc("PUT /api/albums/assets", h.handleBulkAddAlbumsAssets)
 	mux.HandleFunc("GET /api/albums/{id}", h.handleGetAlbum)
+	mux.HandleFunc("GET /api/albums/{id}/contributions", h.handleAlbumContributions)
 	mux.HandleFunc("GET /api/albums/{id}/map-markers", h.handleAlbumMapMarkers)
 	mux.HandleFunc("PUT /api/albums/{id}", h.handleUpdateAlbum)
 	mux.HandleFunc("PATCH /api/albums/{id}", h.handleUpdateAlbum)

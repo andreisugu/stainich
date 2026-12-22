@@ -820,6 +820,42 @@ func (s *Store) GetAlbumAssets(albumID string) ([]Asset, error) {
 	return assets, nil
 }
 
+// AlbumContributions returns the per-owner asset counts behind the Immich
+// v4.0.1 GET /api/albums/{id}/contributions response. Only live, unlocked
+// assets count, matching the album's own asset list and assetCount: a locked
+// photo keeps its album_assets row but is not part of either number. Rows are
+// ordered by count descending, then owner id ascending for a stable tiebreak.
+func (s *Store) AlbumContributions(albumID string) ([]AlbumContribution, error) {
+	rows, err := s.reader().Query(`SELECT a.owner_id, COUNT(*)
+		FROM album_assets aa
+		JOIN assets a ON a.id = aa.asset_id
+		WHERE aa.album_id = ?
+		  AND a.deleted_at IS NULL
+		  AND a.visibility <> 'locked'
+		GROUP BY a.owner_id
+		ORDER BY COUNT(*) DESC, a.owner_id ASC`, albumID)
+	if err != nil {
+		return nil, fmt.Errorf("store: album contributions: %w", err)
+	}
+	contributions := make([]AlbumContribution, 0, 4)
+	for rows.Next() {
+		var c AlbumContribution
+		if err := rows.Scan(&c.UserID, &c.AssetCount); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: album contributions: %w", err)
+		}
+		contributions = append(contributions, c)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("store: album contributions: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("store: album contributions: %w", err)
+	}
+	return contributions, nil
+}
+
 // syncAlbumMembershipForLock keeps the mobile app's album views in step with
 // the locked folder. Immich's app filters album assets by deletedAt only, not
 // visibility, so locked assets keep showing there. The actual album_assets rows

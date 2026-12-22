@@ -315,6 +315,44 @@ func (h *Handler) handleGetAlbum(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, dto)
 }
 
+// handleAlbumContributions serves the Immich v4.0.1
+// GET /api/albums/{id}/contributions endpoint: the per-owner count of live,
+// unlocked assets in the album. Any caller with read access (owner or member)
+// may ask; shared-link-only callers are rejected by requireUser, and an album
+// the caller cannot see is a 404, matching handleGetAlbum.
+func (h *Handler) handleAlbumContributions(w http.ResponseWriter, r *http.Request) {
+	auth := h.requireUser(w, r)
+	if auth == nil || auth.User == nil {
+		return
+	}
+	id := r.PathValue("id")
+	if id == "" {
+		id = w5LastPathSegment(r)
+	}
+	album, _, users, err := h.st.GetAlbum(id, false)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "album not found")
+		return
+	}
+	if role := w5AlbumRole(album, users, auth.User.ID); role == "" {
+		writeError(w, http.StatusNotFound, "album not found")
+		return
+	}
+	contributions, err := h.st.AlbumContributions(album.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not load album contributions")
+		return
+	}
+	out := make([]map[string]any, 0, len(contributions))
+	for _, c := range contributions {
+		out = append(out, map[string]any{
+			"userId":     c.UserID,
+			"assetCount": c.AssetCount,
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
 type w5UpdateAlbumRequest struct {
 	AlbumName             *string `json:"albumName"`
 	Description           *string `json:"description"`

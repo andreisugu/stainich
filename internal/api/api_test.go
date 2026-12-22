@@ -556,7 +556,7 @@ func TestImmichV342MobileConformance(t *testing.T) {
 		resp, body = w5Do(t, http.MethodGet, server.URL+"/api/server/version", "", nil, nil)
 		w5RequireStatus(t, "version", resp, http.StatusOK)
 		version := w5DecodeMap(t, body)
-		if version["major"] != float64(4) || version["minor"] != float64(0) || version["patch"] != float64(0) {
+		if version["major"] != float64(4) || version["minor"] != float64(0) || version["patch"] != float64(1) {
 			t.Fatalf("version = %#v", version)
 		}
 		if version["featureLevel"] != float64(ServerFeatureLevelAlbumPinning) {

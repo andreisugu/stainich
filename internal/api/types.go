@@ -1,4 +1,4 @@
-// Package api implements the Immich v4.0.0-compatible HTTP API plus Stainich
+// Package api implements the Immich v4.0.1-compatible HTTP API plus Stainich
 // admin endpoints (scan, backup, import status).
 package api
 
@@ -31,7 +31,7 @@ import (
 const (
 	ImmichMajor = 4
 	ImmichMinor = 0
-	ImmichPatch = 0
+	ImmichPatch = 1
 	// ImmichFeatureLevel is what /server/version advertises. It is not the
 	// release version: clients use it to decide which optional endpoint
 	// families exist. Album pinning is implemented, so the level says so; the
@@ -40,7 +40,7 @@ const (
 	StainichVersion    = "1.0.0"
 )
 
-// Server feature levels from the Immich v4.0.0 ServerFeatureLevel enum.
+// Server feature levels from the Immich v4.0.1 ServerFeatureLevel enum.
 const (
 	ServerFeatureLevelPassword         = 1
 	ServerFeatureLevelPasskeys         = 2
@@ -78,7 +78,7 @@ type Deps struct {
 	Mailer *mailer.Config
 }
 
-// Handler serves all Immich v4.0.0 /api/* endpoints and delegates non-API paths
+// Handler serves all Immich v4.0.1 /api/* endpoints and delegates non-API paths
 // to the embedded Web UI.
 type Handler struct {
 	trustedProxies []*net.IPNet

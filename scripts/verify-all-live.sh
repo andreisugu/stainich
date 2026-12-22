@@ -105,7 +105,7 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 )
 
-# Immich v4.0.0 sync entity types: the whole set a client asks for after an
+# Immich v4.0.1 sync entity types: the whole set a client asks for after an
 # install. The stream is expected to answer every one of them.
 SYNC_TYPES = [
     "PendingResetV1",
@@ -408,8 +408,8 @@ def family_discovery():
     level = payload.get("featureLevel")
     expect_status("GET /api/server/version", reply, 200, "featureLevel=%s" % level)
     version_ok = (payload.get("major") == 4 and payload.get("minor") == 0
-                  and payload.get("patch") == 0 and level == 4)
-    check("GET /api/server/version is 4.0.0 with featureLevel 4", version_ok,
+                  and payload.get("patch") == 1 and level == 4)
+    check("GET /api/server/version is 4.0.1 with featureLevel 4", version_ok,
           reply.status, reply.seconds,
           "major=%s minor=%s patch=%s featureLevel=%s" % (
               payload.get("major"), payload.get("minor"), payload.get("patch"), level))
@@ -1360,11 +1360,11 @@ def family_collections(token, primary_asset):
 
 
 # ---------------------------------------------------------------------------
-# Family 4b: Immich v4.0.0 parity contracts
+# Family 4b: Immich v4.0.1 parity contracts
 # ---------------------------------------------------------------------------
 
 def family_v4_parity(token, primary):
-    section("4b. Immich v4.0.0 parity contracts")
+    section("4b. Immich v4.0.1 parity contracts")
     if not primary:
         check("v4 parity fixture requires a primary asset", False, 0, 0.0,
               "family upload did not return an asset")
@@ -1451,6 +1451,40 @@ def family_v4_parity(token, primary):
         check("PATCH /api/albums/{id} unpins an album",
               reply.status == 200 and unpinned.get("isPinned") is False,
               reply.status, reply.seconds, "isPinned=%s" % unpinned.get("isPinned"))
+
+    # Immich v4.0.1: GET /api/albums/{id}/contributions returns the per-owner
+    # asset counts. The scratch album holds the primary asset, so the scratch
+    # user must appear with assetCount >= 1.
+    reply = json_call("POST", "/api/albums",
+                      {"albumName": "verify-all-live v4.0.1 contributions",
+                       "assetIds": [primary]},
+                      token=token, timeout=25)
+    contrib_album = reply.json()
+    if not isinstance(contrib_album, dict):
+        contrib_album = {}
+    contrib_album_id = contrib_album.get("id") or ""
+    if contrib_album_id:
+        CREATED["albums"].append(contrib_album_id)
+    check("POST /api/albums (v4.0.1 contributions fixture)",
+          reply.status == 201 and bool(contrib_album_id), reply.status, reply.seconds,
+          "id=%s" % contrib_album_id[:8] if contrib_album_id else "no album id")
+
+    if contrib_album_id:
+        reply = call("GET", "/api/albums/%s/contributions" % contrib_album_id,
+                     token=token, timeout=25)
+        contributions = reply.json()
+        if not isinstance(contributions, list):
+            contributions = []
+        scratch_id = STATE.get("user_id") or ""
+        scratch_row = next((row for row in contributions
+                            if isinstance(row, dict)
+                            and row.get("userId") == scratch_id), None)
+        scratch_count = (scratch_row or {}).get("assetCount") or 0
+        check("GET /api/albums/{id}/contributions lists the scratch user",
+              reply.status == 200 and scratch_row is not None
+              and scratch_count >= 1,
+              reply.status, reply.seconds,
+              "rows=%d scratch assetCount=%s" % (len(contributions), scratch_count))
 
     # Bulk tag search and bulk untag use the v4 request and response shapes.
     reply = json_call("POST", "/api/tags",
@@ -1707,7 +1741,7 @@ def family_v4_parity(token, primary):
 
 
 def family_v4_auth_code(token):
-    section("4c. Immich v4.0.0 PKCE auth code exchange")
+    section("4c. Immich v4.0.1 PKCE auth code exchange")
     verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(
         hashlib.sha256(verifier.encode("utf-8")).digest()).rstrip(b"=").decode("ascii")

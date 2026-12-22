@@ -3,11 +3,11 @@
 Stainich is a self-hosted photo and video library in a single static Go binary.
 The name is Old High German *stain*, "stone", with the *-ich* suffix: "strong as
 stone", following the same naming shape as Immich. It implements the Immich
-v4.0.0 HTTP API, so the official Immich mobile app can use it as its server,
+v4.0.1 HTTP API, so the official Immich mobile app can use it as its server,
 while originals stay on a WebDAV host and metadata stays in a local SQLite
 database. No Postgres, no Redis, no ML container, no ffmpeg.
 
-> **Status: early release.** `v0.4.0` is tagged and published with multi-arch
+> **Status: early release.** `v0.4.1` is tagged and published with multi-arch
 > binaries (`linux`, `darwin`, `freebsd` and `windows`, including Raspberry Pi
 > ARMv6, ARMv7 and ARM64, each target with `SHA256SUMS.txt`) and multi-arch
 > Docker images at `ghcr.io/andreisugu/stainich`. The tree builds, vets and
@@ -29,8 +29,8 @@ database. No Postgres, no Redis, no ML container, no ffmpeg.
 
 ## Features
 
-**API surface.** 298 `/api` route patterns (299 non-root patterns including
-discovery), targeting the Immich v4.0.0 mobile contract with `featureLevel: 4`.
+**API surface.** 299 `/api` route patterns (300 non-root patterns including
+discovery), targeting the Immich v4.0.1 mobile contract with `featureLevel: 4`.
 The historical v3.4.2 ledger in `docs/api-parity.md` records 262 of 287 operations;
 the v4 additions are listed there:
 server info and version endpoints, password login, bearer/API-key/cookie auth,
@@ -127,7 +127,7 @@ list, the stored JSON and per-type CSV exports read what that walk wrote.
   (`ServerFeatureLevel.Passkeys` in Immich's terms), and all eight `passkeys`
   operations answer: registration, authentication, list, read, rename and delete.
   The server now advertises feature level 4 (`Passkeys`, `SyncPendingReset` and
-  `AlbumPinning`), matching the v4.0.0 API target.
+  `AlbumPinning`), matching the v4.0.1 API target.
   The verifier is stdlib only — a bomb-safe CBOR decoder, COSE key parsing and
   ES256/RS256/EdDSA signature checks — with the challenge kept in a bounded
   in-memory store (256 entries, two minutes) rather than a table. Registration
@@ -174,7 +174,7 @@ list, the stored JSON and per-type CSV exports read what that walk wrote.
   of the two keys; both or neither fails startup with a message naming them. A
   local deployment needs no `secrets_file`, and every route, scan and stream is
   the same code path on either backend.
-- **Version pinning.** The server reports Immich 4.0.0 with `featureLevel: 4`.
+- **Version pinning.** The server reports Immich 4.0.1 with `featureLevel: 4`.
   An app that targets a different API generation may call routes that do not
   exist here and get a `404`, or expect fields this server does not send.
 - **Optional email, OAuth and runtime config.** SMTP (`smtp`) and OIDC (`oauth`)
@@ -442,7 +442,7 @@ explicit System / Light / Dark toggle, with visible keyboard focus throughout.
 
 ## Pointing the official Immich app at it
 
-1. Install the official Immich mobile app at a version that targets API 4.0.0
+1. Install the official Immich mobile app at a version that targets API 4.0.1
    (or a later compatible app).
 2. Enter your `public_url` (for example `https://photos.example.com`) as the
    server address. Do not append `/api`.
@@ -457,7 +457,7 @@ explicit System / Light / Dark toggle, with visible keyboard focus throughout.
    by the routes listed above.
 
 The legacy wire contract is pinned by `TestImmichV342MobileConformance`, and the
-v4.0.0 additions are pinned by the `TestV4*` tests. They drive a real HTTP
+v4.0.1 additions are pinned by the `TestV4*` tests. They drive a real HTTP
 server, a real SQLite file and an in-memory WebDAV server rather than calling
 handlers directly. Those tests are not a substitute for trying your app version
 against your deployment.

@@ -211,6 +211,14 @@ type Album struct {
 	IsPinned bool `json:"isPinned"`
 }
 
+// AlbumContribution is one row of the Immich v4.0.1
+// GET /api/albums/{id}/contributions response: how many live, unlocked assets
+// in the album each owner contributed.
+type AlbumContribution struct {
+	UserID     string `json:"userId"`
+	AssetCount int    `json:"assetCount"`
+}
+
 // AlbumUser represents album sharing membership.
 type AlbumUser struct {
 	AlbumID   string    `json:"albumId"`
