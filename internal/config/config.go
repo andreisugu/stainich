@@ -150,6 +150,10 @@ type Config struct {
 	// flag off an edit costs no WebDAV request at all.
 	SidecarWriteBack bool `yaml:"sidecar_write_back"`
 
+	// MetricsEnabled turns on the internal metrics surface. Off by default so
+	// a public tunnel never exposes internal metrics unintentionally.
+	MetricsEnabled bool `yaml:"metrics_enabled"`
+
 	// PathPrefixes maps original Immich path prefixes to WebDAV prefixes for
 	// import-immich; the longest matching prefix wins. The importer already
 	// maps Immich's own /data/library and /data/encoded-video layout onto
@@ -188,40 +192,11 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
-	cfg := &Config{
-		ListenAddr:        "127.0.0.1:2283",
-		ServerName:        "Stainich",
-		DataDir:           "/var/lib/stainich",
-		StreamTTLSeconds:  21600,
-		DefaultStreamMode: "auto",
-		UploadPrefix:      DefaultUploadPrefix,
-		EncodedPrefix:     DefaultEncodedPrefix,
-		BackupNASPath:     DefaultBackupPath,
-		ScanIntervalMin:   60,
-		ScanWorkers:       DefaultScanWorkers,
-		ThumbCacheMaxGB:   10,
-		TrashDays:         30,
-		configPath:        path,
-	}
+	cfg := defaultConfig(path)
 	if err := yaml.Unmarshal(raw, cfg); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
-	cfg.WebDAVBaseURL = strings.TrimRight(cfg.WebDAVBaseURL, "/")
-	cfg.StoragePath = strings.TrimSpace(cfg.StoragePath)
-	cfg.StreamBaseURL = strings.TrimRight(cfg.StreamBaseURL, "/")
-	cfg.LANStreamBaseURL = strings.TrimRight(cfg.LANStreamBaseURL, "/")
-	cfg.StreamSignPath = normalizeStreamSignPath(cfg.StreamSignPath)
-	cfg.UploadPrefix = strings.Trim(cfg.UploadPrefix, "/")
-	cfg.EncodedPrefix = strings.Trim(cfg.EncodedPrefix, "/")
-	for i := range cfg.AllowedOrigins {
-		cfg.AllowedOrigins[i] = strings.TrimRight(strings.TrimSpace(cfg.AllowedOrigins[i]), "/")
-	}
-	for from, to := range cfg.PathPrefixes {
-		cfg.PathPrefixes[from] = strings.TrimSpace(strings.Trim(to, "/"))
-	}
-	for i := range cfg.Libraries {
-		cfg.Libraries[i].Prefix = strings.Trim(cfg.Libraries[i].Prefix, "/")
-	}
+	cfg.normalize()
 
 	if err := cfg.validate(); err != nil {
 		return nil, fmt.Errorf("config %s: %w", path, err)
@@ -238,6 +213,50 @@ func Load(path string) (*Config, error) {
 		}
 	}
 	return cfg, nil
+}
+
+// defaultConfig returns the configuration every load starts from, before the
+// file or the environment overrides anything. LoadEnvOnly starts from the same
+// defaults, which is what makes a config-file-less boot behave exactly like a
+// minimal config.yml.
+func defaultConfig(configPath string) *Config {
+	return &Config{
+		ListenAddr:        "127.0.0.1:2283",
+		ServerName:        "Stainich",
+		DataDir:           "/var/lib/stainich",
+		StreamTTLSeconds:  21600,
+		DefaultStreamMode: "auto",
+		UploadPrefix:      DefaultUploadPrefix,
+		EncodedPrefix:     DefaultEncodedPrefix,
+		BackupNASPath:     DefaultBackupPath,
+		ScanIntervalMin:   60,
+		ScanWorkers:       DefaultScanWorkers,
+		ThumbCacheMaxGB:   10,
+		TrashDays:         30,
+		configPath:        configPath,
+	}
+}
+
+// normalize applies the same cleanups to a configuration built by hand or
+// overridden from the environment that Load applies to a parsed file, so every
+// path into a Config ends in the same canonical shape.
+func (c *Config) normalize() {
+	c.WebDAVBaseURL = strings.TrimRight(c.WebDAVBaseURL, "/")
+	c.StoragePath = strings.TrimSpace(c.StoragePath)
+	c.StreamBaseURL = strings.TrimRight(c.StreamBaseURL, "/")
+	c.LANStreamBaseURL = strings.TrimRight(c.LANStreamBaseURL, "/")
+	c.StreamSignPath = normalizeStreamSignPath(c.StreamSignPath)
+	c.UploadPrefix = strings.Trim(c.UploadPrefix, "/")
+	c.EncodedPrefix = strings.Trim(c.EncodedPrefix, "/")
+	for i := range c.AllowedOrigins {
+		c.AllowedOrigins[i] = strings.TrimRight(strings.TrimSpace(c.AllowedOrigins[i]), "/")
+	}
+	for from, to := range c.PathPrefixes {
+		c.PathPrefixes[from] = strings.TrimSpace(strings.Trim(to, "/"))
+	}
+	for i := range c.Libraries {
+		c.Libraries[i].Prefix = strings.Trim(c.Libraries[i].Prefix, "/")
+	}
 }
 
 // Database file names. DBName is what a fresh install creates; LegacyDBName is

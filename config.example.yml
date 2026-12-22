@@ -26,6 +26,10 @@ server_name: "Stainich"
 # bundled UI or the mobile app.
 # allowed_origins:
 #   - "https://photos.example.com"
+# Internal metrics surface. Off by default so a public tunnel never exposes
+# internal metrics unintentionally; turn it on only behind a private or
+# authenticated surface.
+# metrics_enabled: false
 
 # --- OpenID Connect sign-in (optional) ----------------------------------
 # Sign in through an external OpenID Connect provider instead of, or beside,

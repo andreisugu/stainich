@@ -41,56 +41,66 @@ var version = api.StainichVersion
 
 func main() {
 	log.SetFlags(log.LstdFlags)
-	if len(os.Args) < 2 {
+	os.Exit(run(os.Args[1:]))
+}
+
+// run dispatches one command and returns the process exit code. Keeping the
+// dispatch out of main makes the exit-code contract of commands like
+// healthcheck (0 on healthy, 1 otherwise) testable in-process.
+func run(args []string) int {
+	if len(args) == 0 {
 		usage(os.Stderr)
-		os.Exit(2)
+		return 2
 	}
 
 	var err error
-	switch os.Args[1] {
+	switch args[0] {
 	case "serve":
-		err = runServe(os.Args[2:])
+		err = runServe(args[1:])
 	case "scan":
-		err = runScan(os.Args[2:])
+		err = runScan(args[1:])
 	case "import-immich":
-		err = runImport(os.Args[2:])
+		err = runImport(args[1:])
 	case "user":
-		err = runUser(os.Args[2:])
+		err = runUser(args[1:])
 	case "apikey":
-		err = runAPIKey(os.Args[2:])
+		err = runAPIKey(args[1:])
 	case "backup":
-		err = runBackup(os.Args[2:])
+		err = runBackup(args[1:])
 	case "clip-index":
-		err = runClipIndex(os.Args[2:])
+		err = runClipIndex(args[1:])
 	case "import-ml":
-		err = runImportML(os.Args[2:])
+		err = runImportML(args[1:])
 	case "clip-graph":
-		err = runClipGraph(os.Args[2:])
+		err = runClipGraph(args[1:])
 	case "migrate":
-		err = runMigrate(os.Args[2:])
+		err = runMigrate(args[1:])
 	case "geodata-update":
-		err = runGeodataUpdate(os.Args[2:])
+		err = runGeodataUpdate(args[1:])
 	case "geodata-backfill":
-		err = runGeodataBackfill(os.Args[2:])
+		err = runGeodataBackfill(args[1:])
 	case "find-duplicates":
-		err = runFindDuplicates(os.Args[2:])
+		err = runFindDuplicates(args[1:])
 	case "restore":
-		err = runRestore(os.Args[2:])
+		err = runRestore(args[1:])
 	case "apply-staged-restore":
-		err = runApplyStagedRestore(os.Args[2:])
+		err = runApplyStagedRestore(args[1:])
+	case "healthcheck":
+		err = runHealthcheck(args[1:])
 	case "version", "-version", "--version":
 		fmt.Println(versionLine())
 	case "help", "-h", "--help":
 		usage(os.Stdout)
 	default:
-		fmt.Fprintf(os.Stderr, "stainich: unknown command %q\n\n", os.Args[1])
+		fmt.Fprintf(os.Stderr, "stainich: unknown command %q\n\n", args[0])
 		usage(os.Stderr)
-		os.Exit(2)
+		return 2
 	}
 	if err != nil {
 		log.Printf("stainich: %v", err)
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
 
 func versionLine() string {
@@ -102,27 +112,39 @@ func usage(w io.Writer) {
 	fmt.Fprintf(w, `%s
 
 Usage:
-  stainich serve          --config /etc/stainich/config.yml [--secrets /etc/stainich/secrets.yml]
-  stainich scan           --config ... [--secrets ...] [--force]
-  stainich import-immich  --config ... --file /path/to/dump.sql.gz [--database immich] [--dry-run]
-  stainich import-immich  --config ... --file -          # stream .sql/.sql.gz from stdin
-  stainich user add       --config ... --email ... --name ... --password ... [--admin] [--storage-label ...]
-  stainich user passwd    --config ... --email ... --password ...
-  stainich user list      --config ...
-  stainich apikey add     --config ... --email ... --name ...
-  stainich import-ml      --config ... --kind clip --file /path/to/smart_search.csv.gz [--replace]
-  stainich clip-index     --config ... [--buckets N] [--quiet]
-  stainich clip-graph     --config ... [--m N] [--ef-construction N] [--quiet]
-  stainich backup         --config ... [--secrets ...] [--out /path/or/webdav/path]
-  stainich migrate        --config ...
+  stainich serve          [--config /etc/stainich/config.yml] [--secrets /etc/stainich/secrets.yml]
+  stainich scan           [--config ...] [--secrets ...] [--force]
+  stainich import-immich  [--config ...] --file /path/to/dump.sql.gz [--database immich] [--dry-run]
+  stainich import-immich  [--config ...] --file -          # stream .sql/.sql.gz from stdin
+  stainich user add       [--config ...] --email ... --name ... --password ... [--admin] [--storage-label ...]
+  stainich user passwd    [--config ...] --email ... --password ...
+  stainich user list      [--config ...]
+  stainich apikey add     [--config ...] --email ... --name ...
+  stainich import-ml      [--config ...] --kind clip --file /path/to/smart_search.csv.gz [--replace]
+  stainich clip-index     [--config ...] [--buckets N] [--quiet]
+  stainich clip-graph     [--config ...] [--m N] [--ef-construction N] [--quiet]
+  stainich backup         [--config ...] [--secrets ...] [--out /path/or/webdav/path]
+  stainich migrate        [--config ...]
   stainich geodata-update [--config ... | --data-dir ...] [--dataset cities500|cities5000]
-  stainich geodata-backfill --config ... [--data-dir ...] [--batch N] [--limit N] [--dry-run]
+  stainich geodata-backfill [--config ... | --data-dir ...] [--batch N] [--limit N] [--dry-run]
   stainich find-duplicates [--config ... | --data-dir ...] [--hamming 6] [--clip-cosine 0.97] [--hash-cache]
   stainich restore        [--config ... | --data-dir ...] [--file /path/to/backup[.gz]]
   stainich apply-staged-restore [--data-dir ... | --config ...]
+  stainich healthcheck    [--url http://127.0.0.1:2283/health]
   stainich version
 
 Notes:
+  --config defaults to $STAINICH_CONFIG, then /etc/stainich/config.yml. Every
+  command applies the STAINICH_* environment variables on top of the file, and
+  when no file exists at all a deployment boots from the environment alone as
+  long as STAINICH_STORAGE_PATH or STAINICH_WEBDAV_BASE_URL is set; secret
+  variables also accept a *_FILE companion that reads the value from a file,
+  the way Docker secrets are mounted. An explicitly passed --config path that
+  does not exist still fails.
+  healthcheck GETs --url (default $STAINICH_HEALTHCHECK_URL or
+  http://127.0.0.1:2283/health) with a 3 second timeout and exits 0 only on
+  HTTP 200, so a scratch or alpine image needs neither curl nor wget for its
+  HEALTHCHECK.
   --file accepts both a plain pg_dump of one database and a pg_dumpall cluster
   dump; a cluster dump imports only its immich database section (fallback:
   public, override with --database) and fails if the section is missing.
@@ -141,60 +163,102 @@ Notes:
 `, versionLine())
 }
 
-// loadConfig reads config.yml, then overlays an optional secrets.yml. The
-// override is mirrored into the live Config so config getters and the API see
-// the same credentials; clearing SecretsFile keeps SaveSecrets in-memory only.
+// defaultConfigPath is where every command looks for config.yml when neither
+// --config nor STAINICH_CONFIG names a file.
+const defaultConfigPath = "/etc/stainich/config.yml"
+
+// loadConfig reads config.yml, overlays an optional secrets.yml, and finally
+// applies the STAINICH_* environment variables, so the environment wins over
+// both files. With no --config it falls back to STAINICH_CONFIG and then to
+// defaultConfigPath; when that file does not exist and the environment names
+// a storage backend (STAINICH_STORAGE_PATH or STAINICH_WEBDAV_BASE_URL), the
+// built-in defaults plus the environment are a complete configuration and
+// neither config.yml nor secrets.yml is required. An explicitly passed
+// --config path that does not exist still fails with the file error.
 func loadConfig(path, secretsPath string) (*config.Config, *config.Secrets, error) {
-	cfg, err := config.Load(path)
+	resolved, explicit := resolveConfigPath(path)
+	cfg, err := config.Load(resolved)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && (!explicit || resolved == defaultConfigPath) && config.EnvStorageConfigured() {
+			cfg, err = config.LoadEnvOnly()
+			if err != nil {
+				return nil, nil, err
+			}
+			return cfg, secretsFromConfig(cfg), nil
+		}
 		return nil, nil, err
 	}
+
+	if strings.TrimSpace(secretsPath) != "" {
+		raw, err := os.ReadFile(secretsPath)
+		if err != nil {
+			// A local-storage deployment has no WebDAV credentials to load, so a
+			// missing file named only by a shared unit is not a startup failure.
+			if !errors.Is(err, os.ErrNotExist) || cfg.StoragePath == "" {
+				return nil, nil, fmt.Errorf("read secrets %s: %w", secretsPath, err)
+			}
+		} else {
+			var fileSec config.Secrets
+			if err := yaml.Unmarshal(raw, &fileSec); err != nil {
+				return nil, nil, fmt.Errorf("parse secrets %s: %w", secretsPath, err)
+			}
+			// Every secret the process needs starts from what config.Load already
+			// read out of the configured secrets_file: this overlay names a second
+			// file, and an entry it omits must not be wiped by the SaveSecrets below.
+			sec := secretsFromConfig(cfg)
+			if fileSec.WebDAVUser != "" {
+				sec.WebDAVUser = fileSec.WebDAVUser
+			}
+			if fileSec.WebDAVPass != "" {
+				sec.WebDAVPass = fileSec.WebDAVPass
+			}
+			if fileSec.InternalToken != "" {
+				sec.InternalToken = fileSec.InternalToken
+			}
+			if fileSec.OAuthClientSecret != "" {
+				sec.OAuthClientSecret = fileSec.OAuthClientSecret
+			}
+			if fileSec.SMTPPassword != "" {
+				sec.SMTPPassword = fileSec.SMTPPassword
+			}
+			cfg.SecretsFile = ""
+			if err := cfg.SaveSecrets(*sec); err != nil {
+				return nil, nil, fmt.Errorf("apply secrets: %w", err)
+			}
+		}
+	}
+
+	if err := cfg.ApplyEnv(); err != nil {
+		return nil, nil, err
+	}
+	return cfg, secretsFromConfig(cfg), nil
+}
+
+// resolveConfigPath turns the --config flag value into the file to load. An
+// empty flag falls back to STAINICH_CONFIG and then to defaultConfigPath; the
+// second return value reports whether a path was explicitly named, because an
+// explicit path that does not exist must fail instead of booting env-only.
+func resolveConfigPath(flagValue string) (path string, explicit bool) {
+	if path = strings.TrimSpace(flagValue); path != "" {
+		return path, true
+	}
+	if path = strings.TrimSpace(os.Getenv("STAINICH_CONFIG")); path != "" {
+		return path, true
+	}
+	return defaultConfigPath, false
+}
+
+// secretsFromConfig copies the credentials out of the live Config, so the
+// secrets a command works with and the config getters always agree.
+func secretsFromConfig(cfg *config.Config) *config.Secrets {
 	_, user, pass := cfg.GetWebDAV()
-	// Every secret the process needs starts from what config.Load already read
-	// out of the configured secrets_file: this overlay names a second file, and
-	// an entry it omits must not be wiped by the SaveSecrets below.
-	sec := &config.Secrets{
+	return &config.Secrets{
 		WebDAVUser:        user,
 		WebDAVPass:        pass,
 		InternalToken:     cfg.GetInternalToken(),
 		OAuthClientSecret: cfg.GetOAuthClientSecret(),
 		SMTPPassword:      cfg.GetSMTPPassword(),
 	}
-	if strings.TrimSpace(secretsPath) != "" {
-		raw, err := os.ReadFile(secretsPath)
-		if err != nil {
-			// A local-storage deployment has no WebDAV credentials to load, so a
-			// missing file named only by a shared unit is not a startup failure.
-			if cfg.StoragePath != "" && errors.Is(err, os.ErrNotExist) {
-				return cfg, sec, nil
-			}
-			return nil, nil, fmt.Errorf("read secrets %s: %w", secretsPath, err)
-		}
-		var fileSec config.Secrets
-		if err := yaml.Unmarshal(raw, &fileSec); err != nil {
-			return nil, nil, fmt.Errorf("parse secrets %s: %w", secretsPath, err)
-		}
-		if fileSec.WebDAVUser != "" {
-			sec.WebDAVUser = fileSec.WebDAVUser
-		}
-		if fileSec.WebDAVPass != "" {
-			sec.WebDAVPass = fileSec.WebDAVPass
-		}
-		if fileSec.InternalToken != "" {
-			sec.InternalToken = fileSec.InternalToken
-		}
-		if fileSec.OAuthClientSecret != "" {
-			sec.OAuthClientSecret = fileSec.OAuthClientSecret
-		}
-		if fileSec.SMTPPassword != "" {
-			sec.SMTPPassword = fileSec.SMTPPassword
-		}
-		cfg.SecretsFile = ""
-		if err := cfg.SaveSecrets(*sec); err != nil {
-			return nil, nil, fmt.Errorf("apply secrets: %w", err)
-		}
-	}
-	return cfg, sec, nil
 }
 
 func openStore(cfg *config.Config) (*store.Store, error) {
@@ -269,7 +333,7 @@ func openMailer(cfg *config.Config) *mailer.Config {
 
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	configPath := fs.String("config", "/etc/stainich/config.yml", "path to config.yml")
+	configPath := fs.String("config", "", "path to config.yml (default: $STAINICH_CONFIG or /etc/stainich/config.yml)")
 	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
 	fs.Parse(args)
 
@@ -419,7 +483,7 @@ func periodicScans(ctx context.Context, sc *scanner.Scanner, every time.Duration
 
 func runScan(args []string) error {
 	fs := flag.NewFlagSet("scan", flag.ExitOnError)
-	configPath := fs.String("config", "/etc/stainich/config.yml", "path to config.yml")
+	configPath := fs.String("config", "", "path to config.yml (default: $STAINICH_CONFIG or /etc/stainich/config.yml)")
 	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
 	force := fs.Bool("force", false, "re-read every file instead of skipping unchanged paths")
 	fs.Parse(args)
@@ -459,7 +523,7 @@ func runScan(args []string) error {
 
 func runImport(args []string) error {
 	fs := flag.NewFlagSet("import-immich", flag.ExitOnError)
-	configPath := fs.String("config", "/etc/stainich/config.yml", "path to config.yml")
+	configPath := fs.String("config", "", "path to config.yml (default: $STAINICH_CONFIG or /etc/stainich/config.yml)")
 	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
 	file := fs.String("file", "", "path to an Immich pg_dump/pg_dumpall (.sql/.sql.gz), or - to read stdin")
 	database := fs.String("database", "", "database section to import from a pg_dumpall cluster dump (default: immich, then public)")
@@ -564,7 +628,7 @@ func runUser(args []string) error {
 
 func runUserAdd(args []string) error {
 	fs := flag.NewFlagSet("user add", flag.ExitOnError)
-	configPath := fs.String("config", "/etc/stainich/config.yml", "path to config.yml")
+	configPath := fs.String("config", "", "path to config.yml (default: $STAINICH_CONFIG or /etc/stainich/config.yml)")
 	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
 	email := fs.String("email", "", "account email")
 	name := fs.String("name", "", "display name (defaults to the email local part)")
@@ -601,7 +665,7 @@ func runUserAdd(args []string) error {
 
 func runUserPasswd(args []string) error {
 	fs := flag.NewFlagSet("user passwd", flag.ExitOnError)
-	configPath := fs.String("config", "/etc/stainich/config.yml", "path to config.yml")
+	configPath := fs.String("config", "", "path to config.yml (default: $STAINICH_CONFIG or /etc/stainich/config.yml)")
 	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
 	email := fs.String("email", "", "account email")
 	password := fs.String("password", "", "new password")
@@ -633,7 +697,7 @@ func runUserPasswd(args []string) error {
 
 func runUserList(args []string) error {
 	fs := flag.NewFlagSet("user list", flag.ExitOnError)
-	configPath := fs.String("config", "/etc/stainich/config.yml", "path to config.yml")
+	configPath := fs.String("config", "", "path to config.yml (default: $STAINICH_CONFIG or /etc/stainich/config.yml)")
 	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
 	fs.Parse(args)
 
@@ -674,7 +738,7 @@ func runAPIKey(args []string) error {
 		return errors.New("usage: stainich apikey add --config ... --email ... --name ...")
 	}
 	fs := flag.NewFlagSet("apikey add", flag.ExitOnError)
-	configPath := fs.String("config", "/etc/stainich/config.yml", "path to config.yml")
+	configPath := fs.String("config", "", "path to config.yml (default: $STAINICH_CONFIG or /etc/stainich/config.yml)")
 	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
 	email := fs.String("email", "", "account email")
 	name := fs.String("name", "", "key name")
@@ -725,7 +789,7 @@ func runAPIKey(args []string) error {
 
 func runBackup(args []string) error {
 	fs := flag.NewFlagSet("backup", flag.ExitOnError)
-	configPath := fs.String("config", "/etc/stainich/config.yml", "path to config.yml")
+	configPath := fs.String("config", "", "path to config.yml (default: $STAINICH_CONFIG or /etc/stainich/config.yml)")
 	secretsPath := fs.String("secrets", "", "optional path to secrets.yml")
 	out := fs.String("out", "", "local path, WebDAV path, or empty for the configured backup path")
 	fs.Parse(args)
@@ -855,4 +919,38 @@ func printJSON(v any) error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
+}
+
+// ---------------- healthcheck ----------------
+
+// defaultHealthcheckURL is the probe a scratch or alpine image runs when
+// neither --url nor STAINICH_HEALTHCHECK_URL overrides it.
+const defaultHealthcheckURL = "http://127.0.0.1:2283/health"
+
+// runHealthcheck is the tiny stdlib probe a Docker HEALTHCHECK uses when the
+// image carries neither curl nor wget: GET the URL with a 3 second timeout,
+// exit 0 on HTTP 200, exit 1 with a one-line reason on anything else.
+func runHealthcheck(args []string) error {
+	fs := flag.NewFlagSet("healthcheck", flag.ExitOnError)
+	url := fs.String("url", "", "URL to probe (default: $STAINICH_HEALTHCHECK_URL or "+defaultHealthcheckURL+")")
+	fs.Parse(args)
+
+	target := strings.TrimSpace(*url)
+	if target == "" {
+		target = strings.TrimSpace(os.Getenv("STAINICH_HEALTHCHECK_URL"))
+	}
+	if target == "" {
+		target = defaultHealthcheckURL
+	}
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(target)
+	if err != nil {
+		return fmt.Errorf("healthcheck %s: %w", target, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("healthcheck %s: got %s, want 200 OK", target, resp.Status)
+	}
+	return nil
 }
