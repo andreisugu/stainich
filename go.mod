@@ -7,7 +7,7 @@ require (
 	github.com/gen2brain/h264 v0.1.3
 	github.com/google/uuid v1.6.0
 	golang.org/x/crypto v0.26.0
-	golang.org/x/image v0.21.0
+	golang.org/x/image v0.41.0
 	gopkg.in/yaml.v3 v3.0.1
 	modernc.org/sqlite v1.33.1
 )
