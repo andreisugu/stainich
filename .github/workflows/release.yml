@@ -176,10 +176,12 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository }}
+          flavor: |
+            latest=false
           tags: |
             type=semver,pattern=v{{version}},suffix=${{ matrix.suffix }}
             type=semver,pattern=v{{major}}.{{minor}},suffix=${{ matrix.suffix }}
-            type=raw,value=latest,suffix=${{ matrix.suffix }}
+            type=raw,value=latest,suffix=${{ matrix.suffix }},enable=${{ !contains(github.ref_name, '-') }}
 
       - name: Build and push
         uses: docker/build-push-action@v6
