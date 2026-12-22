@@ -362,6 +362,47 @@ def family_discovery():
     check("GET /api/server/ping res is pong", ping.get("res") == "pong",
           reply.status, reply.seconds, "res=%s" % ping.get("res"))
 
+    # Phase 6 self-hoster surface: unauthenticated health probes and the
+    # gated metrics endpoint. /health and /healthz must answer 200 with
+    # status=="ok" and db=="ok"; /metrics must 404 for anyone unauthenticated
+    # so a public tunnel never leaks runtime metrics.
+    for path in ("/health", "/healthz"):
+        reply = call("GET", path, timeout=15)
+        body = reply.json() if isinstance(reply.json(), dict) else {}
+        expect_status("GET %s" % path, reply, 200,
+                      "status=%s db=%s" % (body.get("status"), body.get("db")))
+        check("GET %s reports status=ok db=ok" % path,
+              reply.status == 200 and body.get("status") == "ok"
+              and body.get("db") == "ok",
+              reply.status, reply.seconds,
+              "status=%s db=%s" % (body.get("status"), body.get("db")))
+
+    reply = call("GET", "/metrics", timeout=15)
+    check("GET /metrics unauthenticated is 404 (no tunnel leak)",
+          reply.status == 404, reply.status, reply.seconds,
+          "refused" if reply.status == 404 else "LEAKED status=%d" % reply.status)
+
+    # PWA manifest and icon: the embedded web UI must be installable.
+    reply = call("GET", "/manifest.webmanifest", timeout=15)
+    manifest = reply.json() if isinstance(reply.json(), dict) else {}
+    ct = reply.header("content-type")
+    check("GET /manifest.webmanifest is application/manifest+json",
+          reply.status == 200 and "application/manifest+json" in ct,
+          reply.status, reply.seconds, "content-type=%s" % (ct or "absent"))
+    check("GET /manifest.webmanifest name=Stainich display=standalone",
+          reply.status == 200 and manifest.get("name") == "Stainich"
+          and manifest.get("display") == "standalone",
+          reply.status, reply.seconds,
+          "name=%s display=%s" % (manifest.get("name"), manifest.get("display")))
+
+    reply = call("GET", "/icon.svg", timeout=15)
+    ct = reply.header("content-type")
+    check("GET /icon.svg is image/svg+xml with <svg",
+          reply.status == 200 and "image/svg+xml" in ct
+          and b"<svg" in reply.body,
+          reply.status, reply.seconds,
+          "content-type=%s, %d bytes" % (ct or "absent", len(reply.body)))
+
     reply = call("GET", "/api/server/version", timeout=15)
     payload = reply.json() if isinstance(reply.json(), dict) else {}
     level = payload.get("featureLevel")
@@ -470,6 +511,14 @@ def family_auth():
     reply = json_call("POST", "/api/auth/validateToken", {}, token=token, timeout=20)
     expect_status("POST /api/auth/validateToken", reply, (200, 201),
                   "token accepted")
+
+    # A non-admin scratch token must not open /metrics even when the
+    # deployment enabled the local-scrape flag: only an admin or a direct
+    # header-less loopback scrape passes.
+    reply = call("GET", "/metrics", token=token, timeout=15)
+    check("GET /metrics with scratch non-admin token is 404",
+          reply.status == 404, reply.status, reply.seconds,
+          "refused" if reply.status == 404 else "LEAKED status=%d" % reply.status)
 
     reply = call("GET", "/api/users/me", token=token, timeout=20)
     me = reply.json() if isinstance(reply.json(), dict) else {}
@@ -2024,6 +2073,21 @@ def family_primary():
 
     reply = call("GET", "/api/server/statistics", admin=True, timeout=40)
     expect_status("GET /api/server/statistics", reply, 200, "statistics reported")
+
+    # Phase 6: the admin key always opens /metrics regardless of the
+    # metrics_enabled flag, and the scrape must carry the expected series.
+    reply = call("GET", "/metrics", admin=True, timeout=30)
+    ct = reply.header("content-type")
+    body = reply.body.decode("utf-8", "replace")
+    check("GET /metrics with admin key is 200 text/plain",
+          reply.status == 200 and "text/plain" in ct,
+          reply.status, reply.seconds, "content-type=%s" % (ct or "absent"))
+    for needle in ("stainich_up 1", "stainich_info{", "stainich_assets_total",
+                   "go_goroutines"):
+        check("GET /metrics body contains %r" % needle,
+              reply.status == 200 and needle in body,
+              reply.status, reply.seconds,
+              "present" if needle in body else "MISSING")
 
 
 # ---------------------------------------------------------------------------

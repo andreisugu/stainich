@@ -16,6 +16,7 @@
 *.secret
 .env
 .env.*
+!.env.example
 
 # Runtime data: thumbnail cache, avatars, backups
 /data/

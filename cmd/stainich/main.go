@@ -398,6 +398,7 @@ func runServe(args []string) error {
 		Mailer:  openMailer(cfg),
 		WebUI:   web.Handler(),
 	})
+	handler.SetMetricsEnabled(cfg.MetricsEnabled)
 	// The Socket.IO long-poll blocks for up to 20 seconds, so the hub is closed
 	// on both paths out: the deferred close covers an early return, and the one
 	// before Shutdown releases the open polls before the server waits for them.

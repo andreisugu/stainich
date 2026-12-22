@@ -7,13 +7,14 @@ v4.0.0 HTTP API, so the official Immich mobile app can use it as its server,
 while originals stay on a WebDAV host and metadata stays in a local SQLite
 database. No Postgres, no Redis, no ML container, no ffmpeg.
 
-> **Status: early release.** `v0.3.0` is tagged and published with multi-arch
-> binaries: `linux`, `darwin`, `freebsd` and `windows`, including Raspberry Pi
-> ARMv6, ARMv7 and ARM64, each target with `SHA256SUMS.txt`. The tree builds,
-> vets and tests clean and the API is pinned by a conformance test, but it has
-> not been run at scale by anyone else, and no upgrade or migration path is
-> promised between releases yet. Treat it as early software to evaluate, not to
-> trust with the only copy of your library.
+> **Status: early release.** `v0.4.0` is tagged and published with multi-arch
+> binaries (`linux`, `darwin`, `freebsd` and `windows`, including Raspberry Pi
+> ARMv6, ARMv7 and ARM64, each target with `SHA256SUMS.txt`) and multi-arch
+> Docker images at `ghcr.io/andreisugu/stainich`. The tree builds, vets and
+> tests clean and the API is pinned by a conformance test, but it has not been
+> run at scale by anyone else, and no upgrade or migration path is promised
+> between releases yet. Treat it as early software to evaluate, not to trust
+> with the only copy of your library.
 
 ## What it is
 
@@ -21,7 +22,7 @@ database. No Postgres, no Redis, no ML container, no ffmpeg.
   scanner. The only runtime dependency is a WebDAV host you already run.
 - An Immich-compatible front door: login, API keys, timeline, albums, people,
   shared links, search, trash, upload and the v2 sync stream.
-- A frugal server: one binary of 14.28 MiB stripped on `linux/amd64` (14.99 MiB
+- A frugal server: one binary of 14.33 MiB stripped on `linux/amd64` (15.04 MiB
   with the opt-in video-thumbnail decoder; 14.00 MiB on `linux/arm64` with
   `vthumb`), a self-imposed memory ceiling, and SQLite in WAL mode as the only
   database.
@@ -64,7 +65,9 @@ password hashes usable.
 wins, and `read_only: true` refuses every write below that prefix with a `403`.
 
 **Web UI.** A small embedded single-page UI is served at `/`, with no build step
-and no external assets.
+and no external assets. It ships a PWA manifest and icon (installable as a
+standalone app) and follows the OS light/dark preference with an explicit
+System / Light / Dark toggle and visible keyboard focus.
 
 **Live events.** `/api/socket.io/` speaks Engine.IO v4 over long-polling, so the
 app and the Web UI learn about an upload, trash, restore, metadata edit or
@@ -199,7 +202,49 @@ list, the stored JSON and per-type CSV exports read what that walk wrote.
   (`storage_path`, no credentials needed).
 - A writable data directory for `stainich.db`, thumbnails and avatars.
 
-## Five-minute quick start
+## Quick start
+
+Three ways in, fastest first. All of them end at the same built-in setup
+screen: open the web UI, create the first account, and that account becomes
+the administrator.
+
+### Docker Compose (60-second start)
+
+```sh
+cp .env.example .env
+mkdir -p data photos
+docker compose up -d
+```
+
+Open `http://localhost:2283` and create the first admin account through the
+setup screen. The container runs as UID/GID 1000 (override with `PUID`/`PGID`
+in `.env`); pre-create `data` and `photos` so they belong to you. The image is
+`ghcr.io/andreisugu/stainich:latest` (`:latest-vthumb` adds the opt-in H.264
+video-thumbnail decoder). Behind a reverse proxy, set `STAINICH_PUBLIC_URL` to
+the public https origin and `STAINICH_TRUSTED_PROXIES` to the proxy's address
+in `.env`.
+
+### macOS / Linux binary (env-only, no config file)
+
+```sh
+mkdir -p data photos
+STAINICH_STORAGE_PATH=./photos STAINICH_DATA_DIR=./data ./stainich serve
+```
+
+Open `http://127.0.0.1:2283` and create the first admin account. No `config.yml`
+needed — the `STAINICH_*` environment variables below are a complete
+configuration on their own.
+
+### Windows binary (env-only, no config file)
+
+```powershell
+mkdir data, photos
+$env:STAINICH_STORAGE_PATH = ".\photos"
+$env:STAINICH_DATA_DIR = ".\data"
+.\stainich.exe serve
+```
+
+### Manual systemd install (config file)
 
 The example config is the reference for every key; this walks the minimum.
 
@@ -272,6 +317,7 @@ stainich geodata-backfill --config ... [--batch N] [--limit N] [--dry-run]
 stainich find-duplicates [--config ... | --data-dir ...] [--hamming 6] [--clip-cosine 0.97] [--hash-cache]
 stainich restore        [--config ... | --data-dir ...] [--file backup[.gz]]
 stainich apply-staged-restore [--data-dir ... | --config ...]
+stainich healthcheck    [--url http://127.0.0.1:2283/health]
 stainich version
 ```
 
@@ -315,6 +361,84 @@ stainich version
   `restore-pending.json`, which `POST /api/admin/database-restore` writes, and
   exits non-zero if anything is wrong so the service never starts on a
   half-applied database. With no marker armed it does nothing.
+- `healthcheck` GETs `--url` (default `$STAINICH_HEALTHCHECK_URL` or
+  `http://127.0.0.1:2283/health`) with a 3-second timeout and exits `0` only on
+  HTTP 200. A scratch or alpine image needs neither `curl` nor `wget` for its
+  `HEALTHCHECK`.
+
+## Configuration: `STAINICH_*` environment variables
+
+Every key in `config.yml` can also be set — and overridden — through a
+`STAINICH_*` environment variable, so a container or a one-off boot needs no
+config file at all. When no config file exists and `STAINICH_STORAGE_PATH` or
+`STAINICH_WEBDAV_BASE_URL` is set, the built-in defaults plus the environment
+are a complete configuration. The environment wins over both `config.yml` and
+`secrets.yml`.
+
+| Variable | Config key | Notes |
+| --- | --- | --- |
+| `STAINICH_LISTEN_ADDR` | `listen_addr` | Default `127.0.0.1:2283` |
+| `STAINICH_PUBLIC_URL` | `public_url` | Falls back to `http://<listen_addr>` |
+| `STAINICH_DATA_DIR` | `data_dir` | SQLite, thumbnails, avatars |
+| `STAINICH_STORAGE_PATH` | `storage_path` | Local-directory backend |
+| `STAINICH_WEBDAV_BASE_URL` | `webdav_base_url` | WebDAV backend |
+| `STAINICH_WEBDAV_USER` | `webdav_user` | |
+| `STAINICH_WEBDAV_PASS` | `webdav_pass` | Secret; accepts `_FILE` |
+| `STAINICH_TRUSTED_PROXIES` | `trusted_proxies` | Comma-separated |
+| `STAINICH_ALLOWED_ORIGINS` | `allowed_origins` | Comma-separated |
+| `STAINICH_SCAN_INTERVAL_MIN` | `scan_interval_min` | Integer |
+| `STAINICH_METRICS_ENABLED` | `metrics_enabled` | Boolean; see metrics below |
+| `STAINICH_SIDECAR_WRITE_BACK` | `sidecar_write_back` | Boolean |
+| `STAINICH_OAUTH_ENABLED` | `oauth.enabled` | Boolean |
+| `STAINICH_OAUTH_ISSUER_URL` | `oauth.issuer_url` | |
+| `STAINICH_OAUTH_CLIENT_ID` | `oauth.client_id` | |
+| `STAINICH_OAUTH_CLIENT_SECRET` | `oauth.client_secret` | Secret; accepts `_FILE` |
+| `STAINICH_OAUTH_SCOPE` | `oauth.scope` | |
+| `STAINICH_OAUTH_BUTTON_TEXT` | `oauth.button_text` | |
+| `STAINICH_OAUTH_AUTO_REGISTER` | `oauth.auto_register` | Boolean |
+| `STAINICH_OAUTH_AUTO_LAUNCH` | `oauth.auto_launch` | Boolean |
+| `STAINICH_SMTP_ENABLED` | `smtp.enabled` | Boolean |
+| `STAINICH_SMTP_HOST` | `smtp.host` | |
+| `STAINICH_SMTP_PORT` | `smtp.port` | Integer |
+| `STAINICH_SMTP_FROM` | `smtp.from` | |
+| `STAINICH_SMTP_USER` | `smtp.username` | |
+| `STAINICH_SMTP_PASS` | `smtp.password` | Secret; accepts `_FILE` |
+| `STAINICH_SMTP_IGNORE_CERT` | `smtp.ignore_cert` | Boolean |
+
+**Docker Secrets.** Every secret variable also accepts a `*_FILE` companion —
+`STAINICH_WEBDAV_PASS_FILE`, `STAINICH_OAUTH_CLIENT_SECRET_FILE`,
+`STAINICH_SMTP_PASS_FILE` — that reads the value from that file with trailing
+CR/LF trimmed, the way Docker secrets are mounted. Setting both the variable
+and its `_FILE` companion is a startup error; so is an unreadable file. Neither
+error message ever contains the secret value.
+
+Booleans accept `1/true/yes/on` and `0/false/no/off`, case-insensitive; any
+other value — including an empty one — is a startup error naming the variable.
+
+## Observability
+
+**`GET /health` and `GET /healthz`.** Unauthenticated probes that answer `200`
+with `{"status":"ok","db":"ok","version":"..."}` while the database responds,
+and `503` with `"degraded"` the moment it does not. They stay reachable during
+maintenance mode — that is exactly when a probe matters — so a load balancer or
+tunnel stops routing to a half-dead process.
+
+**`GET /metrics`.** A zero-dependency Prometheus scrape in the text exposition
+format (stdlib only; `go.mod` never grows). Access is safe by default: an
+authenticated **admin** always passes; anyone else needs both
+`metrics_enabled: true` (or `STAINICH_METRICS_ENABLED=true`) **and** a direct
+loopback scrape with no forwarding headers — which is what keeps a public
+tunnel out, since cloudflared and every reverse proxy set `X-Forwarded-For` or
+`CF-Connecting-IP`. Everything else gets the same `404` an unknown path gets.
+The scrape exports `stainich_up`, `stainich_info`, `stainich_users_total`,
+`stainich_assets_total`, `stainich_db_size_bytes`, `stainich_jobs`,
+`stainich_http_requests_*`, and the Go runtime's `go_goroutines` and
+`go_memstats_*`.
+
+**Embedded PWA and themes.** The web UI ships a `manifest.webmanifest` and an
+`icon.svg`, so a browser can install Stainich as a standalone PWA. The
+interface follows the operating system's light/dark preference and offers an
+explicit System / Light / Dark toggle, with visible keyboard focus throughout.
 
 ## Pointing the official Immich app at it
 
@@ -346,9 +470,9 @@ about 0.71 MiB (741,376 bytes measured) and the `gen2brain/h264` + `demux`
 modules. It carries an H.264 patent caveat, which is why it is not in the
 default build; run `go mod tidy` with `GOFLAGS=-tags=vthumb` or the modules are
 pruned again. The Makefile adds `-trimpath -ldflags="-s -w"`. On Go 1.25.5,
-with those flags, the current tree measures 14,975,160 bytes untagged
-(`linux/amd64`, 14.28 MiB), 15,716,536 bytes with `-tags vthumb` (`linux/amd64`,
-14.99 MiB), and 14,680,248 bytes with `-tags vthumb` (`linux/arm64`, 14.00 MiB).
+with those flags, the current tree measures 15,028,408 bytes untagged
+(`linux/amd64`, 14.33 MiB), 15,765,688 bytes with `-tags vthumb` (`linux/amd64`,
+15.04 MiB), and 14,680,248 bytes with `-tags vthumb` (`linux/arm64`, 14.00 MiB).
 All three are below the 16 MiB design budget in `ARCHITECTURE.md`; the
 measurement builds left `go.mod` and `go.sum` unchanged.
 
