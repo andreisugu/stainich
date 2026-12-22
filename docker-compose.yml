@@ -1,0 +1,39 @@
+# Stainich — one-command self-hosted photo and video library.
+#
+#   mkdir -p data photos    # the container runs as UID/GID 1000 (non-root);
+#                           # pre-create the folders so they belong to you
+#   docker compose up -d    # then open http://localhost:2283 and sign up
+#                           # the first account created becomes the admin
+#
+# Behind a Traefik/Caddy/Nginx reverse proxy? Point it at the published port,
+# set STAINICH_PUBLIC_URL to the public https origin in .env, and set
+# STAINICH_TRUSTED_PROXIES to the proxy's own address so forwarded headers
+# are honoured. Copy .env.example to .env to override any default.
+
+services:
+  stainich:
+    # :latest-vthumb additionally bundles the opt-in H.264 video-thumbnail
+    # decoder (patent caveat, see the release notes); :latest is the standard
+    # build. Versioned tags (vX.Y.Z, vX.Y.Z-vthumb) are also published.
+    image: ghcr.io/andreisugu/stainich:latest
+    container_name: stainich
+    restart: unless-stopped
+    user: "${PUID:-1000}:${PGID:-1000}"
+    read_only: true
+    tmpfs: ["/tmp"]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      - "${STAINICH_PORT:-2283}:2283"
+    environment:
+      TZ: "${TZ:-UTC}"
+      STAINICH_PUBLIC_URL: "${STAINICH_PUBLIC_URL:-http://localhost:2283}"
+      STAINICH_DATA_DIR: /data
+      STAINICH_STORAGE_PATH: /photos
+      STAINICH_LISTEN_ADDR: "0.0.0.0:2283"
+      # Optional: comma-separated addresses/CIDRs of the reverse proxy,
+      # allowed to speak for visitors through X-Forwarded-For/Proto.
+      STAINICH_TRUSTED_PROXIES: "${STAINICH_TRUSTED_PROXIES:-}"
+      STAINICH_METRICS_ENABLED: "${STAINICH_METRICS_ENABLED:-false}"
+    volumes:
+      - "${STAINICH_DATA:-./data}:/data"
+      - "${STAINICH_PHOTOS:-./photos}:/photos"

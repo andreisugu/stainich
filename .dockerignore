@@ -1,0 +1,16 @@
+# Build-context exclusions for the Stainich image.
+.git
+.github
+docs
+scripts
+workers
+tools
+contrib
+*.db
+*.db-wal
+*.db-shm
+*.tar.gz
+*.zip
+.env
+stainich
+stainich.exe

@@ -136,6 +136,65 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  docker:
+    name: "docker${{ matrix.suffix }}"
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        # suffix is empty for the standard image and "-vthumb" for the opt-in
+        # H.264 decoder build; tags_arg is passed through as the TAGS build
+        # arg so the image compiles the same variant as the archives.
+        include:
+          - { variant: standard, suffix: "", tags_arg: "" }
+          - { variant: vthumb, suffix: "-vthumb", tags_arg: "-tags vthumb" }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The job only runs on v* tags, so the tag name is the version.
+      - name: Resolve version
+        id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern=v{{version}},suffix=${{ matrix.suffix }}
+            type=semver,pattern=v{{major}}.{{minor}},suffix=${{ matrix.suffix }}
+            type=raw,value=latest,suffix=${{ matrix.suffix }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ steps.version.outputs.version }}
+            TAGS=${{ matrix.tags_arg }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
   publish:
     name: Publish release
     needs: build
@@ -183,6 +242,14 @@ jobs:
           * **`-vthumb`** — adds the opt-in H.264 video-thumbnail decoder
             (`gen2brain/h264` + `gen2brain/demux`, about 0.7 MiB). It carries an
             H.264 patent caveat, which is why it is a separate artifact.
+
+          ## Container images
+
+          Multi-arch images (`linux/amd64`, `linux/arm64`, `linux/arm/v7`) are
+          published to `ghcr.io/andreisugu/stainich`: `latest` and the versioned
+          `vX.Y.Z` / `vX.Y` tags carry the standard build, while `latest-vthumb`
+          and `vX.Y.Z-vthumb` / `vX.Y-vthumb` carry the H.264 decoder build. See
+          `docker-compose.yml` for a one-command setup.
 
           ## Picking a target
 
