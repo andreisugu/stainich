@@ -40,11 +40,12 @@ var clientRoutePrefixes = []string{
 // compressibleExtensions are the asset types worth pre-compressing. Images and
 // fonts are already compressed, so gzipping them would only cost CPU and RAM.
 var compressibleExtensions = map[string]bool{
-	".html": true,
-	".css":  true,
-	".js":   true,
-	".svg":  true,
-	".json": true,
+	".html":        true,
+	".css":         true,
+	".js":          true,
+	".svg":         true,
+	".json":        true,
+	".webmanifest": true,
 }
 
 // staticAsset is one embedded file prepared at startup: the raw bytes, the
@@ -164,6 +165,8 @@ func describeAsset(name string) (contentType, cacheControl string) {
 	case ".svg":
 		contentType = "image/svg+xml"
 		cacheControl = "public, max-age=86400"
+	case ".webmanifest":
+		contentType = "application/manifest+json"
 	default:
 		contentType = mime.TypeByExtension(ext)
 		if contentType == "" {

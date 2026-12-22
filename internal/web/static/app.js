@@ -111,6 +111,74 @@
     document.body.classList.toggle('modal-open', locked);
   }
 
+  /* ---------------- theme: system / dark / light ---------------- */
+
+  var THEME_KEY = 'stainich_theme';
+  var THEME_MODES = ['system', 'dark', 'light'];
+  var THEME_COLORS = { dark: '#0a0c10', light: '#f6f7f9' };
+
+  function storedTheme() {
+    try {
+      var mode = localStorage.getItem(THEME_KEY);
+      if (THEME_MODES.indexOf(mode) >= 0) return mode;
+    } catch (e) { /* private mode */ }
+    return 'system';
+  }
+
+  function systemTheme() {
+    try {
+      return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+    } catch (e) { return 'dark'; }
+  }
+
+  function applyTheme(mode) {
+    var resolved = mode === 'system' ? systemTheme() : mode;
+    // "system" clears the attribute so the CSS media query decides; an
+    // explicit mode pins data-theme and beats the OS preference.
+    if (mode === 'system') document.documentElement.removeAttribute('data-theme');
+    else document.documentElement.setAttribute('data-theme', mode);
+    var meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', THEME_COLORS[resolved] || THEME_COLORS.dark);
+    updateThemeButton();
+  }
+
+  function cycleTheme() {
+    var next = THEME_MODES[(THEME_MODES.indexOf(storedTheme()) + 1) % THEME_MODES.length];
+    try { localStorage.setItem(THEME_KEY, next); } catch (e) { /* private mode */ }
+    applyTheme(next);
+  }
+
+  function updateThemeButton() {
+    var btn = document.getElementById('theme-toggle');
+    if (!btn) return;
+    var mode = storedTheme();
+    var next = THEME_MODES[(THEME_MODES.indexOf(mode) + 1) % THEME_MODES.length];
+    var label = mode.charAt(0).toUpperCase() + mode.slice(1);
+    var nextLabel = next.charAt(0).toUpperCase() + next.slice(1);
+    btn.title = 'Theme: ' + label + ' (click for ' + nextLabel + ')';
+    btn.setAttribute('aria-label', 'Theme: ' + label + '. Activate to switch to ' + nextLabel);
+    var use = btn.querySelector('use');
+    if (use) use.setAttribute('href', '#i-theme-' + mode);
+    var text = btn.querySelector('.theme-btn-label');
+    if (text) text.textContent = label;
+  }
+
+  // Follow the OS while in "system" mode, so a schedule change re-themes the
+  // open tab without a reload.
+  function watchSystemTheme() {
+    try {
+      var mq = window.matchMedia('(prefers-color-scheme: light)');
+      var onChange = function () { if (storedTheme() === 'system') applyTheme('system'); };
+      if (mq.addEventListener) mq.addEventListener('change', onChange);
+      else if (mq.addListener) mq.addListener(onChange);
+    } catch (e) { /* older browsers */ }
+  }
+
+  // Applied the moment this deferred script runs, before the first view
+  // renders, so an explicit choice never flashes the wrong palette.
+  applyTheme(storedTheme());
+  watchSystemTheme();
+
   /* ---------------- API + session ---------------- */
 
   function ApiError(message, status) {
@@ -2346,6 +2414,7 @@
     field.appendChild(icon('search'));
     var input = el('input', 'input');
     input.type = 'search';
+    input.id = 'search-input';
     input.placeholder = 'Try “Paris”, “beach”, “Sony”…';
     input.autocomplete = 'off';
     input.setAttribute('aria-label', 'Search your library');
@@ -3647,6 +3716,13 @@
     sidebar.appendChild(nav);
 
     var foot = el('div', 'side-foot');
+    var themeBtn = el('button', 'theme-btn');
+    themeBtn.type = 'button';
+    themeBtn.id = 'theme-toggle';
+    themeBtn.appendChild(icon('theme-system'));
+    themeBtn.appendChild(el('span', 'theme-btn-label', 'System'));
+    themeBtn.addEventListener('click', cycleTheme);
+    foot.appendChild(themeBtn);
     var userChip = el('div', 'user-chip');
     userChip.appendChild(el('span', 'avatar', avatarLetter(state.user)));
     var meta = el('div', 'user-meta');
@@ -3688,6 +3764,7 @@
     app.appendChild(tabbar);
 
     state.activeNav = null;
+    updateThemeButton();
   }
 
   async function signOut() {
@@ -3777,6 +3854,26 @@
         if (state.activeModal) { state.activeModal(); e.preventDefault(); return; }
         if (state.lightbox.open) { closeLightbox(); e.preventDefault(); return; }
         if (state.selectMode && state.selected.size) { clearSelection(); e.preventDefault(); return; }
+      }
+      // "/" jumps to the search field from anywhere, unless the keystroke
+      // belongs to a text field or an overlay is open. preventDefault keeps
+      // the slash itself out of the input.
+      if (e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey && !state.lightbox.open && !state.activeModal) {
+        var slashTarget = e.target;
+        var slashTag = (slashTarget && slashTarget.tagName || '').toLowerCase();
+        if (slashTag === 'input' || slashTag === 'textarea' || slashTag === 'select' || (slashTarget && slashTarget.isContentEditable)) return;
+        var searchInput = document.getElementById('search-input');
+        if (!searchInput) {
+          if (!state.shellBuilt || !state.user) return;
+          e.preventDefault();
+          navigate('/search');
+          searchInput = document.getElementById('search-input');
+        }
+        if (searchInput) {
+          e.preventDefault();
+          searchInput.focus();
+        }
+        return;
       }
       if (!state.lightbox.open || state.activeModal) return;
       var tag = (e.target && e.target.tagName || '').toLowerCase();

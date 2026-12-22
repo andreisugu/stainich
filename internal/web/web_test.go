@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -46,6 +47,82 @@ func TestIndex(t *testing.T) {
 	} {
 		if !strings.Contains(body, tag) {
 			t.Errorf("GET /: body missing %q", tag)
+		}
+	}
+}
+
+// TestManifestWebmanifest pins the PWA manifest: served as its own asset with
+// a manifest content type (never the SPA shell), valid JSON, and the fields
+// the install prompt reads.
+func TestManifestWebmanifest(t *testing.T) {
+	rec := request(t, Handler(), http.MethodGet, "/manifest.webmanifest")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /manifest.webmanifest: status = %d, want 200", rec.Code)
+	}
+	ct := rec.Header().Get("Content-Type")
+	if !strings.HasPrefix(ct, "application/manifest+json") && !strings.HasPrefix(ct, "application/json") {
+		t.Errorf("GET /manifest.webmanifest: content-type = %q, want application/manifest+json", ct)
+	}
+	if strings.Contains(rec.Body.String(), `id="app"`) {
+		t.Fatal("GET /manifest.webmanifest: served the SPA shell instead of the manifest")
+	}
+	var manifest struct {
+		Name      string `json:"name"`
+		ShortName string `json:"short_name"`
+		Display   string `json:"display"`
+		StartURL  string `json:"start_url"`
+		Icons     []struct {
+			Src     string `json:"src"`
+			Sizes   string `json:"sizes"`
+			Type    string `json:"type"`
+			Purpose string `json:"purpose"`
+		} `json:"icons"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &manifest); err != nil {
+		t.Fatalf("GET /manifest.webmanifest: invalid JSON: %v", err)
+	}
+	if manifest.Name != "Stainich" {
+		t.Errorf("manifest name = %q, want %q", manifest.Name, "Stainich")
+	}
+	if manifest.Display != "standalone" {
+		t.Errorf("manifest display = %q, want %q", manifest.Display, "standalone")
+	}
+	if len(manifest.Icons) != 1 || manifest.Icons[0].Src != "/icon.svg" || manifest.Icons[0].Purpose != "any maskable" {
+		t.Errorf("manifest icons = %+v, want a single /icon.svg any-maskable entry", manifest.Icons)
+	}
+}
+
+func TestIconSVG(t *testing.T) {
+	rec := request(t, Handler(), http.MethodGet, "/icon.svg")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /icon.svg: status = %d, want 200", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "image/svg+xml") {
+		t.Errorf("GET /icon.svg: content-type = %q, want image/svg+xml", ct)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "<svg") {
+		t.Errorf("GET /icon.svg: body missing <svg")
+	}
+	if strings.Contains(body, `id="app"`) {
+		t.Error("GET /icon.svg: served the SPA shell instead of the icon")
+	}
+}
+
+func TestIndexDeclaresManifestAndColorScheme(t *testing.T) {
+	rec := request(t, Handler(), http.MethodGet, "/")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /: status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		`rel="manifest" href="/manifest.webmanifest"`,
+		`rel="apple-touch-icon" href="/icon.svg"`,
+		`name="color-scheme" content="dark light"`,
+		`name="theme-color"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET /: body missing %q", want)
 		}
 	}
 }
